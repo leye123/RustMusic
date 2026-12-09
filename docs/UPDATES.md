@@ -49,6 +49,7 @@
 | 10 | 重活不阻塞 UI 线程 | `clear_cache` 与 `get_cover` 改 `async` + `spawn_blocking`；`RateLimiter` 休眠期间不持锁 | 2 |
 | 11 | 批量写入事务与机械清理 | 10 个批量写库函数/命令包进事务（先删后插不再留下空歌单/空收藏）；时长归一化收敛为 1 处；`read_metadata` 一次 stat | 3 |
 | 12 | clippy 机械清理 | 应用 13 处机器可修复的 warning（逐条复核语义等价），lib warning 23 → 10 | 0 |
+| 13 | 同步整体超时 | 取数阶段加 10 分钟硬上限，超时中止且不写入任何数据 | 0（依赖真实 HTTP，无法单测） |
 
 ### 2. 阶段 8 细节
 
@@ -168,7 +169,20 @@ lib warning 从 23 条降到 10 条（`--all-targets` 共 13 条）。剩余的�
 3 处复杂类型建议提取 type 别名、`&mut Vec` 改 `&mut [_]`、2 处测试里的常量断言。
 CI 里仍未启用 `-D warnings`。
 
-### 7. 验证状态（如实说明）
+### 7. 阶段 13 细节（同步整体超时）
+
+P2-10：同步取数没有整体时间上限，接口半死不活时同步会挂几十分钟、界面一直显示「同步中」。
+现在 `fetch_cloud_snapshot` 的歌单循环开头检查 `SYNC_FETCH_TIMEOUT`（10 分钟），
+超时即返回 `ProviderError::Sync`，提示「本次不写入任何数据，可稍后重试」。
+
+安全性依据：`services::sync::sync_snapshot` 是先 `let data = fetch()?;` 再写库
+（`upsert_*` 与 `mark_*_deleted` 都在其后），所以取数阶段中止不会留下半同步状态，
+也不会把本次没见到的曲目误标为失效。
+
+说明：这条路径没有自动化测试——`fetch_cloud_snapshot` 依赖真实 HTTP，无法在单测里触发 10 分钟超时；
+验证方式是编译通过、全量测试不回归，以及上述写库顺序的代码依据。
+
+### 8. 验证状态（如实说明）
 
 - `cargo test`：178 项 lib + 2 项集成 + 3 项性能全部通过，0 失败（3 项 ignored 需要真实账号）；
 - `cargo clippy --all-targets`：通过（exit 0），仍有 10 条 lib warning（`--all-targets` 共 13 条），未启用 `-D warnings`；
@@ -187,7 +201,7 @@ CI 里仍未启用 `-D warnings`。
 - **未验证**：GUI 交互（开发环境无法启动窗口）；`.github/workflows/ci.yml` 没有在真实 Actions 环境跑过
   （仓库当前没有远程）；前端改动只经过 `pnpm check` + `pnpm build`，没有自动化测试与人工点击测试。
 
-### 8. 待决与遗留
+### 9. 待决与遗留
 
 **需要用户决策**
 
@@ -206,8 +220,7 @@ CI 里仍未启用 `-D warnings`。
 - P2-2 `play_song` / `play_all` 把整库塞进队列，队列面板无虚拟滚动；
 - P2-5 Seek 从 0 线性解码丢弃（阶段 8 只加了死循环预算，没有改性能）；
 - P2-6 重采样按 packet 独立、边界不连续：改成有状态重采样器属于核心音频架构改动，需要先出方案；
-- P2-10 同步仍无整体超时（限流器持锁 sleep 已修）；
-  P2-12 `play_remote_song` / `play_remote_ids` 这两个 async 命令仍调用阻塞的 `send_audio_sync`——
+- P2-12 `play_remote_song` / `play_remote_ids` 这两个 async 命令仍调用阻塞的 `send_audio_sync`——
   改成非阻塞会破坏「返回状态与已应用操作一致」的契约，需要先确认前端依赖后再动；
 - P3-7 `SUPPORTED_EXTENSIONS` 含 `ape`，但 symphonia 不支持 APE 解码：APE 文件会被扫描进库、
   标签可读，但播放必然失败。从支持列表移除属于「删除功能」，需要批准；当前保持原样；

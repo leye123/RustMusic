@@ -40,6 +40,13 @@ const TRACKS_PAGE_SIZE: u32 = 100;
 /// 所以这里只作为防御性上限，正常账号远达不到。
 const MAX_PLAYLISTS: usize = 1000;
 
+/// 整次同步取数的硬性时间上限：超过就中止。
+///
+/// 取数阶段只读（`services::sync::sync_snapshot` 先 `fetch()?` 再写库），
+/// 所以中止不会留下"同步了一半"的状态，也不会触发失效标记。
+/// 实测 60 个歌单全量同步约 20–40 秒；10 分钟只作为卡死兜底。
+const SYNC_FETCH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// 云歌单条目
 #[derive(Debug, Clone)]
 pub struct CloudPlaylist {
@@ -896,8 +903,16 @@ impl CommunityAuth {
 
         let total_lists = ordered.len();
         let mut normal_seen = 0usize;
+        let started = std::time::Instant::now();
 
         for (idx, pl) in ordered.iter().enumerate() {
+            // 整体超时兜底：避免接口半死不活时同步挂几十分钟、界面一直显示「同步中」
+            if started.elapsed() > SYNC_FETCH_TIMEOUT {
+                return Err(ProviderError::Sync(format!(
+                    "同步超过 {} 分钟仍未完成，已中止（本次不写入任何数据，可稍后重试）",
+                    SYNC_FETCH_TIMEOUT.as_secs() / 60
+                )));
+            }
             on_progress(&pl.name, idx, total_lists);
 
             if pl.is_favorite_bucket() {
