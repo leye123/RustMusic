@@ -1,12 +1,16 @@
 <script lang="ts">
-  import { X, Music2, Disc3 } from '@lucide/svelte';
+  import {
+    X, Music2, Disc3, Play, Pause, SkipBack, SkipForward, Heart, Check,
+    Shuffle, Repeat, Repeat1, ArrowRightLeft,
+  } from '@lucide/svelte';
+  import { convertFileSrc } from '@tauri-apps/api/core';
   import AlbumBackdrop from './AlbumBackdrop.svelte';
   import { visualStore } from '../stores/visual.svelte';
-  import { convertFileSrc } from '@tauri-apps/api/core';
   import { mediaApi } from '../services/media';
   import { playerApi } from '../services/player';
+  import { manageApi } from '../services/manage';
   import { playerStore } from '../stores/player.svelte';
-  import type { Lyrics } from '../types/music';
+  import { formatDuration, type Lyrics, type PlayMode } from '../types/music';
 
   interface Props {
     onclose: () => void;
@@ -14,11 +18,19 @@
   let { onclose }: Props = $props();
 
   const ps = $derived(playerStore.state);
+
+  /// 艺术模式（大封面）与歌词模式（全屏歌词）
+  let mode = $state<'art' | 'lyrics'>('art');
+
   let lyrics = $state<Lyrics | null>(null);
   let loadedFor = $state<number | null>(null);
   let cover = $state<string | null>(null);
   let coverFor = $state<number | null>(null);
   let scroller: HTMLDivElement | null = $state(null);
+
+  const positionSec = $derived(Math.max(ps.positionMs / 1000, 0));
+  const durationSec = $derived(Math.max(ps.durationMs / 1000, 0));
+  const progressPct = $derived(durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0);
 
   const activeIndex = $derived.by(() => {
     if (!lyrics || lyrics.lines.length === 0) return -1;
@@ -29,6 +41,11 @@
       else break;
     }
     return idx;
+  });
+
+  // 专辑氛围：驱动动态背景与 3D 封面（store 内部有切歌竞态保护）
+  $effect(() => {
+    void visualStore.load(ps.currentSongId ?? null);
   });
 
   $effect(() => {
@@ -59,19 +76,11 @@
       .catch(() => (cover = null));
   });
 
-  // 专辑氛围：驱动动态背景与 3D 封面（store 内部做了切歌竞态保护）
-  $effect(() => {
-    void visualStore.load(ps.currentSongId ?? null);
-  });
-
-  // 3D 封面：鼠标悬停时轻微倾斜（CSS Transform，默认不持续计算）
+  // 3D 封面：鼠标悬停轻微倾斜（CSS Transform，默认不持续计算）
   let tiltX = $state(0);
   let tiltY = $state(0);
-
   function onArtMove(e: MouseEvent) {
-    const el = e.currentTarget as HTMLElement;
-    const r = el.getBoundingClientRect();
-    // 归一化到 -1..1，再限制最大倾斜 6 度
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     tiltY = ((e.clientX - r.left) / r.width - 0.5) * 12;
     tiltX = -((e.clientY - r.top) / r.height - 0.5) * 12;
   }
@@ -96,130 +105,286 @@
     const t = Math.max(0, lyrics.lines[index].timeMs - lyrics.offsetMs);
     playerApi.seek(t / 1000).catch(console.error);
   }
+
+  function togglePlay() {
+    playerApi[ps.playing ? 'pause' : 'play']()
+      .then((s) => playerStore.update(s))
+      .catch(console.error);
+  }
+  function prev() {
+    playerApi.previous().then((s) => playerStore.update(s)).catch(console.error);
+  }
+  function next() {
+    playerApi.next().then((s) => playerStore.update(s)).catch(console.error);
+  }
+
+  function cycleMode() {
+    const order: PlayMode[] = ['listLoop', 'sequential', 'singleLoop', 'shuffle'];
+    const idx = order.indexOf(ps.mode);
+    playerApi
+      .setMode(order[(idx + 1) % order.length])
+      .then((s) => playerStore.update(s))
+      .catch(console.error);
+  }
+
+  const ModeIcon = $derived(
+    ps.mode === 'shuffle' ? Shuffle
+      : ps.mode === 'singleLoop' ? Repeat1
+      : ps.mode === 'sequential' ? ArrowRightLeft
+      : Repeat,
+  );
+  const modeTitle = $derived(
+    ps.mode === 'shuffle' ? '随机播放'
+      : ps.mode === 'singleLoop' ? '单曲循环'
+      : ps.mode === 'sequential' ? '顺序播放'
+      : '列表循环',
+  );
+
+  let favDone = $state(false);
+  async function addFavorite() {
+    if (ps.currentSongId === null) return;
+    const song = await playerApi.getCurrentSong().catch(() => null);
+    if (!song || song.sourceType === 'remote') return;
+    try {
+      const res = await manageApi.favoriteSongs([song]);
+      if (res.added > 0) {
+        favDone = true;
+        setTimeout(() => (favDone = false), 1600);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  }
 </script>
 
-<div class="now-playing">
+<div class="stage">
   <AlbumBackdrop />
+
   <button class="close" onclick={onclose} title="收起播放详情" aria-label="收起播放详情">
-    <X size={18} />
+    <X size={17} />
   </button>
 
-  <div class="stage">
-    <!-- 3D 封面：悬停轻微倾斜；黑胶模式下缓慢旋转（可独立关闭） -->
-    <div
-      class="artwork"
-      class:vinyl={visualStore.vinyl}
-      role="img"
-      aria-label={ps.currentSongTitle ? `${ps.currentSongTitle} 的专辑封面` : '专辑封面'}
-      onmousemove={onArtMove}
-      onmouseleave={onArtLeave}
-      style="transform: perspective(900px) rotateX({tiltX}deg) rotateY({tiltY}deg)"
-    >
-      {#if cover}
-        <img src={cover} alt="专辑封面" />
+  <div class="card">
+    <!-- 顶部：播放状态 + 模式切换 -->
+    <header class="card-head">
+      <span class="status">{ps.playing ? 'PLAYING' : 'PAUSED'}</span>
+      <div class="modes" role="tablist" aria-label="显示模式">
+        <button
+          role="tab"
+          aria-selected={mode === 'art'}
+          class:active={mode === 'art'}
+          onclick={() => (mode = 'art')}
+        >ART</button>
+        <button
+          role="tab"
+          aria-selected={mode === 'lyrics'}
+          class:active={mode === 'lyrics'}
+          onclick={() => (mode = 'lyrics')}
+        >LYRICS</button>
+      </div>
+    </header>
+
+    <!-- 主体：艺术模式 / 歌词模式 -->
+    <div class="card-body" class:is-lyrics={mode === 'lyrics'}>
+      {#if mode === 'art'}
+        <div
+          class="artwork"
+          class:vinyl={visualStore.vinyl}
+          role="img"
+          aria-label={ps.currentSongTitle ? `${ps.currentSongTitle} 的专辑封面` : '专辑封面'}
+          onmousemove={onArtMove}
+          onmouseleave={onArtLeave}
+          style="transform: perspective(900px) rotateX({tiltX}deg) rotateY({tiltY}deg)"
+        >
+          {#if cover}
+            <img src={cover} alt="专辑封面" />
+          {:else}
+            <Music2 size={56} strokeWidth={1.2} />
+          {/if}
+        </div>
+        <div class="meta">
+          <h1 class="song-title">{ps.currentSongTitle || '暂无播放'}</h1>
+          <p class="song-artist">{ps.currentSongArtist || '—'}</p>
+          <div class="badges">
+            <span class="chip">{modeTitle}</span>
+            {#if ps.queueLen > 0}<span class="chip">队列 {ps.queueLen} 首</span>{/if}
+          </div>
+        </div>
       {:else}
-        <Music2 size={56} strokeWidth={1.3} />
+        <div class="lyrics" bind:this={scroller}>
+          {#if !lyrics || lyrics.lines.length === 0}
+            <div class="lyrics-empty">
+              <Disc3 size={30} strokeWidth={1.3} />
+              <p class="empty-title">暂无歌词</p>
+              <p class="empty-desc">本地歌曲会读取同名 .lrc；酷狗歌曲在播放时在线获取并缓存。</p>
+            </div>
+          {:else}
+            <div class="lyric-lines">
+              {#each lyrics.lines as line, i (i)}
+                <button
+                  type="button"
+                  class="lyric-line"
+                  class:active={i === activeIndex}
+                  class:past={i < activeIndex}
+                  aria-current={i === activeIndex ? 'true' : undefined}
+                  onclick={() => seekTo(i)}
+                >
+                  {line.text || '♪'}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
       {/if}
     </div>
 
-    <div class="meta">
-      <h2 class="song-title">{ps.currentSongTitle || '暂无播放'}</h2>
-      <p class="song-artist">{ps.currentSongArtist || '—'}</p>
-      <div class="badges">
-        <span class="chip">{ps.mode === 'shuffle' ? '随机播放' : ps.mode === 'singleLoop' ? '单曲循环' : ps.mode === 'sequential' ? '顺序播放' : '列表循环'}</span>
-        {#if ps.queueLen > 0}<span class="chip">队列 {ps.queueLen} 首</span>{/if}
+    <!-- 底部：控制 + 进度 -->
+    <footer class="card-foot">
+      <div class="controls">
+        <button class="icon-btn" onclick={cycleMode} title={modeTitle} aria-label={modeTitle}>
+          <ModeIcon size={17} />
+        </button>
+        <button class="icon-btn" onclick={prev} title="上一首" aria-label="上一首">
+          <SkipBack size={18} fill="currentColor" />
+        </button>
+        <button class="play-btn" onclick={togglePlay} title={ps.playing ? '暂停' : '播放'} aria-label={ps.playing ? '暂停' : '播放'}>
+          {#if ps.playing}<Pause size={20} fill="currentColor" />{:else}<Play size={20} fill="currentColor" />{/if}
+        </button>
+        <button class="icon-btn" onclick={next} title="下一首" aria-label="下一首">
+          <SkipForward size={18} fill="currentColor" />
+        </button>
+        <button class="icon-btn fav" class:is-active={favDone} onclick={addFavorite} disabled={ps.currentSongId === null} title={favDone ? '已加入收藏' : '添加到收藏'} aria-label="添加到收藏">
+          {#if favDone}<Check size={17} />{:else}<Heart size={17} />{/if}
+        </button>
       </div>
-    </div>
-  </div>
 
-  <div class="lyrics" bind:this={scroller}>
-    {#if !lyrics || lyrics.lines.length === 0}
-      <div class="lyrics-empty">
-        <Disc3 size={28} strokeWidth={1.4} />
-        <p class="empty-title">暂无歌词</p>
-        <p class="empty-desc">
-          本地歌曲会自动读取同名 .lrc 文件；酷狗歌曲会在播放时在线获取并缓存。
-        </p>
+      <div class="progress">
+        <span class="time t-num">{formatDuration(positionSec)}</span>
+        <div
+          class="bar"
+          role="progressbar"
+          aria-label="播放进度"
+          aria-valuemin="0"
+          aria-valuemax={Math.round(durationSec)}
+          aria-valuenow={Math.round(positionSec)}
+        >
+          <div class="bar-fill" style="width:{progressPct}%"></div>
+        </div>
+        <span class="time t-num">{formatDuration(durationSec)}</span>
       </div>
-    {:else}
-      <div class="lyric-lines">
-        {#each lyrics.lines as line, i (i)}
-          <button
-            type="button"
-            class="lyric-line"
-            class:active={i === activeIndex}
-            class:past={i < activeIndex}
-            aria-current={i === activeIndex ? 'true' : undefined}
-            onclick={() => seekTo(i)}
-          >
-            {line.text || '♪'}
-          </button>
-        {/each}
-      </div>
-    {/if}
+    </footer>
   </div>
 </div>
 
 <style>
-  .now-playing {
+  /* 整页：动态氛围背景 + 居中卡片（对齐参考图的双层结构） */
+  .stage {
     position: relative;
-    display: grid;
-    grid-template-columns: minmax(0, 46%) minmax(0, 54%);
-    gap: 40px;
     height: 100%;
-    padding: 28px 40px 8px;
-    max-width: 1180px;
-    margin: 0 auto;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    overflow: hidden;
   }
 
   .close {
     position: absolute;
     top: 18px;
-    right: 22px;
+    right: 20px;
+    z-index: 3;
     display: grid;
     place-items: center;
     width: 34px;
     height: 34px;
-    border: none;
-    border-radius: var(--r-sm);
-    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 50%;
+    background: rgba(20, 22, 28, 0.6);
     color: var(--text-muted);
     cursor: pointer;
-    z-index: 2;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
   }
   .close:hover {
-    background: var(--panel-hover);
+    background: rgba(40, 44, 54, 0.9);
     color: var(--text);
   }
 
-  .stage {
+  .card {
+    position: relative;
+    z-index: 1;
     display: flex;
     flex-direction: column;
-    justify-content: center;
-    gap: 22px;
-    min-width: 0;
+    width: min(1040px, 100%);
+    height: min(680px, 100%);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 22px;
+    background: rgba(15, 17, 22, 0.72);
+    backdrop-filter: blur(36px) saturate(1.1);
+    box-shadow: 0 40px 100px rgba(0, 0, 0, 0.55);
+    overflow: hidden;
   }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 22px 0;
+  }
+  .status {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    color: var(--text-faint);
+  }
+  .modes {
+    display: flex;
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--r-full);
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .modes button {
+    padding: 5px 14px;
+    border: none;
+    border-radius: var(--r-full);
+    background: transparent;
+    color: var(--text-faint);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .modes button.active {
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--text);
+  }
+
+  .card-body {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 44px;
+    padding: 28px 44px;
+  }
+  .card-body.is-lyrics {
+    grid-template-columns: 1fr;
+    padding: 12px 0 0;
+  }
+
   .artwork {
-    width: min(380px, 100%);
+    width: 100%;
     aspect-ratio: 1;
+    max-height: 100%;
+    display: grid;
+    place-items: center;
+    border-radius: 16px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-faint);
+    box-shadow: 0 28px 64px rgba(0, 0, 0, 0.6);
     transition: transform 220ms var(--ease), box-shadow 220ms var(--ease);
-    /* 播放时的柔和光晕，颜色跟随专辑主色 */
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.06);
-  }
-  /* 黑胶模式：封面缓慢旋转，可独立关闭（需求：默认不要一直转） */
-  .artwork.vinyl {
-    border-radius: 50%;
-    animation: vinyl-spin 20s linear infinite;
-  }
-  @keyframes vinyl-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .artwork.vinyl {
-      animation: none;
-    }
   }
   .artwork img {
     width: 100%;
@@ -227,65 +392,92 @@
     object-fit: cover;
     display: block;
   }
+  .artwork.vinyl {
+    border-radius: 50%;
+    animation: vinyl-spin 20s linear infinite;
+  }
+  @keyframes vinyl-spin {
+    to { transform: rotate(360deg); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .artwork.vinyl { animation: none; }
+  }
+
   .meta {
     min-width: 0;
   }
   .song-title {
     margin: 0;
-    font-size: 24px;
-    font-weight: 650;
-    letter-spacing: -0.015em;
-    line-height: 1.25;
+    font-size: 40px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.1;
+    color: #fff;
+    overflow-wrap: anywhere;
   }
   .song-artist {
-    margin: 8px 0 0;
-    font-size: 13px;
-    color: var(--text-muted);
+    margin: 14px 0 0;
+    font-size: 16px;
+    color: rgba(255, 255, 255, 0.66);
   }
   .badges {
     display: flex;
     gap: 8px;
-    margin-top: 14px;
+    margin-top: 20px;
+    flex-wrap: wrap;
+  }
+  .chip {
+    padding: 5px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: var(--r-full);
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.6);
   }
 
   .lyrics {
     height: 100%;
     overflow-y: auto;
-    padding: 60px 8px 120px;
-    mask-image: linear-gradient(to bottom, transparent, #000 12%, #000 82%, transparent);
+    padding: 8px 40px 24px;
+    mask-image: linear-gradient(to bottom, transparent, #000 10%, #000 88%, transparent);
   }
   .lyric-lines {
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 16px;
+    padding: 40% 0;
   }
-  /* 歌词行是真按钮：div[role=button] 只响应 Enter，空格键无法跳转，
-     读屏也不会把它当控件。改成 button 后 Enter/空格/角色都免费拿到。 */
   .lyric-line {
     display: block;
     width: 100%;
     border: none;
     background: transparent;
     font: inherit;
-    text-align: left;
-    font-size: 15px;
-    line-height: 1.6;
-    color: var(--text-muted);
+    text-align: center;
+    font-size: 17px;
+    line-height: 1.55;
+    color: rgba(255, 255, 255, 0.75);
     cursor: pointer;
     border-radius: var(--r-sm);
     padding: 2px 8px;
-    transition: color var(--t-base) var(--ease), font-size var(--t-base) var(--ease);
+    opacity: 0.42;
+    filter: blur(0.3px);
+    transition: color var(--t-base) var(--ease), font-size var(--t-base) var(--ease),
+      opacity var(--t-base) var(--ease), filter var(--t-base) var(--ease);
   }
   .lyric-line:hover {
-    color: var(--text);
+    color: #fff;
+    opacity: 0.8;
+    filter: none;
   }
   .lyric-line.past {
-    opacity: 0.5;
+    opacity: 0.26;
   }
   .lyric-line.active {
-    color: var(--accent);
-    font-size: 18px;
-    font-weight: 600;
+    color: #fff;
+    font-size: 24px;
+    font-weight: 650;
+    opacity: 1;
+    filter: none;
   }
 
   .lyrics-empty {
@@ -295,43 +487,114 @@
     justify-content: center;
     gap: 10px;
     height: 100%;
+    color: rgba(255, 255, 255, 0.5);
     text-align: center;
-    color: var(--text-muted);
   }
-  .lyrics-empty .empty-title {
+  .empty-title {
     margin: 0;
     font-size: 15px;
     font-weight: 600;
-    color: var(--text);
+    color: rgba(255, 255, 255, 0.8);
   }
-  .lyrics-empty .empty-desc {
+  .empty-desc {
     margin: 0;
     max-width: 320px;
     font-size: 12px;
     line-height: 1.7;
   }
 
-  @media (max-width: 1100px) {
-    .now-playing {
-      grid-template-columns: minmax(0, 1fr);
+  .card-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 0 44px 20px;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+  }
+  .controls :global(.icon-btn) {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: rgba(255, 255, 255, 0.7);
+  }
+  .controls :global(.icon-btn:hover) {
+    background: rgba(255, 255, 255, 0.09);
+    color: #fff;
+  }
+  .controls :global(.icon-btn.is-active) {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  .play-btn {
+    display: grid;
+    place-items: center;
+    width: 54px;
+    height: 54px;
+    border: none;
+    border-radius: 50%;
+    background: #fff;
+    color: #14161c;
+    cursor: pointer;
+    transition: transform var(--t-fast) var(--ease), background var(--t-base) var(--ease);
+  }
+  .play-btn:hover {
+    transform: scale(1.06);
+  }
+  .play-btn:active {
+    transform: scale(0.97);
+  }
+
+  .progress {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .time {
+    min-width: 38px;
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.5);
+  }
+  .time:last-child {
+    text-align: right;
+  }
+  .bar {
+    flex: 1;
+    height: 3px;
+    border-radius: var(--r-full);
+    background: rgba(255, 255, 255, 0.14);
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: var(--r-full);
+    background: #fff;
+    transition: width 250ms linear;
+  }
+
+  /* 窄窗口：改为上下堆叠，保证封面与信息都不被压扁 */
+  @media (max-width: 860px) {
+    .card-body {
+      grid-template-columns: 1fr;
       gap: 20px;
-      padding: 20px 24px 8px;
-    }
-    .stage {
-      flex-direction: row;
-      align-items: center;
-      gap: 18px;
+      padding: 20px 24px;
+      justify-items: center;
     }
     .artwork {
-      width: 160px;
-      border-radius: var(--r-lg);
-      box-shadow: none;
+      width: min(260px, 60%);
+    }
+    .meta {
+      text-align: center;
     }
     .song-title {
-      font-size: 19px;
+      font-size: 28px;
     }
-    .lyrics {
-      padding: 10px 4px 40px;
+    .card-foot {
+      padding: 0 24px 16px;
     }
   }
 </style>
