@@ -32,7 +32,8 @@
           "$APPLOCALDATA/**",
           "$AUDIO/**",
           "$HOME/Music/**",
-          "$HOME/Downloads/**"
+          "$HOME/Downloads/**",
+          "$TEMP/**"
         ]
       }
     }

@@ -25,7 +25,18 @@
     : `border-radius:${radius}`}
 >
   {#if src && !failed}
-    <img {src} {alt} loading="lazy" decoding="async" onerror={() => (failed = true)} />
+    <img
+      {src}
+      {alt}
+      loading="lazy"
+      decoding="async"
+      onerror={() => {
+        // 封面加载失败原先只静默换成占位图标，排查时无从下手；
+        // 这里把实际请求的地址与原始路径打出来。
+        console.error('[cover] 封面加载失败', { src, path, url });
+        failed = true;
+      }}
+    />
   {:else}
     <Music2 size={Math.round((size > 0 ? size : 120) * 0.32)} strokeWidth={1.6} />
   {/if}
