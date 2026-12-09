@@ -100,6 +100,12 @@ pub fn init(app: &AppHandle) {
                 let update_tray = song_changed || playing_changed || queue_changed;
                 let ui_app = app.clone();
 
+                // 没有任何系统 UI 需要更新时，不要派发主线程闭包。
+                // 旧实现每 250ms 都 run_on_main_thread 一次，即使什么都没变。
+                if track.is_none() && !update_playback && !update_tray && timeline.is_none() {
+                    continue;
+                }
+
                 let _ = app.run_on_main_thread(move || {
                     if let Some(track) = &track {
                         let title = if track.title.trim().is_empty() {

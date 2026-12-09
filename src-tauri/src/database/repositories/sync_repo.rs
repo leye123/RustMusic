@@ -1,10 +1,38 @@
 //! 第三方平台同步数据仓储：remote_tracks / remote_playlists / remote_favorites / sync_history。
 //! 关键规则：按 provider_id + remote_id 去重；平台删除时标记 is_deleted，不物理删除。
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::domain::song::now_secs;
 use crate::domain::{RemotePlaylist, RemoteTrack, SyncReport};
+
+/// 单条 SQL 的绑定参数上限。
+///
+/// SQLite 的 SQLITE_MAX_VARIABLE_NUMBER 在老版本是 999（3.32 之后才是 32766），
+/// 批量查询按 500 分块，兼容老版本的同时也避免超长 IN 列表的解析开销。
+const PARAM_CHUNK: usize = 500;
+
+/// 从标准 12 列的 remote_tracks 查询结果构造 RemoteTrack。
+///
+/// 所有 `SELECT id, provider_id, remote_id, album_audio_id, title, artist, album,
+/// duration, cover_url, external_url, added_at, synced_at` 都必须走这个映射，
+/// 避免每个查询各写一份、列顺序一旦走偏就静默读错字段。
+fn row_to_remote_track(r: &Row<'_>) -> rusqlite::Result<RemoteTrack> {
+    Ok(RemoteTrack {
+        id: r.get(0)?,
+        provider_id: r.get(1)?,
+        remote_id: r.get(2)?,
+        album_audio_id: r.get(3)?,
+        title: r.get(4)?,
+        artist: r.get(5)?,
+        album: r.get(6)?,
+        duration: r.get::<_, i64>(7)? as u32,
+        cover_url: r.get(8)?,
+        external_url: r.get(9)?,
+        added_at: r.get(10)?,
+        synced_at: r.get(11)?,
+    })
+}
 
 // ===== remote_tracks =====
 
@@ -52,13 +80,7 @@ pub fn list_remote_tracks(conn: &Connection, provider_id: &str) -> rusqlite::Res
         "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration, cover_url, external_url, added_at, synced_at
          FROM remote_tracks WHERE provider_id=?1 AND is_deleted=0 ORDER BY added_at DESC",
     )?;
-    let rows = stmt.query_map(params![provider_id], |r| Ok(RemoteTrack {
-        id: r.get(0)?, provider_id: r.get(1)?, remote_id: r.get(2)?,
-        album_audio_id: r.get(3)?,
-        title: r.get(4)?, artist: r.get(5)?, album: r.get(6)?,
-        duration: r.get::<_, i64>(7)? as u32, cover_url: r.get(8)?,
-        external_url: r.get(9)?, added_at: r.get(10)?, synced_at: r.get(11)?,
-    }))?;
+    let rows = stmt.query_map(params![provider_id], row_to_remote_track)?;
     let mut out = Vec::new();
     for r in rows { out.push(r?); }
     Ok(out)
@@ -144,13 +166,7 @@ pub fn list_playlist_tracks(
          WHERE p.provider_id=?1 AND p.remote_id=?2 AND p.is_deleted=0 AND t.is_deleted=0
          ORDER BY pt.position ASC, t.id ASC",
     )?;
-    let rows = stmt.query_map(params![provider_id, playlist_remote_id], |r| Ok(RemoteTrack {
-        id: r.get(0)?, provider_id: r.get(1)?, remote_id: r.get(2)?,
-        album_audio_id: r.get(3)?,
-        title: r.get(4)?, artist: r.get(5)?, album: r.get(6)?,
-        duration: r.get::<_, i64>(7)? as u32, cover_url: r.get(8)?,
-        external_url: r.get(9)?, added_at: r.get(10)?, synced_at: r.get(11)?,
-    }))?;
+    let rows = stmt.query_map(params![provider_id, playlist_remote_id], row_to_remote_track)?;
     let mut out = Vec::new();
     for r in rows { out.push(r?); }
     Ok(out)
@@ -167,14 +183,47 @@ pub fn find_remote_track(
                 cover_url, external_url, added_at, synced_at
          FROM remote_tracks WHERE provider_id=?1 AND remote_id=?2 AND is_deleted=0",
         params![provider_id, remote_id],
-        |r| Ok(RemoteTrack {
-            id: r.get(0)?, provider_id: r.get(1)?, remote_id: r.get(2)?,
-            album_audio_id: r.get(3)?,
-            title: r.get(4)?, artist: r.get(5)?, album: r.get(6)?,
-            duration: r.get::<_, i64>(7)? as u32, cover_url: r.get(8)?,
-            external_url: r.get(9)?, added_at: r.get(10)?, synced_at: r.get(11)?,
-        }),
+        row_to_remote_track,
     ).optional()
+}
+
+/// 按 remote_id 批量查远程歌曲，返回 `remote_id -> 记录`。
+///
+/// - 已标记失效（`is_deleted=1`）的记录不会返回，与 `find_remote_track` 一致；
+/// - 按 `PARAM_CHUNK` 分块，id 列表再长也不会撞上 SQLite 变量数上限；
+/// - 调用方按自己的 id 顺序查表即可保持顺序与重复项（队列恢复依赖这一点）。
+pub fn find_remote_tracks(
+    conn: &Connection,
+    provider_id: &str,
+    remote_ids: &[String],
+) -> rusqlite::Result<std::collections::HashMap<String, RemoteTrack>> {
+    let mut out = std::collections::HashMap::new();
+    if remote_ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in remote_ids.chunks(PARAM_CHUNK) {
+        // 显式编号：provider_id 固定占 ?1，IN 列表从 ?2 开始，避免与自动编号混淆
+        let placeholders: Vec<String> = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect();
+        let sql = format!(
+            "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
+                    cover_url, external_url, added_at, synced_at
+             FROM remote_tracks
+             WHERE provider_id=?1 AND is_deleted=0 AND remote_id IN ({})",
+            placeholders.join(",")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        args.push(&provider_id);
+        for rid in chunk {
+            args.push(rid);
+        }
+        let rows = stmt.query_map(args.as_slice(), row_to_remote_track)?;
+        for r in rows {
+            let t = r?;
+            out.insert(t.remote_id.clone(), t);
+        }
+    }
+    Ok(out)
 }
 
 /// 按远程表主键 id 查歌曲（云端歌曲在播放状态里用 -1_000_000-row_id 作为 song.id）
@@ -187,13 +236,7 @@ pub fn find_remote_track_by_row_id(
                 cover_url, external_url, added_at, synced_at
          FROM remote_tracks WHERE id=?1",
         params![row_id],
-        |r| Ok(RemoteTrack {
-            id: r.get(0)?, provider_id: r.get(1)?, remote_id: r.get(2)?,
-            album_audio_id: r.get(3)?,
-            title: r.get(4)?, artist: r.get(5)?, album: r.get(6)?,
-            duration: r.get::<_, i64>(7)? as u32, cover_url: r.get(8)?,
-            external_url: r.get(9)?, added_at: r.get(10)?, synced_at: r.get(11)?,
-        }),
+        row_to_remote_track,
     ).optional()
 }
 
@@ -249,13 +292,7 @@ pub fn list_remote_favorites(conn: &Connection, provider_id: &str) -> rusqlite::
          WHERE f.provider_id=?1 AND t.is_deleted=0
          ORDER BY f.position ASC, f.created_at DESC",
     )?;
-    let rows = stmt.query_map(params![provider_id], |r| Ok(RemoteTrack {
-        id: r.get(0)?, provider_id: r.get(1)?, remote_id: r.get(2)?,
-        album_audio_id: r.get(3)?,
-        title: r.get(4)?, artist: r.get(5)?, album: r.get(6)?,
-        duration: r.get::<_, i64>(7)? as u32, cover_url: r.get(8)?,
-        external_url: r.get(9)?, added_at: r.get(10)?, synced_at: r.get(11)?,
-    }))?;
+    let rows = stmt.query_map(params![provider_id], row_to_remote_track)?;
     let mut out = Vec::new();
     for r in rows { out.push(r?); }
     Ok(out)
@@ -288,13 +325,7 @@ pub fn list_tracks_with_cover(
          WHERE provider_id=?1 AND is_deleted=0 AND cover_url IS NOT NULL AND cover_url<>''
          ORDER BY id DESC LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![provider_id, limit], |r| Ok(RemoteTrack {
-        id: r.get(0)?, provider_id: r.get(1)?, remote_id: r.get(2)?,
-        album_audio_id: r.get(3)?,
-        title: r.get(4)?, artist: r.get(5)?, album: r.get(6)?,
-        duration: r.get::<_, i64>(7)? as u32, cover_url: r.get(8)?,
-        external_url: r.get(9)?, added_at: r.get(10)?, synced_at: r.get(11)?,
-    }))?;
+    let rows = stmt.query_map(params![provider_id, limit], row_to_remote_track)?;
     let mut out = Vec::new();
     for r in rows { out.push(r?); }
     Ok(out)
@@ -313,13 +344,7 @@ pub fn list_tracks_missing_cover(
          WHERE provider_id=?1 AND is_deleted=0 AND (cover_url IS NULL OR cover_url='')
          ORDER BY id DESC LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![provider_id, limit], |r| Ok(RemoteTrack {
-        id: r.get(0)?, provider_id: r.get(1)?, remote_id: r.get(2)?,
-        album_audio_id: r.get(3)?,
-        title: r.get(4)?, artist: r.get(5)?, album: r.get(6)?,
-        duration: r.get::<_, i64>(7)? as u32, cover_url: r.get(8)?,
-        external_url: r.get(9)?, added_at: r.get(10)?, synced_at: r.get(11)?,
-    }))?;
+    let rows = stmt.query_map(params![provider_id, limit], row_to_remote_track)?;
     let mut out = Vec::new();
     for r in rows { out.push(r?); }
     Ok(out)
@@ -589,6 +614,36 @@ mod tests {
         let list2 = recently_played_remote(&conn, "kugou", 10).unwrap();
         assert_eq!(list2.len(), 2);
         assert_eq!(list2[0].0.remote_id, "h1");
+    }
+
+    #[test]
+    fn find_remote_tracks_batches_across_chunks_and_skips_deleted() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        upsert_remote_tracks(&conn, &[track("b1"), track("b2")]).unwrap();
+        // 失效记录不返回，与 find_remote_track 保持一致
+        conn.execute("UPDATE remote_tracks SET is_deleted=1 WHERE remote_id='b2'", []).unwrap();
+
+        let ids: Vec<String> = vec!["b1".into(), "b2".into(), "missing".into()];
+        let map = find_remote_tracks(&conn, "kugou", &ids).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["b1"].remote_id, "b1");
+        assert!(!map.contains_key("b2"));
+        assert!(!map.contains_key("missing"));
+
+        // 1200 个 id 跨 PARAM_CHUNK 分块，必须全部取回
+        let many: Vec<RemoteTrack> = (0..1200).map(|i| track(&format!("m{}", i))).collect();
+        upsert_remote_tracks(&conn, &many).unwrap();
+        let many_ids: Vec<String> = (0..1200).map(|i| format!("m{}", i)).collect();
+        let map2 = find_remote_tracks(&conn, "kugou", &many_ids).unwrap();
+        assert_eq!(map2.len(), 1200);
+        assert_eq!(map2["m0"].title, "Tm0");
+        assert_eq!(map2["m1199"].title, "Tm1199");
+
+        // 空列表不产生 SQL
+        assert!(find_remote_tracks(&conn, "kugou", &[]).unwrap().is_empty());
+        // 其他平台的数据不串台
+        assert!(find_remote_tracks(&conn, "other", &many_ids).unwrap().is_empty());
     }
 
     #[test]

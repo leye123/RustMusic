@@ -346,13 +346,13 @@ pub async fn play_remote_ids(
 ) -> Result<PlayerState, String> {
     let tracks = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for rid in &remote_ids {
-            if let Ok(Some(t)) = sync_repo::find_remote_track(&conn, "kugou", rid) {
-                out.push(t);
-            }
-        }
-        out
+        // 批量查询：按传入顺序取用，保留重复项（重复曲目在队列里是合法的）
+        let map = sync_repo::find_remote_tracks(&conn, "kugou", &remote_ids)
+            .map_err(|e| e.to_string())?;
+        remote_ids
+            .iter()
+            .filter_map(|rid| map.get(rid).cloned())
+            .collect::<Vec<_>>()
     };
     if tracks.is_empty() {
         return Err("没有可播放的云端歌曲，请先在「我的收藏 → 酷狗」同步".to_string());
@@ -447,13 +447,12 @@ pub fn queue_add_remote(
     let mut queue = state.queue();
     let tracks = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for rid in &remote_ids {
-            if let Ok(Some(t)) = sync_repo::find_remote_track(&conn, "kugou", rid) {
-                out.push(t);
-            }
-        }
-        out
+        let map = sync_repo::find_remote_tracks(&conn, "kugou", &remote_ids)
+            .map_err(|e| e.to_string())?;
+        remote_ids
+            .iter()
+            .filter_map(|rid| map.get(rid).cloned())
+            .collect::<Vec<_>>()
     };
     for track in tracks {
         let song = remote_track_to_song(&track);

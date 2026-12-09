@@ -46,8 +46,16 @@ pub fn list_music_directories(
 pub async fn scan_music(app: AppHandle, state: State<'_, AppState>) -> Result<ScanResult, String> {
     let scanner = state.scanner.clone();
     tokio::task::spawn_blocking(move || {
+        // 扫描器每处理一个文件就回调一次。旧实现每次都 emit，
+        // 1 万个文件就是 1 万个 IPC 事件（每个还带 current_path 字符串克隆）。
+        // 这里按 100ms 节流，结束/取消时必定补发一次，保证进度条能走到 100%。
+        let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
         scanner.scan(|progress: ScanProgress| {
-            let _ = app.emit("scan-progress", progress);
+            let terminal = progress.finished || progress.cancelled;
+            if terminal || last_emit.elapsed() >= std::time::Duration::from_millis(100) {
+                last_emit = std::time::Instant::now();
+                let _ = app.emit("scan-progress", progress);
+            }
         })
     })
     .await

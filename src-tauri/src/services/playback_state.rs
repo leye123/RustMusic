@@ -75,19 +75,38 @@ pub fn load_queue(conn: &Connection) -> Option<(Vec<Song>, usize)> {
         return None;
     }
 
+    // 批量取回：本地 id 一次查询、云端 remote_id 一次查询。
+    // 改之前是每个条目各查一次，3000 条队列就是 3000 次单行查询，且每次启动都要跑一遍。
+    let local_ids: Vec<i64> = snapshot
+        .items
+        .iter()
+        .filter(|e| e.k == "l")
+        .filter_map(|e| e.id)
+        .collect();
+    let remote_ids: Vec<String> = snapshot
+        .items
+        .iter()
+        .filter(|e| e.k == "r")
+        .filter_map(|e| e.rid.clone())
+        .collect();
+
+    let local_map: std::collections::HashMap<i64, Song> = song_repo::get_by_ids(conn, &local_ids)
+        .ok()?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let remote_map = sync_repo::find_remote_tracks(conn, "kugou", &remote_ids).ok()?;
+
     let mut songs: Vec<Song> = Vec::new();
     let mut index = 0usize;
     for (i, entry) in snapshot.items.iter().enumerate() {
         let song = match entry.k.as_str() {
-            "l" => entry
-                .id
-                .and_then(|id| song_repo::get_by_ids(conn, &[id]).ok()?.into_iter().next()),
-            "r" => entry.rid.as_ref().and_then(|rid| {
-                sync_repo::find_remote_track(conn, "kugou", rid)
-                    .ok()
-                    .flatten()
-                    .map(|t| crate::commands::player::remote_track_to_song(&t))
-            }),
+            "l" => entry.id.and_then(|id| local_map.get(&id).cloned()),
+            "r" => entry
+                .rid
+                .as_ref()
+                .and_then(|rid| remote_map.get(rid))
+                .map(crate::commands::player::remote_track_to_song),
             _ => None,
         };
         if let Some(song) = song {
@@ -208,6 +227,78 @@ mod tests {
         assert!(load_mode(&conn).is_none());
         save_mode(&conn, PlayMode::SingleLoop).unwrap();
         assert_eq!(load_mode(&conn), Some(PlayMode::SingleLoop));
+    }
+
+    #[test]
+    fn load_queue_restores_duplicates_remote_and_skips_missing() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+
+        // 本地 3 首
+        let mut local_ids = Vec::new();
+        for t in ["a", "b", "c"] {
+            local_ids.push(song_repo::upsert_local(&conn, &local(0, t)).unwrap());
+        }
+        // 云端 2 首
+        let mk_track = |rid: &str, title: &str| crate::domain::RemoteTrack {
+            id: 0,
+            provider_id: "kugou".into(),
+            remote_id: rid.into(),
+            album_audio_id: None,
+            title: title.into(),
+            artist: "歌手".into(),
+            album: "专辑".into(),
+            duration: 100,
+            cover_url: None,
+            external_url: None,
+            added_at: None,
+            synced_at: crate::domain::song::now_secs(),
+        };
+        let tracks = vec![mk_track("r1", "云一"), mk_track("r2", "云二")];
+        sync_repo::upsert_remote_tracks(&conn, &tracks).unwrap();
+        let remote_songs: Vec<Song> = tracks
+            .iter()
+            .map(crate::commands::player::remote_track_to_song)
+            .collect();
+
+        let by_id = |id: i64| song_repo::get_by_ids(&conn, &[id]).unwrap()[0].clone();
+        let mut queue = vec![
+            by_id(local_ids[0]),
+            remote_songs[0].clone(),
+            by_id(local_ids[1]),
+            remote_songs[1].clone(),
+            by_id(local_ids[2]),
+        ];
+        // 队列里重复出现同一首：批量恢复不能把它合并掉
+        queue.push(queue[0].clone());
+        save_queue(&conn, &queue, 3).unwrap();
+
+        let (loaded, index) = load_queue(&conn).unwrap();
+        assert_eq!(loaded.len(), 6);
+        assert_eq!(loaded[0].id, queue[0].id);
+        assert_eq!(loaded[1].remote_id.as_deref(), Some("r1"));
+        assert_eq!(loaded[3].remote_id.as_deref(), Some("r2"));
+        assert_eq!(loaded[5].id, queue[0].id, "重复曲目必须重复恢复");
+        assert_eq!(index, 3, "索引应指向原队列第 3 项");
+
+        // 库里不存在的条目、未知类型都被跳过，其余保持顺序
+        let snapshot = QueueSnapshot {
+            items: vec![
+                QueueEntry { k: "l".into(), id: Some(local_ids[0]), rid: None },
+                QueueEntry { k: "l".into(), id: Some(987_654_321), rid: None },
+                QueueEntry { k: "r".into(), id: None, rid: Some("r2".into()) },
+                QueueEntry { k: "x".into(), id: None, rid: None },
+                QueueEntry { k: "r".into(), id: None, rid: Some("不存在的云端歌曲".into()) },
+            ],
+            index: 2,
+        };
+        settings_repo::set(&conn, KEY_QUEUE, &serde_json::to_string(&snapshot).unwrap()).unwrap();
+        let (loaded, index) = load_queue(&conn).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, local_ids[0]);
+        assert_eq!(loaded[1].remote_id.as_deref(), Some("r2"));
+        // 原 index=2 那一项（r2）恢复成功，它是最后一个 i<=index 的可恢复项
+        assert_eq!(index, 1);
     }
 
     #[test]

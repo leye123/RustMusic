@@ -156,25 +156,37 @@ fn query_songs_scoped(
 }
 
 /// 统计歌曲总数（可按查询过滤）
+/// 单条 SQL 的绑定参数上限（老版本 SQLite 是 999），批量查询按 500 分块。
+const PARAM_CHUNK: usize = 500;
+
 /// 按 id 列表批量取歌曲，并保持传入顺序（用于"批量播放选中歌曲"）
+///
+/// - 传入重复 id 时会重复返回同一首歌（队列恢复依赖这一点）；
+/// - 库里不存在的 id 会被跳过；
+/// - 按 `PARAM_CHUNK` 分块，id 列表再长也不会撞上 SQLite 变量数上限。
 pub fn get_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Song>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = vec!["?"; ids.len()].join(",");
-    let sql = format!(
-        "SELECT {} FROM songs WHERE id IN ({})",
-        SONG_COLUMNS, placeholders
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-    let rows = stmt.query_map(params.as_slice(), row_to_song)?;
-    let mut by_id = std::collections::HashMap::new();
-    for r in rows {
-        let song = r?;
-        by_id.insert(song.id, song);
+    let mut by_id: std::collections::HashMap<i64, Song> = std::collections::HashMap::new();
+    for chunk in ids.chunks(PARAM_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT {} FROM songs WHERE id IN ({})",
+            SONG_COLUMNS, placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), row_to_song)?;
+        for r in rows {
+            let song = r?;
+            by_id.insert(song.id, song);
+        }
     }
-    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    // 用 get + cloned 而不是 remove：传入重复 id 时必须重复返回，
+    // 否则队列里重复出现的曲目会在批量恢复时被合并成一首。
+    Ok(ids.iter().filter_map(|id| by_id.get(id).cloned()).collect())
 }
 
 pub fn count_songs(conn: &Connection, query: Option<&str>) -> rusqlite::Result<i64> {
@@ -494,6 +506,37 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].title, "歌曲");
         assert_eq!(count_songs(&conn, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn get_by_ids_keeps_order_duplicates_and_chunks() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        // 1200 行：超过 PARAM_CHUNK(500)，必须跨分块取回
+        let mut ids = Vec::new();
+        for i in 0..1200 {
+            ids.push(upsert_local(&conn, &sample(&format!("C:/music/{}.mp3", i))).unwrap());
+        }
+
+        // 顺序按传入顺序，而不是 id 大小顺序
+        let mut reversed = ids.clone();
+        reversed.reverse();
+        let got = get_by_ids(&conn, &reversed).unwrap();
+        assert_eq!(got.len(), 1200);
+        assert_eq!(got.iter().map(|s| s.id).collect::<Vec<_>>(), reversed);
+
+        // 重复 id 必须重复返回：队列恢复依赖这一点，
+        // 用 remove() 实现的旧版本会把重复项合并成一首
+        let dup = vec![ids[0], ids[1], ids[0]];
+        let got = get_by_ids(&conn, &dup).unwrap();
+        assert_eq!(got.iter().map(|s| s.id).collect::<Vec<_>>(), dup);
+
+        // 不存在的 id 被跳过，其余仍按传入顺序返回
+        let mixed = vec![ids[2], 999_999_999, ids[3]];
+        let got = get_by_ids(&conn, &mixed).unwrap();
+        assert_eq!(got.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ids[2], ids[3]]);
+
+        assert!(get_by_ids(&conn, &[]).unwrap().is_empty());
     }
 
     #[test]

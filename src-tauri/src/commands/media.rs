@@ -85,18 +85,20 @@ pub async fn get_current_lyrics(state: State<'_, AppState>) -> Result<Lyrics, St
 /// 返回 None 表示无内嵌封面，前端应使用默认封面。
 #[tauri::command]
 pub fn get_cover(state: State<'_, AppState>, song_id: i64) -> Result<Option<String>, String> {
-    let info: Option<(String, i64)> = {
+    let path: Option<String> = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        let all = song_repo::query_songs(&conn, None, 10000, 0).map_err(|e| e.to_string())?;
-        all.into_iter()
-            .find(|s| s.id == song_id)
-            .and_then(|s| s.local_path.map(|p| (p, s.id)))
+        // 单行查询。旧实现加载整库（最多 10000 行）再线性查找，
+        // 列表页每页 50 首 x 4 并发会放大成几十万行读取，且全程持 DB 互斥锁。
+        song_repo::get_by_ids(&conn, &[song_id])
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find_map(|s| s.local_path)
     };
-    match info {
-        Some((path, id)) => {
-            let p = state.cover_cache.get_or_extract(id, Path::new(&path));
-            Ok(p.map(|p| p.to_string_lossy().to_string()))
-        }
+    match path {
+        Some(p) => Ok(state
+            .cover_cache
+            .get_or_extract(song_id, Path::new(&p))
+            .map(|p| p.to_string_lossy().to_string())),
         None => Ok(None),
     }
 }

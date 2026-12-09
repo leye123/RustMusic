@@ -20,7 +20,7 @@ use crate::domain::song::Song;
 use crate::domain::{BlockReason, PlaybackBlock};
 
 /// 推送给前端的播放状态快照
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerState {
     pub playing: bool,
@@ -386,23 +386,33 @@ impl AudioEngine {
         let meta = self.meta.clone();
         std::thread::Builder::new()
             .name("rustmusic-state-events".into())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(250));
-                let (title, artist, queue_len, song_id) =
-                    meta.lock().map(|g| g.clone()).unwrap_or_default();
-                let position_ms = state.position_ms.load(Ordering::Relaxed);
-                callback(PlayerState {
-                    playing: state.playing.load(Ordering::Relaxed),
-                    position_ms,
-                    duration_ms: state.duration_ms.load(Ordering::Relaxed),
-                    volume: state.volume.load(Ordering::Relaxed),
-                    muted: state.muted.load(Ordering::Relaxed),
-                    mode: state.mode(),
-                    current_song_id: song_id,
-                    current_song_title: title,
-                    current_song_artist: artist,
-                    queue_len,
-                });
+            .spawn(move || {
+                let mut last: Option<PlayerState> = None;
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let (title, artist, queue_len, song_id) =
+                        meta.lock().map(|g| g.clone()).unwrap_or_default();
+                    let snapshot = PlayerState {
+                        playing: state.playing.load(Ordering::Relaxed),
+                        position_ms: state.position_ms.load(Ordering::Relaxed),
+                        duration_ms: state.duration_ms.load(Ordering::Relaxed),
+                        volume: state.volume.load(Ordering::Relaxed),
+                        muted: state.muted.load(Ordering::Relaxed),
+                        mode: state.mode(),
+                        current_song_id: song_id,
+                        current_song_title: title,
+                        current_song_artist: artist,
+                        queue_len,
+                    };
+                    // 只在有变化时推送。旧实现无条件每 250ms 发一次：
+                    // 暂停/空闲/停止时每秒 4 次 IPC，前端再整体替换 $state，
+                    // 所有依赖播放状态的组件跟着重渲染 4 次/秒，纯属浪费。
+                    // 播放中 position_ms 持续变化，所以正常播放不受影响。
+                    if last.as_ref() != Some(&snapshot) {
+                        callback(snapshot.clone());
+                        last = Some(snapshot);
+                    }
+                }
             })
             .ok();
     }
