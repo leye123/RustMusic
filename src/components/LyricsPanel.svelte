@@ -1,5 +1,7 @@
 <script lang="ts">
   import { X, Music2, Disc3 } from '@lucide/svelte';
+  import AlbumBackdrop from './AlbumBackdrop.svelte';
+  import { visualStore } from '../stores/visual.svelte';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { mediaApi } from '../services/media';
   import { playerApi } from '../services/player';
@@ -57,6 +59,27 @@
       .catch(() => (cover = null));
   });
 
+  // 专辑氛围：驱动动态背景与 3D 封面（store 内部做了切歌竞态保护）
+  $effect(() => {
+    void visualStore.load(ps.currentSongId ?? null);
+  });
+
+  // 3D 封面：鼠标悬停时轻微倾斜（CSS Transform，默认不持续计算）
+  let tiltX = $state(0);
+  let tiltY = $state(0);
+
+  function onArtMove(e: MouseEvent) {
+    const el = e.currentTarget as HTMLElement;
+    const r = el.getBoundingClientRect();
+    // 归一化到 -1..1，再限制最大倾斜 6 度
+    tiltY = ((e.clientX - r.left) / r.width - 0.5) * 12;
+    tiltX = -((e.clientY - r.top) / r.height - 0.5) * 12;
+  }
+  function onArtLeave() {
+    tiltX = 0;
+    tiltY = 0;
+  }
+
   // 当前歌词自动居中
   $effect(() => {
     void activeIndex;
@@ -76,12 +99,22 @@
 </script>
 
 <div class="now-playing">
+  <AlbumBackdrop />
   <button class="close" onclick={onclose} title="收起播放详情" aria-label="收起播放详情">
     <X size={18} />
   </button>
 
   <div class="stage">
-    <div class="artwork">
+    <!-- 3D 封面：悬停轻微倾斜；黑胶模式下缓慢旋转（可独立关闭） -->
+    <div
+      class="artwork"
+      class:vinyl={visualStore.vinyl}
+      role="img"
+      aria-label={ps.currentSongTitle ? `${ps.currentSongTitle} 的专辑封面` : '专辑封面'}
+      onmousemove={onArtMove}
+      onmouseleave={onArtLeave}
+      style="transform: perspective(900px) rotateX({tiltX}deg) rotateY({tiltY}deg)"
+    >
       {#if cover}
         <img src={cover} alt="专辑封面" />
       {:else}
@@ -169,13 +202,24 @@
   .artwork {
     width: min(380px, 100%);
     aspect-ratio: 1;
-    border-radius: var(--r-xl);
-    overflow: hidden;
-    display: grid;
-    place-items: center;
-    background: var(--panel-hover);
-    color: var(--text-faint);
-    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.28);
+    transition: transform 220ms var(--ease), box-shadow 220ms var(--ease);
+    /* 播放时的柔和光晕，颜色跟随专辑主色 */
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  }
+  /* 黑胶模式：封面缓慢旋转，可独立关闭（需求：默认不要一直转） */
+  .artwork.vinyl {
+    border-radius: 50%;
+    animation: vinyl-spin 20s linear infinite;
+  }
+  @keyframes vinyl-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .artwork.vinyl {
+      animation: none;
+    }
   }
   .artwork img {
     width: 100%;

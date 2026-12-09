@@ -7,3 +7,4 @@ pub mod sync;
 pub mod system;
 pub mod auth;
 pub mod storage;
+pub mod visual;

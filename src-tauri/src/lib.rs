@@ -6,6 +6,7 @@ pub mod domain;
 pub mod error;
 pub mod library;
 pub mod lyrics;
+pub mod visual;
 pub mod providers;
 pub mod services;
 pub mod state;
@@ -295,6 +296,7 @@ pub fn run() {
             media_commands::remote_cover_paths,
             media_commands::prefetch_remote_covers,
             media_commands::clear_cover_cache,
+            crate::commands::visual::get_album_visual,
             provider_commands::list_providers,
             provider_commands::get_provider_status,
             provider_commands::provider_login,
