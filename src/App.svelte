@@ -20,6 +20,7 @@
 
   import { playerApi } from './services/player';
   import { playerStore } from './stores/player.svelte';
+  import { visualStore } from './stores/visual.svelte';
 
   type NavId =
     | 'home'
@@ -97,6 +98,15 @@
     localStorage.setItem('rustmusic-sidebar-collapsed', sidebarCollapsed ? '1' : '0');
   }
 
+  // 主内容区的大面积氛围背景：跟随当前歌曲的专辑配色。
+  // 没有在播歌曲时退回品牌紫的极淡氛围，避免整片死黑。
+  const ambience = $derived(visualStore.backdrop ? visualStore.current : null);
+  const ambienceStyle = $derived(
+    ambience
+      ? `--amb-1:${ambience.primary}; --amb-2:${ambience.secondary}; --amb-bg:${ambience.background}`
+      : '',
+  );
+
   onMount(() => {
     const saved = localStorage.getItem('rustmusic-theme');
     if (saved === 'light' || saved === 'dark') {
@@ -109,7 +119,11 @@
       .then((info) => (appInfo = info))
       .catch(() => {});
 
-    playerApi.onState((s) => playerStore.update(s)).then((un) => (unlistenPlayer = un));
+    playerApi.onState((s) => {
+      playerStore.update(s);
+      // 播放状态变化时同步加载专辑氛围（store 内部有切歌竞态保护）
+      void visualStore.load(s.currentSongId ?? null);
+    }).then((un) => (unlistenPlayer = un));
     playerApi.getState().then((s) => playerStore.update(s)).catch(() => {});
 
     listen<string>('player-error', (e) => showPlayerError(e.payload))
@@ -148,7 +162,9 @@
       ontoggle={toggleSidebar}
     />
 
-    <main class="main">
+    <main class="main" style={ambienceStyle}>
+      <!-- 大面积动态氛围背景：颜色来自当前专辑封面，纯装饰 -->
+      <div class="app-ambience" class:has-album={!!ambience} aria-hidden="true"></div>
       <TopBar
         title={pageInfo[currentPage].title}
         desc={pageInfo[currentPage].desc}
@@ -222,10 +238,39 @@
     flex: 1;
   }
   .main {
+    position: relative;
     display: flex;
     flex-direction: column;
     min-width: 0;
     flex: 1;
+    overflow: hidden;
+  }
+  /*
+   * 大面积氛围背景：两块超大径向渐变 + 强模糊，铺满整个内容区。
+   * 用 transform 而不是改尺寸来做模糊扩散，避免触发大面积重排。
+   */
+  .app-ambience {
+    position: absolute;
+    inset: -20%;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0.5;
+    background:
+      radial-gradient(46% 42% at 24% 18%, var(--amb-1, #6d6cf5) 0%, transparent 68%),
+      radial-gradient(50% 46% at 78% 26%, var(--amb-2, #3a3f6b) 0%, transparent 66%),
+      radial-gradient(60% 50% at 50% 96%, var(--amb-bg, #1a1e26) 0%, transparent 72%);
+    filter: blur(72px) saturate(1.15);
+    transition: background 800ms var(--ease), opacity 800ms var(--ease);
+  }
+  /* 没有在播歌曲时更淡，避免抢内容 */
+  .app-ambience:not(.has-album) {
+    opacity: 0.22;
+  }
+  /* 顶栏与滚动区必须压在背景之上 */
+  .main > :global(.topbar),
+  .page-scroll {
+    position: relative;
+    z-index: 1;
   }
   .page-scroll {
     flex: 1;

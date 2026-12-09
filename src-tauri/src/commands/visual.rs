@@ -24,11 +24,30 @@ fn cache() -> &'static Mutex<HashMap<String, AlbumVisual>> {
 /// 配色，动态氛围背景看起来和没有一样。
 ///
 /// 抽成独立函数是为了能被单测直接覆盖，不必启动 Tauri。
-fn resolve_cover_path(
-    conn: &rusqlite::Connection,
-    cover_dir: &Path,
-    song_id: i64,
-) -> Option<String> {
+/// 把云端曲目的 cover_url 换成已缓存的封面路径（文件不存在则返回 None）。
+fn cached_cover_for(cover_dir: &Path, url: &str) -> Option<String> {
+    let path = crate::providers::kugou::playback::cover_cache_path(cover_dir, url);
+    if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+fn resolve_cover_path(conn: &rusqlite::Connection, cover_dir: &Path, song_id: i64) -> Option<String> {
+    // 云端歌曲在播放状态里用的是合成 id（-1_000_000 - remote_tracks.row_id），
+    // 拿它去 songs 表查永远查不到——这是动态氛围背景一直显示兜底色的真正原因。
+    // 转换规则与 get_current_cover / get_lyrics / state_sync 保持一致。
+    if song_id < 0 {
+        let row_id = -1_000_000 - song_id;
+        // -2_000_000 - hash 这种历史 id 无法还原成行 id，查不到就返回 None
+        let track = crate::database::repositories::sync_repo::find_remote_track_by_row_id(conn, row_id)
+            .ok()
+            .flatten()?;
+        let url = track.cover_url.filter(|u| !u.trim().is_empty())?;
+        return cached_cover_for(cover_dir, &url);
+    }
+
     let song = crate::database::repositories::song_repo::get_by_ids(conn, &[song_id])
         .ok()?
         .into_iter()
@@ -38,18 +57,14 @@ fn resolve_cover_path(
         return Some(p);
     }
 
+    // 已物化到 songs 表但 cover_path 仍为空的云端歌曲
     let rid = song.remote_id?;
     let provider = song.provider_id.unwrap_or_else(|| "kugou".to_string());
     let track = crate::database::repositories::sync_repo::find_remote_track(conn, &provider, &rid)
         .ok()
         .flatten()?;
     let url = track.cover_url.filter(|u| !u.trim().is_empty())?;
-    let path = crate::providers::kugou::playback::cover_cache_path(cover_dir, &url);
-    if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
-        Some(path.to_string_lossy().into_owned())
-    } else {
-        None
-    }
+    cached_cover_for(cover_dir, &url)
 }
 
 /// 当前歌曲的专辑氛围：配色 + 预处理好的模糊封面。
@@ -156,6 +171,47 @@ mod tests {
             got.as_deref(),
             Some(expected.to_string_lossy().as_ref()),
             "云端歌曲必须能通过 remote_id 解析到缓存的封面文件"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 回归：云端歌曲在播放状态里用合成 id（-1_000_000 - row_id），
+    /// 拿它去 songs 表查永远查不到。必须按 row_id 去 remote_tracks 找封面。
+    /// 这正是动态氛围背景一直显示兜底色的根因。
+    #[test]
+    fn synthetic_cloud_song_id_resolves_cover() {
+        let db = crate::database::connection::Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("rm_visual_synth_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let url = "http://example.invalid/cover/synth.jpg";
+        crate::database::repositories::sync_repo::upsert_remote_tracks(
+            &conn,
+            &[remote_track("RID-SYNTH", Some(url))],
+        )
+        .unwrap();
+
+        // 取出 remote_tracks 的真实行 id，按播放链路的规则合成负数 id
+        let row_id = crate::database::repositories::sync_repo::find_remote_track(
+            &conn, "kugou", "RID-SYNTH",
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+        assert!(row_id > 0, "remote_tracks 行 id 应为正数");
+        let synthetic = -1_000_000 - row_id;
+
+        let expected = crate::providers::kugou::playback::cover_cache_path(&dir, url);
+        std::fs::write(&expected, b"fake-jpeg").unwrap();
+
+        assert_eq!(
+            resolve_cover_path(&conn, &dir, synthetic).as_deref(),
+            Some(expected.to_string_lossy().as_ref()),
+            "合成 id（{}）必须能解析到封面",
+            synthetic
         );
 
         std::fs::remove_dir_all(&dir).ok();
