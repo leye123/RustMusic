@@ -66,6 +66,7 @@ pub async fn get_album_visual(state: State<'_, AppState>, song_id: i64) -> Resul
     };
 
     let Some(path) = cover else {
+        eprintln!("[visual] song_id={} 解析不到封面，使用兜底配色", song_id);
         return Ok(AlbumVisual::fallback());
     };
 
@@ -87,8 +88,12 @@ pub async fn get_album_visual(state: State<'_, AppState>, song_id: i64) -> Resul
     });
 
     if let Ok(mut guard) = cache().lock() {
-        guard.insert(path, visual.clone());
+        guard.insert(path.clone(), visual.clone());
     }
+    eprintln!(
+        "[visual] song_id={} 封面={} 主色={} 背景={}",
+        song_id, path, visual.primary, visual.background
+    );
     Ok(visual)
 }
 

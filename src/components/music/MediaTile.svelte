@@ -14,6 +14,20 @@
 
   let fetched = $state<string | null>(null);
 
+  // 3D 倾斜：悬停时跟随鼠标，用 CSS Transform，不持续计算
+  let tiltX = $state(0);
+  let tiltY = $state(0);
+
+  function onArtMove(e: MouseEvent) {
+    const el = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    tiltY = ((e.clientX - el.left) / el.width - 0.5) * 10;
+    tiltX = -((e.clientY - el.top) / el.height - 0.5) * 10;
+  }
+  function onArtLeave() {
+    tiltX = 0;
+    tiltY = 0;
+  }
+
   $effect(() => {
     // 已有封面地址时不发请求；本地歌曲没有直链，按需取封面缓存（后端带缓存）
     if (song.coverPath || song.coverUrl) return;
@@ -35,7 +49,14 @@
 </script>
 
 <button class="tile" onclick={() => onplay?.(song)} title={song.title} type="button">
-  <div class="art">
+  <div
+    class="art"
+    role="img"
+    aria-label={song.title ? `${song.title} 的专辑封面` : '专辑封面'}
+    style="transform: perspective(700px) rotateX({tiltX}deg) rotateY({tiltY}deg)"
+    onmousemove={onArtMove}
+    onmouseleave={onArtLeave}
+  >
     <CoverImage path={song.coverPath} url={song.coverUrl ?? fetched} size={0} radius="var(--r-lg)" />
     <span class="play-overlay"><Play size={16} fill="currentColor" /></span>
   </div>
@@ -62,10 +83,17 @@
     position: relative;
     border-radius: var(--r-lg);
     overflow: hidden;
-    transition: transform var(--t-base) var(--ease);
+    /* 悬停时轻微上浮 + 3D 倾斜（角度由内联 transform 提供，这里只做过渡） */
+    transition: transform 200ms var(--ease), box-shadow 200ms var(--ease);
+    will-change: transform;
   }
   .tile:hover .art {
-    transform: translateY(-2px);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.38);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .art {
+      transition: none;
+    }
   }
   .play-overlay {
     position: absolute;

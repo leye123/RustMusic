@@ -411,6 +411,12 @@
       aria-hidden="true"
       style="background: linear-gradient(90deg, {ambience.background} 0%, {ambience.secondary} 55%, {ambience.background} 100%)"
     ></div>
+    <!-- 顶部彩色光带：颜色跟随专辑强调色，让「氛围」在深色栏上也一眼可见 -->
+    <div
+      class="ambience-bar"
+      aria-hidden="true"
+      style="background: linear-gradient(90deg, transparent, {ambience.accent}, transparent)"
+    ></div>
   {/if}
   {#if showQueue}
     <div class="queue-panel" role="dialog" aria-label="播放队列">
@@ -670,7 +676,17 @@
   .ambience {
     position: absolute;
     inset: 0;
-    opacity: 0.5;
+    opacity: 0.62;
+    transition: background 600ms var(--ease);
+    pointer-events: none;
+  }
+  .ambience-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    opacity: 0.9;
     transition: background 600ms var(--ease);
     pointer-events: none;
   }
