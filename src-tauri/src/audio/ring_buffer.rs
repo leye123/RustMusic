@@ -67,6 +67,12 @@ impl PcmRingBuffer {
     }
 
     /// 消费者读取样本到 out，返回实际读取数量（缓冲空时返回 0，调用方应填静音）
+    ///
+    /// 读序号用 CAS 推进而不是直接 store：`clear()` 与本方法会并发（切歌 / Seek / 停止
+    /// 都会清缓冲，而音频回调线程一直在跑）。直接 store 会把 clear 之前的旧 `read + n`
+    /// 写回去，得到 `read_seq > write_seq` 的破坏状态——`available()` 之后恒为 0，
+    /// 缓冲永久表现为空，表现为整首无声且进度不走。
+    /// CAS 失败说明期间发生了清空：本次读到的样本作废，返回 0 让调用方填静音。
     pub fn pop_into(&self, out: &mut [f32]) -> usize {
         let read = self.read_seq.load(Ordering::Relaxed);
         let write = self.write_seq.load(Ordering::Acquire);
@@ -78,7 +84,13 @@ impl PcmRingBuffer {
             out[i] = f32::from_bits(bits);
         }
         if n > 0 {
-            self.read_seq.store(read + n, Ordering::Release);
+            if self
+                .read_seq
+                .compare_exchange(read, read + n, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return 0;
+            }
             self.consumed_samples.fetch_add(n as u64, Ordering::Relaxed);
         }
         n
@@ -89,14 +101,18 @@ impl PcmRingBuffer {
         self.consumed_samples.load(Ordering::Relaxed)
     }
 
-    /// 清空缓冲区（切歌/停止时调用）。要求此时生产者已暂停。
+    /// 清空缓冲区（切歌/停止时调用）。
+    ///
+    /// 生产者必须已暂停（clear 与 push 都在解码/控制线程内调用，无并发生产者）。
+    /// 消费者（CPAL 音频回调）不会暂停，由 `pop_into` 的 CAS 保证旧读序号不会覆盖这里的新值。
+    ///
+    /// 故意只做「把读序号推进到写序号」这一步，**不把两个序号重置回 0**：
+    /// 重置会让「消费者已加载旧读序号、随后 clear()」的竞态无法被 CAS 拦截
+    /// （旧值恰好等于重置后的 0 时 CAS 会成功），从而写回 read_seq > write_seq，
+    /// 缓冲从此永久表现为空。序号保持单调递增，CAS 才能可靠拒绝一切过期读序号。
     pub fn clear(&self) {
-        // 先推进读序号到写序号，避免消费者读到半写数据
         let write = self.write_seq.load(Ordering::Acquire);
         self.read_seq.store(write, Ordering::Release);
-        // 重置两者到 0（切歌时生产者在控制线程内调用，无并发生产者）
-        self.write_seq.store(0, Ordering::Release);
-        self.read_seq.store(0, Ordering::Release);
         self.consumed_samples.store(0, Ordering::Relaxed);
     }
 }
@@ -104,6 +120,7 @@ impl PcmRingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn capacity_rounds_to_power_of_two() {
@@ -151,5 +168,64 @@ mod tests {
         rb.push(&[1.0, 2.0, 3.0]);
         rb.clear();
         assert_eq!(rb.available(), 0);
+    }
+
+    #[test]
+    fn stale_read_seq_is_rejected_after_clear() {
+        // 竞态时序的确定性复现：消费者先读出 read/write，控制线程随后 clear()，
+        // 消费者再按旧值推进读序号。旧实现直接 store，会得到 read_seq > write_seq，
+        // 之后 available() 恒为 0（缓冲永久失效）。
+        // 现在 pop_into 用 CAS，旧值必然失败。
+        let rb = PcmRingBuffer::new(8);
+        rb.push(&[1.0, 2.0, 3.0, 4.0]);
+        let stale_read = rb.read_seq.load(Ordering::Relaxed);
+        let stale_write = rb.write_seq.load(Ordering::Acquire);
+        assert_eq!(stale_write - stale_read, 4);
+
+        rb.clear();
+
+        let advanced = rb
+            .read_seq
+            .compare_exchange(stale_read, stale_read + 4, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        assert!(!advanced, "清空后旧读序号必须失效，否则缓冲会永久为空");
+        assert_eq!(rb.available(), 0);
+    }
+
+    #[test]
+    fn clear_concurrent_with_pop_keeps_buffer_usable() {
+        // 真实并发压测：消费者线程持续 pop_into，生产者线程反复 push + clear。
+        // 关键不变量是 read_seq <= write_seq；一旦破坏，缓冲会永久表现为空。
+        let rb = Arc::new(PcmRingBuffer::new(1024));
+        let consumer = {
+            let rb = rb.clone();
+            std::thread::spawn(move || {
+                let mut out = [0.0f32; 256];
+                for _ in 0..40_000 {
+                    rb.pop_into(&mut out);
+                }
+            })
+        };
+        for _ in 0..4_000 {
+            rb.push(&[0.25f32; 128]);
+            rb.clear();
+        }
+        consumer.join().unwrap();
+
+        let read = rb.read_seq.load(Ordering::Acquire);
+        let write = rb.write_seq.load(Ordering::Acquire);
+        assert!(
+            read <= write,
+            "read_seq({}) > write_seq({}) 会让缓冲永久为空",
+            read,
+            write
+        );
+
+        // 清空后仍可正常写入与读取
+        rb.clear();
+        rb.push(&[1.0, 2.0, 3.0]);
+        let mut out = [0.0f32; 3];
+        assert_eq!(rb.pop_into(&mut out), 3);
+        assert_eq!(out, [1.0, 2.0, 3.0]);
     }
 }

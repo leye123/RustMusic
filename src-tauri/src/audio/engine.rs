@@ -882,24 +882,47 @@ fn update_meta(
 }
 
 /// 线性插值重采样（交错声道），在解码线程执行
+///
+/// 声道映射：
+/// - `src_ch == dst_ch`：逐声道插值。
+/// - `src_ch < dst_ch`：把源声道复制到多个目标声道。单声道源在立体声设备上
+///   左右声道都必须有声；旧实现只写前 `min(src, dst)` 个声道，右声道恒为静音。
+/// - `src_ch > dst_ch`：对全部源声道取平均，避免直接丢弃声道。
 fn resample(input: &[f32], src_rate: u32, dst_rate: u32, src_ch: usize, dst_ch: usize) -> Vec<f32> {
+    let src_ch = src_ch.max(1);
+    let dst_ch = dst_ch.max(1);
     if src_rate == dst_rate && src_ch == dst_ch {
         return input.to_vec();
     }
-    let src_frames = if src_ch > 0 { input.len() / src_ch } else { 0 };
+    let src_frames = input.len() / src_ch;
     let ratio = dst_rate as f64 / src_rate as f64;
     let dst_frames = (src_frames as f64 * ratio).round() as usize;
     let mut out = vec![0.0f32; dst_frames * dst_ch];
-    let channels = src_ch.min(dst_ch).max(1);
     for i in 0..dst_frames {
         let src_pos = i as f64 / ratio;
         let i0 = src_pos.floor() as usize;
         let frac = src_pos - i0 as f64;
         let i1 = (i0 + 1).min(src_frames.saturating_sub(1));
-        for ch in 0..channels {
-            let a = input.get(i0 * src_ch + ch).copied().unwrap_or(0.0) as f64;
-            let b = input.get(i1 * src_ch + ch).copied().unwrap_or(0.0) as f64;
-            out[i * dst_ch + ch] = (a + (b - a) * frac) as f32;
+        for dch in 0..dst_ch {
+            let mut acc = 0.0f64;
+            let mut cnt = 0usize;
+            if dst_ch >= src_ch {
+                // 目标声道不少于源声道：复用（最后一个）源声道
+                let sch = dch.min(src_ch - 1);
+                let a = input.get(i0 * src_ch + sch).copied().unwrap_or(0.0) as f64;
+                let b = input.get(i1 * src_ch + sch).copied().unwrap_or(0.0) as f64;
+                acc = a + (b - a) * frac;
+                cnt = 1;
+            } else {
+                // 目标声道少于源声道：全部源声道取平均
+                for sch in 0..src_ch {
+                    let a = input.get(i0 * src_ch + sch).copied().unwrap_or(0.0) as f64;
+                    let b = input.get(i1 * src_ch + sch).copied().unwrap_or(0.0) as f64;
+                    acc += a + (b - a) * frac;
+                    cnt += 1;
+                }
+            }
+            out[i * dst_ch + dch] = if cnt > 0 { (acc / cnt as f64) as f32 } else { 0.0 };
         }
     }
     out
@@ -994,5 +1017,38 @@ mod tests {
         let data = vec![0.5f32; 100]; // 单声道
         let out = resample(&data, 24000, 48000, 1, 1);
         assert_eq!(out.len(), 200);
+    }
+
+    #[test]
+    fn resample_mono_to_stereo_fills_both_channels() {
+        // 回归：单声道源在立体声设备上曾只有左声道出声，右声道恒为 0.0。
+        let data = vec![1.0f32, 0.5, -0.25];
+        let out = resample(&data, 48000, 48000, 1, 2);
+        assert_eq!(out.len(), 6, "3 帧 x 2 声道");
+        for frame in out.chunks(2) {
+            assert_eq!(frame[0], frame[1], "左右声道应相同");
+        }
+        assert_eq!(out[0], 1.0);
+        assert_eq!(out[1], 1.0, "右声道不能是静音");
+        assert_eq!(out[4], -0.25);
+        assert_eq!(out[5], -0.25);
+    }
+
+    #[test]
+    fn resample_stereo_to_mono_averages_channels() {
+        let data = vec![1.0f32, 0.0, 0.5, 0.5];
+        let out = resample(&data, 48000, 48000, 2, 1);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-6, "第 0 帧应为 (1.0+0.0)/2");
+        assert!((out[1] - 0.5).abs() < 1e-6, "第 1 帧应为 (0.5+0.5)/2");
+    }
+
+    #[test]
+    fn resample_mono_to_stereo_with_rate_change() {
+        // 同时改变采样率与声道数：两个声道都要有内容
+        let data = vec![0.5f32; 100];
+        let out = resample(&data, 24000, 48000, 1, 2);
+        assert_eq!(out.len(), 400, "200 帧 x 2 声道");
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-6), "所有样本都应是 0.5");
     }
 }

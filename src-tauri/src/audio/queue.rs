@@ -80,12 +80,13 @@ impl PlayQueue {
     }
 
     fn rebuild_shuffle(&mut self) {
+        use rand::seq::SliceRandom;
         self.shuffle_order = (0..self.songs.len()).collect();
-        // 简单确定性洗牌（基于索引的伪随机，避免额外依赖）
-        for i in (1..self.shuffle_order.len()).rev() {
-            let j = ((i * 2654435761) % (i + 1)) as usize;
-            self.shuffle_order.swap(i, j);
-        }
+        // 标准 Fisher-Yates：真正的随机排列。
+        // 旧实现 j = (i * 2654435761) % (i + 1) 恒等于 (i + 1) - (K mod (i + 1))，
+        // 是一个固定排列：n <= 6 时 j == i（swap 是空操作，洗牌结果与顺序播放完全相同），
+        // 且任意长度下每次重建的结果都一样。
+        self.shuffle_order.shuffle(&mut rand::thread_rng());
         self.shuffle_pos = 0;
     }
 
@@ -234,6 +235,43 @@ mod tests {
         q.set_mode(PlayMode::SingleLoop);
         assert_eq!(q.on_track_finished(), Some(0));
         assert_eq!(q.on_track_finished(), Some(0));
+    }
+
+    #[test]
+    fn shuffle_is_not_identity_for_small_queues() {
+        // 回归：旧实现 j = (i * K) % (i+1) 在 n <= 6 时恒有 j == i，
+        // swap 是空操作，洗牌结果与顺序播放完全相同。
+        for n in 2..=6usize {
+            let mut q = queue_of(n);
+            q.set_mode(PlayMode::Shuffle);
+            let identity: Vec<usize> = (0..n).collect();
+            let mut saw_non_identity = false;
+            for _ in 0..50 {
+                q.rebuild_shuffle();
+                if q.shuffle_order != identity {
+                    saw_non_identity = true;
+                    break;
+                }
+            }
+            assert!(saw_non_identity, "n={} 时洗牌不应恒等于顺序播放", n);
+        }
+    }
+
+    #[test]
+    fn shuffle_order_varies_between_rebuilds() {
+        // 回归：旧实现是固定排列，每次重建结果完全相同。
+        let mut q = queue_of(8);
+        q.set_mode(PlayMode::Shuffle);
+        let first = q.shuffle_order.clone();
+        let mut differs = false;
+        for _ in 0..20 {
+            q.rebuild_shuffle();
+            if q.shuffle_order != first {
+                differs = true;
+                break;
+            }
+        }
+        assert!(differs, "洗牌顺序不应每次都相同");
     }
 
     #[test]
