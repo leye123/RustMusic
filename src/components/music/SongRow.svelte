@@ -6,6 +6,8 @@
   interface Props {
     song: Song;
     index: number;
+    /// aria-rowindex（表头占第 1 行，歌曲从第 2 行起）
+    rowIndex?: number;
     isCurrent?: boolean;
     isPlaying?: boolean;
     selectable?: boolean;
@@ -20,6 +22,7 @@
   let {
     song,
     index,
+    rowIndex,
     isCurrent = false,
     isPlaying = false,
     selectable = false,
@@ -37,6 +40,7 @@
   class:is-current={isCurrent}
   class:is-selected={selectable && selected}
   role="row"
+  aria-rowindex={rowIndex}
   aria-current={isCurrent ? 'true' : undefined}
   ondblclick={() => onplay?.(song)}
   oncontextmenu={(e) => {
@@ -88,16 +92,26 @@
   <span class="song-duration" role="cell">{formatDuration(song.duration)}</span>
 
   <div class="song-actions" role="cell">
-    <button class="icon-btn" onclick={() => onplay?.(song)} title="播放" aria-label="播放">
+    <button class="icon-btn" onclick={() => onplay?.(song)} title="播放" aria-label={`播放 ${song.title}`}>
       <Play size={15} fill="currentColor" />
     </button>
     {#if onqueue}
-      <button class="icon-btn" onclick={() => onqueue?.(song)} title="加入播放队列" aria-label="加入播放队列">
+      <button
+        class="icon-btn"
+        onclick={() => onqueue?.(song)}
+        title="加入播放队列"
+        aria-label={`加入播放队列：${song.title}`}
+      >
         <ListPlus size={15} />
       </button>
     {/if}
     {#if onmenu}
-      <button class="icon-btn" onclick={(e) => onmenu?.(song, e)} title="更多操作" aria-label="更多操作">
+      <button
+        class="icon-btn"
+        onclick={(e) => onmenu?.(song, e)}
+        title="更多操作"
+        aria-label={`更多操作：${song.title}`}
+      >
         <MoreHorizontal size={16} />
       </button>
     {/if}

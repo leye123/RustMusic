@@ -160,24 +160,44 @@
     <aside class="sidebar">
       <div class="sidebar-head">
         <span><ListMusic size={16} /> 我的歌单</span>
-        <button class="icon-btn" onclick={() => (showCreate = !showCreate)} title="新建歌单"><Plus size={16} /></button>
+        <button class="icon-btn" onclick={() => (showCreate = !showCreate)} title="新建歌单" aria-label="新建歌单"><Plus size={16} /></button>
       </div>
       {#if showCreate}
         <div class="create-row">
-          <input bind:value={newName} placeholder="歌单名称" onkeydown={(e) => e.key === 'Enter' && create()} />
-          <button class="icon-btn" onclick={create} title="确认"><Check size={15} /></button>
+          <input bind:value={newName} placeholder="歌单名称" aria-label="新歌单名称" onkeydown={(e) => e.key === 'Enter' && create()} />
+          <button class="icon-btn" onclick={create} title="确认" aria-label="确认新建歌单"><Check size={15} /></button>
         </div>
       {/if}
       <div class="playlist-list">
         {#each playlists as pl (pl.id)}
-          <div class="playlist-item" class:active={selectedId === pl.id} onclick={() => selectPlaylist(pl.id)} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && selectPlaylist(pl.id)}>
+          <div class="playlist-item" class:active={selectedId === pl.id}>
             {#if renamingId === pl.id}
-              <input bind:value={renameValue} onclick={(e) => e.stopPropagation()} onkeydown={(e) => { if (e.key === 'Enter') commitRename(pl.id); }} />
+              <input
+                bind:value={renameValue}
+                aria-label="重命名歌单"
+                onkeydown={(e) => { if (e.key === 'Enter') commitRename(pl.id); }}
+              />
             {:else}
-              <span class="pl-name">{pl.name}</span>
-              <span class="pl-count">{pl.songCount}</span>
-              <button class="icon-btn tiny" onclick={(e) => { e.stopPropagation(); renamingId = pl.id; renameValue = pl.name; }} title="重命名"><Pencil size={12} /></button>
-              <button class="icon-btn tiny" onclick={(e) => { e.stopPropagation(); remove(pl.id); }} title="删除"><Trash2 size={12} /></button>
+              <button
+                class="pl-select"
+                onclick={() => selectPlaylist(pl.id)}
+                aria-current={selectedId === pl.id ? 'true' : undefined}
+              >
+                <span class="pl-name">{pl.name}</span>
+                <span class="pl-count">{pl.songCount}</span>
+              </button>
+              <button
+                class="icon-btn tiny"
+                onclick={() => { renamingId = pl.id; renameValue = pl.name; }}
+                title="重命名"
+                aria-label={`重命名 ${pl.name}`}
+              ><Pencil size={12} /></button>
+              <button
+                class="icon-btn tiny"
+                onclick={() => remove(pl.id)}
+                title="删除"
+                aria-label={`删除 ${pl.name}`}
+              ><Trash2 size={12} /></button>
             {/if}
           </div>
         {/each}
@@ -288,7 +308,10 @@
   .create-row { display: flex; gap: 6px; margin-bottom: 10px; }
   .create-row input { flex: 1; min-width: 0; padding: 6px 8px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); }
   .playlist-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-  .playlist-item { display: flex; align-items: center; gap: 6px; padding: 8px; border-radius: 8px; font-size: 13px; cursor: pointer; }
+  .playlist-item { display: flex; align-items: center; gap: 6px; padding: 8px; border-radius: 8px; font-size: 13px; }
+  /* 选中歌单做成真按钮：之前是 div[role=button] 里塞 button 和 input，嵌套交互元素不成立，
+     重命名时输入框还被包在按钮角色里，键盘用户根本没法正常打字。 */
+  .pl-select { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; padding: 0; border: none; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
   .playlist-item:hover { background: var(--panel-hover); }
   .playlist-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .playlist-item input { min-width: 0; flex: 1; font-size: 12px; padding: 4px; border: 1px solid var(--accent); border-radius: 4px; background: var(--bg); color: var(--text); }

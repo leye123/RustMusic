@@ -293,6 +293,11 @@
     if (showQueue) void refreshQueue();
   }
 
+  /// Esc 关闭队列面板。面板不是模态的，所以只处理这一个键，不拦截其他按键。
+  function onWindowKey(e: KeyboardEvent) {
+    if (e.key === 'Escape' && showQueue) showQueue = false;
+  }
+
   // 托盘菜单选择"播放队列"：直接展开面板并刷新
   let seenQueueSignal = 0;
   $effect(() => {
@@ -342,6 +347,8 @@
   });
 </script>
 
+<svelte:window onkeydown={onWindowKey} />
+
 <footer class="player-bar">
   {#if showQueue}
     <div class="queue-panel" role="dialog" aria-label="播放队列">
@@ -351,57 +358,53 @@
         {#if queue.length > 0}
           <button class="btn ghost sm" onclick={queueClear}>清空</button>
         {/if}
-        <button class="icon-btn" onclick={() => (showQueue = false)} title="关闭队列">
+        <button
+          class="icon-btn"
+          onclick={() => (showQueue = false)}
+          title="关闭队列"
+          aria-label="关闭队列"
+        >
           <X size={15} />
         </button>
       </div>
-      <div class="queue-list">
+      <div class="queue-list" role="list">
         {#if queueLoading && queue.length === 0}
           <div class="queue-empty"><Loader2 size={15} class="rm-spin" /> 加载中…</div>
         {:else if queue.length === 0}
           <div class="queue-empty">队列为空，先播放一首歌吧</div>
         {:else}
           {#each queue as song, i (song.id + '-' + i)}
-            <div
-              class="queue-item"
-              class:active={song.id === ps.currentSongId}
-              role="button"
-              tabindex="0"
-              onclick={() => playQueueIndex(i)}
-              onkeydown={(e) => {
-                if (e.key === 'Enter') playQueueIndex(i);
-              }}
-            >
-              <span class="q-index">{song.id === ps.currentSongId ? '▶' : i + 1}</span>
-              <span class="q-title truncate">{song.title}</span>
-              <span class="q-artist truncate">{song.artist || '—'}</span>
-              <span class="q-time">{formatDuration(song.duration)}</span>
+            <div class="queue-item" class:active={song.id === ps.currentSongId} role="listitem">
+              <button
+                class="q-play"
+                onclick={() => playQueueIndex(i)}
+                aria-label={`播放 ${song.title}`}
+              >
+                <span class="q-index" aria-hidden="true">{song.id === ps.currentSongId ? '▶' : i + 1}</span>
+                <span class="q-title truncate">{song.title}</span>
+                <span class="q-artist truncate">{song.artist || '—'}</span>
+                <span class="q-time">{formatDuration(song.duration)}</span>
+              </button>
               <span class="q-actions">
                 <button
                   class="q-btn"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    queueMove(i, -1);
-                  }}
+                  onclick={() => queueMove(i, -1)}
                   title="上移"
+                  aria-label={`上移 ${song.title}`}
                   disabled={i === 0}>↑</button
                 >
                 <button
                   class="q-btn"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    queueMove(i, 1);
-                  }}
+                  onclick={() => queueMove(i, 1)}
                   title="下移"
+                  aria-label={`下移 ${song.title}`}
                   disabled={i === queue.length - 1}>↓</button
                 >
                 <button
                   class="q-btn"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    queueRemove(i);
-                  }}
-                  title="移出队列">×</button
+                  onclick={() => queueRemove(i)}
+                  title="移出队列"
+                  aria-label={`把 ${song.title} 移出队列`}>×</button
                 >
               </span>
             </div>
@@ -493,6 +496,7 @@
         aria-valuemin="0"
         aria-valuemax={Math.round(durationSec)}
         aria-valuenow={Math.round(positionSec)}
+        aria-valuetext={formatDuration(positionSec)}
         onpointerdown={onBarDown}
         onpointermove={onBarMove}
         onpointerup={onBarUp}
@@ -527,7 +531,12 @@
       <Mic2 size={18} />
     </button>
     <div class="volume">
-      <button class="icon-btn" onclick={toggleMute} title={ps.muted ? '取消静音' : '静音'} aria-label="静音">
+      <button
+        class="icon-btn"
+        onclick={toggleMute}
+        title={ps.muted ? '取消静音' : '静音'}
+        aria-label={ps.muted ? '取消静音' : '静音'}
+      >
         <VolumeIcon size={18} />
       </button>
       <input
@@ -824,13 +833,28 @@
   }
   .queue-item {
     display: grid;
-    grid-template-columns: 22px minmax(0, 1fr) 88px 42px 56px;
+    grid-template-columns: minmax(0, 1fr) 56px;
     align-items: center;
     gap: 8px;
     padding: 7px 8px;
     border-radius: var(--r-sm);
-    cursor: pointer;
     font-size: 12px;
+  }
+  /* 整行可点的区域做成真按钮：之前是 div[role=button] 里再塞三个 button，
+     嵌套交互元素对读屏和键盘都不成立，Esc/空格也无法触发。 */
+  .q-play {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr) 88px 42px;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
   }
   .queue-item:hover {
     background: var(--panel-hover);
@@ -859,7 +883,9 @@
     gap: 2px;
     opacity: 0;
   }
-  .queue-item:hover .q-actions {
+  /* 键盘聚焦时也要显示：否则键盘用户看不到自己正停在哪个操作上 */
+  .queue-item:hover .q-actions,
+  .queue-item:focus-within .q-actions {
     opacity: 1;
   }
   .q-btn {

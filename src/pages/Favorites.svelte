@@ -458,24 +458,23 @@
       {:else}
         <!-- 我喜欢：云端收藏歌曲，和云歌单并列，不合并 -->
         <div class="group">
-          <div
-            class="group-head"
-            role="button"
-            tabindex="0"
-            aria-expanded={favOpen}
-            onclick={() => (favOpen = !favOpen)}
-            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); favOpen = !favOpen; } }}
-          >
-            <ChevronRight size={15} class={favOpen ? 'chev open' : 'chev'} />
-            <Heart size={15} />
-            <span class="group-name">我喜欢</span>
-            <button class="mini" onclick={(e) => { e.stopPropagation(); playGroup(cloudSongs, '我喜欢'); }} disabled={cloudSongs.length === 0}>
+          <div class="group-head">
+            <button
+              class="group-toggle"
+              aria-expanded={favOpen}
+              onclick={() => (favOpen = !favOpen)}
+            >
+              <ChevronRight size={15} class={favOpen ? 'chev open' : 'chev'} />
+              <Heart size={15} />
+              <span class="group-name">我喜欢</span>
+            </button>
+            <button class="mini" onclick={() => playGroup(cloudSongs, '我喜欢')} disabled={cloudSongs.length === 0}>
               <Play size={12} fill="currentColor" /> 播放
             </button>
-            <button class="mini" onclick={(e) => { e.stopPropagation(); queueGroup(cloudSongs, '我喜欢'); }} disabled={cloudSongs.length === 0}>
+            <button class="mini" onclick={() => queueGroup(cloudSongs, '我喜欢')} disabled={cloudSongs.length === 0}>
               <ListPlus size={12} /> 入队
             </button>
-            <button class="mini" onclick={(e) => { e.stopPropagation(); pickGroup(cloudSongs, '我喜欢'); }} disabled={cloudSongs.length === 0}>
+            <button class="mini" onclick={() => pickGroup(cloudSongs, '我喜欢')} disabled={cloudSongs.length === 0}>
               <ListMusic size={12} /> 存到歌单
             </button>
             <span class="group-count">{cloudSongs.length} 首</span>
@@ -496,20 +495,19 @@
         <!-- 云歌单：一个歌单一个分组，按各自 remote_id 取曲目 -->
         {#each groups as g (g.remoteId)}
           <div class="group">
-            <div
-              class="group-head"
-              role="button"
-              tabindex="0"
-              aria-expanded={g.open}
-              onclick={() => toggleGroup(g)}
-              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleGroup(g); } }}
-            >
-              <ChevronRight size={15} class={g.open ? 'chev open' : 'chev'} />
-              <ListMusic size={15} />
-              <span class="group-name" title={g.name}>{g.name}</span>
+            <div class="group-head">
+              <button
+                class="group-toggle"
+                aria-expanded={g.open}
+                onclick={() => toggleGroup(g)}
+              >
+                <ChevronRight size={15} class={g.open ? 'chev open' : 'chev'} />
+                <ListMusic size={15} />
+                <span class="group-name" title={g.name}>{g.name}</span>
+              </button>
               <button
                 class="mini"
-                onclick={(e) => { e.stopPropagation(); playCloudGroup(g); }}
+                onclick={() => playCloudGroup(g)}
                 disabled={g.loading || g.trackCount === 0}
                 title="无需展开，直接播放该歌单"
               >
@@ -517,7 +515,7 @@
               </button>
               <button
                 class="mini"
-                onclick={(e) => { e.stopPropagation(); queueCloudGroup(g); }}
+                onclick={() => queueCloudGroup(g)}
                 disabled={g.loading || g.trackCount === 0}
                 title="无需展开，直接加入播放队列"
               >
@@ -525,7 +523,7 @@
               </button>
               <button
                 class="mini"
-                onclick={(e) => { e.stopPropagation(); pickCloudGroup(g); }}
+                onclick={() => pickCloudGroup(g)}
                 disabled={g.loading || g.trackCount === 0}
                 title="无需展开，直接选择本地歌单加入"
               >
@@ -609,11 +607,13 @@
   .loading { display: flex; align-items: center; gap: 6px; padding: 18px; justify-content: center; color: var(--text-muted); font-size: 12px; }
   .loading.small { padding: 10px; }
   .group { display: flex; flex-direction: column; gap: 8px; }
-  .group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); font-size: 12.5px; cursor: pointer; }
+  .group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); font-size: 12.5px; }
+  /* 展开/收起做成真按钮：之前是 div[role=button] 里再塞三个 button，嵌套交互元素不成立 */
+  .group-toggle { display: inline-flex; align-items: center; gap: 8px; padding: 0; border: none; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
   .group-name { font-weight: 600; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .group-count { margin-left: auto; color: var(--text-muted); font-size: 11px; }
-  .group-head :global(.chev) { transition: transform 0.15s; color: var(--text-muted); }
-  .group-head :global(.chev.open) { transform: rotate(90deg); }
+  .group-toggle :global(.chev) { transition: transform 0.15s; color: var(--text-muted); }
+  .group-toggle :global(.chev.open) { transform: rotate(90deg); }
   .mini { display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px; font-size: 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; }
   .mini:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
   .mini:disabled { opacity: 0.45; cursor: not-allowed; }

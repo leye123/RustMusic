@@ -17,6 +17,8 @@
     selected?: Set<number>;
     showAlbum?: boolean;
     maxHeight?: string;
+    /// 列表的可访问名称（屏幕阅读器读表格时用）
+    ariaLabel?: string;
     onplay?: (song: Song) => void;
     onqueue?: (song: Song) => void;
     onselect?: (song: Song) => void;
@@ -35,6 +37,7 @@
     selected,
     showAlbum = true,
     maxHeight = '',
+    ariaLabel = '歌曲列表',
     onplay,
     onqueue,
     onselect,
@@ -70,7 +73,9 @@
   const ps = $derived(playerStore.state);
 
   function rowKey(song: Song): string {
-    return song.sourceType === 'remote' ? `r-${song.remoteId}` : `l-${song.id}`;
+    // 带上 id：搜索页给云端结果合成的是 `-2_000_000 - index`，
+    // 只用 remoteId 做 key 时，云端返回重复曲目会让 keyed each 直接抛错。
+    return song.sourceType === 'remote' ? `r-${song.remoteId}-${song.id}` : `l-${song.id}`;
   }
 
   // ---- 右键菜单 ----
@@ -153,7 +158,13 @@
   });
 </script>
 
-<div class="songs" style="--cols:{cols}">
+<div
+  class="songs"
+  style="--cols:{cols}"
+  role={songs.length > 0 ? 'table' : undefined}
+  aria-label={songs.length > 0 ? ariaLabel : undefined}
+  aria-rowcount={songs.length > 0 ? songs.length + 1 : undefined}
+>
   {#if loading}
     <div class="loading-state"><Loader2 size={15} class="rm-spin" /> 加载中…</div>
   {:else if songs.length === 0}
@@ -164,27 +175,29 @@
     </div>
   {:else}
     <div class="songs-head" role="row">
-      {#if selectable}<span></span>{/if}
-      <span></span>
-      <span>歌曲</span>
-      <span class="col-artist">艺术家</span>
-      {#if showAlbum}<span class="col-album">专辑</span>{/if}
-      <span style="text-align:right">时长</span>
-      <span></span>
+      {#if selectable}<span role="columnheader"><span class="sr-only">选择</span></span>{/if}
+      <span role="columnheader"><span class="sr-only">序号</span></span>
+      <span role="columnheader">歌曲</span>
+      <span class="col-artist" role="columnheader">艺术家</span>
+      {#if showAlbum}<span class="col-album" role="columnheader">专辑</span>{/if}
+      <span role="columnheader" style="text-align:right">时长</span>
+      <span role="columnheader"><span class="sr-only">操作</span></span>
     </div>
 
     {#if useVirtual}
       <div
         class="songs-scroll"
+        role="rowgroup"
         style="--songs-h:{maxHeight || 'calc(100vh - 336px)'}"
         onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
         bind:clientHeight={viewportH}
       >
-        <div style="height:{start * ROW}px"></div>
+        <div style="height:{start * ROW}px" aria-hidden="true"></div>
         {#each visible as song, i (rowKey(song))}
           <SongRow
             {song}
             index={start + i}
+            rowIndex={start + i + 2}
             isCurrent={ps.currentSongId === song.id}
             isPlaying={ps.playing}
             {selectable}
@@ -196,13 +209,14 @@
             onmenu={openMenu}
           />
         {/each}
-        <div style="height:{Math.max(0, (songs.length - end) * ROW)}px"></div>
+        <div style="height:{Math.max(0, (songs.length - end) * ROW)}px" aria-hidden="true"></div>
       </div>
     {:else}
       {#each songs as song, i (rowKey(song))}
         <SongRow
           {song}
           index={i}
+          rowIndex={i + 2}
           isCurrent={ps.currentSongId === song.id}
           isPlaying={ps.playing}
           {selectable}

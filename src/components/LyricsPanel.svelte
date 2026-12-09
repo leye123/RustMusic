@@ -111,19 +111,16 @@
     {:else}
       <div class="lyric-lines">
         {#each lyrics.lines as line, i (i)}
-          <div
+          <button
+            type="button"
             class="lyric-line"
             class:active={i === activeIndex}
             class:past={i < activeIndex}
-            role="button"
-            tabindex="0"
+            aria-current={i === activeIndex ? 'true' : undefined}
             onclick={() => seekTo(i)}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') seekTo(i);
-            }}
           >
             {line.text || '♪'}
-          </div>
+          </button>
         {/each}
       </div>
     {/if}
@@ -218,7 +215,15 @@
     flex-direction: column;
     gap: 18px;
   }
+  /* 歌词行是真按钮：div[role=button] 只响应 Enter，空格键无法跳转，
+     读屏也不会把它当控件。改成 button 后 Enter/空格/角色都免费拿到。 */
   .lyric-line {
+    display: block;
+    width: 100%;
+    border: none;
+    background: transparent;
+    font: inherit;
+    text-align: left;
     font-size: 15px;
     line-height: 1.6;
     color: var(--text-muted);

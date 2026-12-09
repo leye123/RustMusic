@@ -5,6 +5,20 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="RustMusic - 轻量级桌面音乐播放器" />
     <title>RustMusic</title>
+    <script>
+      // 必须在首屏绘制前定好主题：app.css 的 :root 是浅色、[data-theme='dark'] 才是深色，
+      // 而 App.svelte 要等 onMount 才写 dataset.theme，中间那一帧会让深色用户看到浅色窗口。
+      (function () {
+        var t = 'dark';
+        try {
+          var saved = localStorage.getItem('rustmusic-theme');
+          if (saved === 'light' || saved === 'dark') t = saved;
+        } catch (e) {
+          /* localStorage 不可用时用默认深色 */
+        }
+        document.documentElement.dataset.theme = t;
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>
