@@ -1,6 +1,7 @@
 pub mod ring_buffer;
 pub mod decoder;
 pub mod queue;
+pub mod resampler;
 pub mod engine;
 
 pub use queue::PlayMode;

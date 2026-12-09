@@ -15,6 +15,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use super::decoder::{DecodeOutcome, StreamDecoder};
 use super::queue::{PlayMode, PlayQueue};
+use super::resampler::Resampler;
 use super::ring_buffer::PcmRingBuffer;
 use crate::domain::song::Song;
 use crate::domain::{BlockReason, PlaybackBlock};
@@ -504,6 +505,42 @@ fn decode_failure_limit(queue_len: usize) -> u32 {
     queue_len.clamp(1, MAX_TOTAL_DECODE_FAILURES as usize) as u32
 }
 
+/// 有界写入：缓冲满时让出 CPU，避免长时间阻塞命令处理。
+/// 未写完的样本本轮丢弃（下一 packet 继续），保证命令响应优先。缓冲约 1s，正常不会触发。
+///
+/// 丢弃输出对有状态重采样器是安全的：它的相位与帧计数在 `process()` 内已经推进过了。
+fn push_bounded(ring: &PcmRingBuffer, samples: &[f32]) {
+    let mut pos = 0;
+    let mut spins = 0u32;
+    while pos < samples.len() && spins < 200 {
+        let wrote = ring.push(&samples[pos..]);
+        if wrote == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+            spins += 1;
+        } else {
+            pos += wrote;
+        }
+    }
+}
+
+/// 设备输出格式（重采样目标）。把采样率与声道数捆在一起，
+/// 既让 `open_with_skip` 的参数个数回到 7 个以内，也避免两个值被分别传错。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TargetFormat {
+    sample_rate: u32,
+    channels: usize,
+}
+
+/// 一个播放源 = 解码器 + 与它绑定的重采样器。
+///
+/// 两者同生同灭：任何换解码器的位置都整体替换这个结构，
+/// 因此不可能出现「换了解码器但重采样器的相位/历史还留着上一首」的串台问题。
+/// 这比在十来个换解码器的位置各写一行 `resampler.reset()` 可靠得多。
+struct PlaybackSource {
+    decoder: StreamDecoder,
+    resampler: Resampler,
+}
+
 /// 解码控制线程主循环（常驻，切歌只替换 decoder，不新建线程）
 fn control_loop(
     rx: Receiver<CommandEnvelope>,
@@ -514,9 +551,13 @@ fn control_loop(
     error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
 ) {
     let mut queue = PlayQueue::new();
-    let mut decoder: Option<StreamDecoder> = None;
-    let mut target_sr = state.sample_rate.load(Ordering::Relaxed);
-    let mut target_ch = state.channels.load(Ordering::Relaxed) as usize;
+    let mut source: Option<PlaybackSource> = None;
+    let mut target = TargetFormat {
+        sample_rate: state.sample_rate.load(Ordering::Relaxed),
+        channels: state.channels.load(Ordering::Relaxed) as usize,
+    };
+    // 重采样输出缓冲（复用，避免每个 packet 分配）
+    let mut out_buf: Vec<f32> = Vec::new();
     // 上一次写入的权威进度；暂停时不重算，故进度自然冻结
     let mut last_position_ms = 0u64;
     // 连续 Skip 计数：解码出样本或到达流末尾即清零
@@ -554,7 +595,7 @@ fn control_loop(
                     // 换了队列且解码器被丢弃：两个计数都必须从头开始
                     consecutive_skips = 0;
                     decode_failures = 0;
-                    decoder = None;
+                    source = None;
                     ring.clear();
                     state.playing.store(false, Ordering::Relaxed);
                     state.position_ms.store(0, Ordering::Relaxed);
@@ -575,25 +616,31 @@ fn control_loop(
                     consecutive_skips = 0;
                     decode_failures = 0;
                     queue.set_songs(songs, Some(start_index));
-                    decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
-                    target_sr = state.sample_rate.load(Ordering::Relaxed);
-                    target_ch = state.channels.load(Ordering::Relaxed) as usize;
+                    // 目标格式必须在打开解码器之前刷新：重采样器要按它构造。
+                    // 旧实现是先调用后刷新，只因为 open_current 忽略该参数才没出问题。
+                    target = TargetFormat {
+                        sample_rate: state.sample_rate.load(Ordering::Relaxed),
+                        channels: state.channels.load(Ordering::Relaxed) as usize,
+                    };
+                    source = open_with_skip(
+                        &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
+                    );
                     last_position_ms = 0;
                     state.position_ms.store(0, Ordering::Relaxed);
                     // "播放全部/指定歌曲"发送 PlayQueue 即应开始播放（play_all 不会再单独发 Play）
-                    if decoder.is_some() {
+                    if source.is_some() {
                         state.playing.store(true, Ordering::Relaxed);
                     }
                 }
                 PlayerCommand::Play => {
-                    // 恢复队列后 decoder 为空：点播放时才真正打开当前曲
-                    if decoder.is_none() && !queue.songs.is_empty() {
-                        decoder = open_with_skip(
-                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr,
+                    // 恢复队列后 source 为空：点播放时才真正打开当前曲
+                    if source.is_none() && !queue.songs.is_empty() {
+                        source = open_with_skip(
+                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
                         );
                         last_position_ms = 0;
                     }
-                    if decoder.is_some() {
+                    if source.is_some() {
                         state.playing.store(true, Ordering::Relaxed);
                     }
                 }
@@ -643,14 +690,16 @@ fn control_loop(
                     }
                     if reopen && !queue.songs.is_empty() {
                         consecutive_skips = 0;
-                        decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
-                        if decoder.is_some() {
+                        source = open_with_skip(
+                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
+                        );
+                        if source.is_some() {
                             state.playing.store(true, Ordering::Relaxed);
                             state.position_ms.store(0, Ordering::Relaxed);
                             last_position_ms = 0;
                         }
                     } else if queue.songs.is_empty() {
-                        decoder = None;
+                        source = None;
                         state.playing.store(false, Ordering::Relaxed);
                         ring.clear();
                         state.position_ms.store(0, Ordering::Relaxed);
@@ -666,7 +715,7 @@ fn control_loop(
                         }
                     }
                     // 如果原本在播放且当前曲保留，继续播放
-                    if !reopen && was_playing && decoder.is_some() {
+                    if !reopen && was_playing && source.is_some() {
                         state.playing.store(true, Ordering::Relaxed);
                     }
                 }
@@ -675,7 +724,9 @@ fn control_loop(
                         // 用户显式选曲：换解码器，计数从头开始
                         consecutive_skips = 0;
                         decode_failures = 0;
-                        decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                        source = open_with_skip(
+                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
+                        );
                         state.playing.store(true, Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
@@ -685,7 +736,9 @@ fn control_loop(
                     if queue.next().is_some() {
                         consecutive_skips = 0;
                         decode_failures = 0;
-                        decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                        source = open_with_skip(
+                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
+                        );
                         state.playing.store(true, Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
@@ -695,7 +748,9 @@ fn control_loop(
                     if queue.previous().is_some() {
                         consecutive_skips = 0;
                         decode_failures = 0;
-                        decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                        source = open_with_skip(
+                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
+                        );
                         state.playing.store(true, Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
@@ -730,7 +785,17 @@ fn control_loop(
                             // 换了新解码器：计数从头开始（Seek 自身的丢弃循环已有 seek_skips 预算）
                             consecutive_skips = 0;
                             decode_failures = 0;
-                            decoder = Some(dec);
+                            // Seek 自己开解码器：同样要带上全新的重采样器，
+                            // 否则会把上一首的相位与历史带到新位置
+                            source = Some(PlaybackSource {
+                                resampler: Resampler::new(
+                                    dec.sample_rate,
+                                    target.sample_rate,
+                                    dec.channels,
+                                    target.channels,
+                                ),
+                                decoder: dec,
+                            });
                             // 立即发布目标位置，外部单次读取即可拿到正确值（无回滚）
                             last_position_ms = offset_ms;
                             state.position_ms.store(offset_ms, Ordering::Relaxed);
@@ -765,50 +830,51 @@ fn control_loop(
 
         // ---- 2. 解码推进（仅在播放态） ----
         if state.playing.load(Ordering::Relaxed) {
-            if let Some(dec) = decoder.as_mut() {
-                match dec.decode_next() {
-                    DecodeOutcome::Samples(mut samples) => {
+            if let Some(src) = source.as_mut() {
+                match src.decoder.decode_next() {
+                    DecodeOutcome::Samples(samples) => {
                         // 只清零"连续 Skip"：累计失败计数不能在这里清零，
                         // 否则重开同一首坏歌时它产出的几个样本会把计数归零，守卫永远不触发。
                         consecutive_skips = 0;
-                        // 重采样到设备采样率（在解码线程完成，回调端不做）
-                        if dec.sample_rate != target_sr || dec.channels != target_ch {
-                            samples = resample(&samples, dec.sample_rate, target_sr, dec.channels, target_ch);
-                        }
-                        // 有界写入：缓冲满时让出 CPU，避免长时间阻塞命令处理
-                        let mut pos = 0;
-                        let mut spins = 0u32;
-                        while pos < samples.len() && spins < 200 {
-                            let wrote = ring.push(&samples[pos..]);
-                            if wrote == 0 {
-                                std::thread::sleep(Duration::from_millis(1));
-                                spins += 1;
-                            } else {
-                                pos += wrote;
-                            }
-                        }
-                        // 未写完的样本本轮丢弃（下一 packet 继续），保证命令响应优先。
-                        // 缓冲约 1s，正常情况下不会触发。
-                        let _ = pos;
+                        // 重采样到设备格式（在解码线程完成，回调端不做）。
+                        // 重采样器是有状态的：跨 packet 保留相位与历史，
+                        // 并按累计目标决定本包产出多少帧，因此帧数漂移恒为 0。
+                        src.resampler.set_target(target.sample_rate, target.channels);
+                        out_buf.clear();
+                        src.resampler.process(
+                            &samples,
+                            src.decoder.sample_rate,
+                            src.decoder.channels,
+                            &mut out_buf,
+                        );
+                        push_bounded(&ring, &out_buf);
                     }
                     DecodeOutcome::EndOfStream => {
                         consecutive_skips = 0;
                         // 有曲目正常播完：累计失败计数从头开始，
                         // 这样"坏歌夹在好歌之间"的列表循环可以一直跳过坏歌继续播。
                         decode_failures = 0;
+                        // 流结束：把重采样器还欠着的输出帧补齐，否则每首歌都会少几毫秒
+                        out_buf.clear();
+                        src.resampler.flush(&mut out_buf);
+                        if !out_buf.is_empty() {
+                            push_bounded(&ring, &out_buf);
+                        }
                         // 当前歌曲结束：按模式选择下一首
                         if let Some(next_idx) = queue.on_track_finished() {
-                            decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                            source = open_with_skip(
+                                &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
+                            );
                             if next_idx < queue.songs.len() {
                                 update_meta(&meta, &queue, &state);
                             }
                             let _ = next_idx;
                             last_position_ms = 0;
                         } else {
-                            // 队列播完（顺序模式到末尾）。必须丢弃解码器：
-                            // 否则下次 Play 命中 `decoder.is_some()` 只把 playing 置 true，
+                            // 队列播完（顺序模式到末尾）。必须丢弃播放源：
+                            // 否则下次 Play 命中 `source.is_some()` 只把 playing 置 true，
                             // 解码循环立刻再次 EndOfStream，用户点播放没有任何反应。
-                            decoder = None;
+                            source = None;
                             state.playing.store(false, Ordering::Relaxed);
                             state.seek_offset_ms.store(0, Ordering::Relaxed);
                             state.position_ms.store(0, Ordering::Relaxed);
@@ -852,15 +918,15 @@ fn control_loop(
                                 queue.on_track_finished()
                             };
                             if let Some(next_idx) = next {
-                                decoder = open_with_skip(
-                                    &mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr,
+                                source = open_with_skip(
+                                    &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
                                 );
                                 if next_idx < queue.songs.len() {
                                     update_meta(&meta, &queue, &state);
                                 }
                                 last_position_ms = 0;
                             } else {
-                                decoder = None;
+                                source = None;
                                 state.playing.store(false, Ordering::Relaxed);
                                 state.seek_offset_ms.store(0, Ordering::Relaxed);
                                 state.position_ms.store(0, Ordering::Relaxed);
@@ -901,14 +967,14 @@ fn open_with_skip(
     meta: &std::sync::Mutex<(String, String, usize, Option<i64>)>,
     resolver: &Option<RemoteResolver>,
     error_cb: &Arc<std::sync::Mutex<Option<ErrorCallback>>>,
-    target_sr: u32,
-) -> Option<StreamDecoder> {
+    target: TargetFormat,
+) -> Option<PlaybackSource> {
     let total = queue.songs.len().max(1);
     // 连续失败上限：避免整张歌单都不可播时长时间没有声音
     const MAX_CONSECUTIVE_SKIP: usize = 8;
     let mut attempts = 0usize;
     loop {
-        match open_current(queue, ring, state, meta, resolver, target_sr) {
+        match open_current(queue, ring, state, meta, resolver, target) {
             OpenOutcome::Opened(dec) => return Some(dec),
             OpenOutcome::Failed(block) => {
                 attempts += 1;
@@ -965,7 +1031,7 @@ fn open_with_skip(
 
 /// 打开当前曲目的结果：成功返回解码器；失败时尽量带上结构化原因
 enum OpenOutcome {
-    Opened(StreamDecoder),
+    Opened(PlaybackSource),
     Failed(Option<PlaybackBlock>),
 }
 
@@ -976,7 +1042,7 @@ fn open_current(
     state: &PlayerStateInner,
     meta: &std::sync::Mutex<(String, String, usize, Option<i64>)>,
     resolver: &Option<RemoteResolver>,
-    _target_sr: u32,
+    target: TargetFormat,
 ) -> OpenOutcome {
     ring.clear();
     // 切歌时重置 seek 偏移，确保新歌从 0 开始计进度
@@ -1034,7 +1100,16 @@ fn open_current(
                 g.2 = queue.songs.len();
                 g.3 = Some(id);
             }
-            OpenOutcome::Opened(dec)
+            // 重采样器与解码器一起构造：目标格式用设备配置，源格式用解码器当前值
+            OpenOutcome::Opened(PlaybackSource {
+                resampler: Resampler::new(
+                    dec.sample_rate,
+                    target.sample_rate,
+                    dec.channels,
+                    target.channels,
+                ),
+                decoder: dec,
+            })
         }
         Err(e) => {
             eprintln!("[audio] 打开解码器失败 {}: {}", path, e);
@@ -1061,53 +1136,6 @@ fn update_meta(
             g.3 = Some(song.id);
         }
     }
-}
-
-/// 线性插值重采样（交错声道），在解码线程执行
-///
-/// 声道映射：
-/// - `src_ch == dst_ch`：逐声道插值。
-/// - `src_ch < dst_ch`：把源声道复制到多个目标声道。单声道源在立体声设备上
-///   左右声道都必须有声；旧实现只写前 `min(src, dst)` 个声道，右声道恒为静音。
-/// - `src_ch > dst_ch`：对全部源声道取平均，避免直接丢弃声道。
-fn resample(input: &[f32], src_rate: u32, dst_rate: u32, src_ch: usize, dst_ch: usize) -> Vec<f32> {
-    let src_ch = src_ch.max(1);
-    let dst_ch = dst_ch.max(1);
-    if src_rate == dst_rate && src_ch == dst_ch {
-        return input.to_vec();
-    }
-    let src_frames = input.len() / src_ch;
-    let ratio = dst_rate as f64 / src_rate as f64;
-    let dst_frames = (src_frames as f64 * ratio).round() as usize;
-    let mut out = vec![0.0f32; dst_frames * dst_ch];
-    for i in 0..dst_frames {
-        let src_pos = i as f64 / ratio;
-        let i0 = src_pos.floor() as usize;
-        let frac = src_pos - i0 as f64;
-        let i1 = (i0 + 1).min(src_frames.saturating_sub(1));
-        for dch in 0..dst_ch {
-            let mut acc = 0.0f64;
-            let mut cnt = 0usize;
-            if dst_ch >= src_ch {
-                // 目标声道不少于源声道：复用（最后一个）源声道
-                let sch = dch.min(src_ch - 1);
-                let a = input.get(i0 * src_ch + sch).copied().unwrap_or(0.0) as f64;
-                let b = input.get(i1 * src_ch + sch).copied().unwrap_or(0.0) as f64;
-                acc = a + (b - a) * frac;
-                cnt = 1;
-            } else {
-                // 目标声道少于源声道：全部源声道取平均
-                for sch in 0..src_ch {
-                    let a = input.get(i0 * src_ch + sch).copied().unwrap_or(0.0) as f64;
-                    let b = input.get(i1 * src_ch + sch).copied().unwrap_or(0.0) as f64;
-                    acc += a + (b - a) * frac;
-                    cnt += 1;
-                }
-            }
-            out[i * dst_ch + dch] = if cnt > 0 { (acc / cnt as f64) as f32 } else { 0.0 };
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1186,59 +1214,34 @@ mod tests {
         assert_eq!(step_volume(120, 5), 100);
     }
 
-    #[test]
-    fn resample_same_rate_is_copy() {
-        let data = vec![1.0f32, 2.0, 3.0, 4.0];
-        let out = resample(&data, 48000, 48000, 2, 2);
-        assert_eq!(out, data);
-    }
-
-    #[test]
-    fn resample_changes_frame_count() {
-        // 100 帧 24kHz -> 48kHz 应约 200 帧
-        let data = vec![0.5f32; 100]; // 单声道
-        let out = resample(&data, 24000, 48000, 1, 1);
-        assert_eq!(out.len(), 200);
-    }
-
-    #[test]
-    fn resample_mono_to_stereo_fills_both_channels() {
-        // 回归：单声道源在立体声设备上曾只有左声道出声，右声道恒为 0.0。
-        let data = vec![1.0f32, 0.5, -0.25];
-        let out = resample(&data, 48000, 48000, 1, 2);
-        assert_eq!(out.len(), 6, "3 帧 x 2 声道");
-        for frame in out.chunks(2) {
-            assert_eq!(frame[0], frame[1], "左右声道应相同");
-        }
-        assert_eq!(out[0], 1.0);
-        assert_eq!(out[1], 1.0, "右声道不能是静音");
-        assert_eq!(out[4], -0.25);
-        assert_eq!(out[5], -0.25);
-    }
-
-    #[test]
-    fn resample_stereo_to_mono_averages_channels() {
-        let data = vec![1.0f32, 0.0, 0.5, 0.5];
-        let out = resample(&data, 48000, 48000, 2, 1);
-        assert_eq!(out.len(), 2);
-        assert!((out[0] - 0.5).abs() < 1e-6, "第 0 帧应为 (1.0+0.0)/2");
-        assert!((out[1] - 0.5).abs() < 1e-6, "第 1 帧应为 (0.5+0.5)/2");
-    }
-
-    #[test]
-    fn resample_mono_to_stereo_with_rate_change() {
-        // 同时改变采样率与声道数：两个声道都要有内容
-        let data = vec![0.5f32; 100];
-        let out = resample(&data, 24000, 48000, 1, 2);
-        assert_eq!(out.len(), 400, "200 帧 x 2 声道");
-        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-6), "所有样本都应是 0.5");
-    }
-
     // ---- 控制循环专项回归（驱动真实 control_loop，不依赖音频设备） ----
 
     /// 生成最小合法 16-bit PCM WAV（8kHz 单声道静音）
     fn write_test_wav(path: &std::path::Path, seconds: u32) {
         let sample_rate = 8000u32;
+        let bits = 16u16;
+        let channels = 1u16;
+        let data_len = sample_rate * seconds * (bits / 8) as u32 * channels as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * channels as u32 * (bits / 8) as u32).to_le_bytes());
+        bytes.extend_from_slice(&(channels * (bits / 8)).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.extend(std::iter::repeat(0u8).take(data_len as usize));
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// 生成最小合法 16-bit PCM WAV（指定采样率，单声道静音）
+    fn write_test_wav_at(path: &std::path::Path, seconds: u32, sample_rate: u32) {
         let bits = 16u16;
         let channels = 1u16;
         let data_len = sample_rate * seconds * (bits / 8) as u32 * channels as u32;
@@ -1294,6 +1297,34 @@ mod tests {
         fn send(&self, cmd: PlayerCommand) {
             let _ = self.tx.send(CommandEnvelope { cmd, ack: None });
         }
+    }
+
+    /// 带环形缓冲的 harness：缓冲足够大且没有消费者，
+    /// 因此可以精确断言控制循环一共往里写了多少样本。
+    fn spawn_loop_with_ring(capacity: usize) -> (LoopHarness, Arc<PcmRingBuffer>) {
+        let ring = Arc::new(PcmRingBuffer::new(capacity));
+        let keep = ring.clone();
+        let state = Arc::new(PlayerStateInner {
+            playing: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(80),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(2),
+            duration_ms: AtomicU64::new(0),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(0),
+            mode: AtomicU32::new(1),
+        });
+        let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let (tx, rx) = mpsc::channel::<CommandEnvelope>();
+        let loop_state = state.clone();
+        let loop_meta = meta.clone();
+        std::thread::spawn(move || {
+            control_loop(rx, ring, loop_state, loop_meta, None, error_cb);
+        });
+        (LoopHarness { tx, state, meta }, keep)
     }
 
     fn spawn_loop() -> LoopHarness {
@@ -1466,6 +1497,56 @@ mod tests {
         );
         std::fs::remove_file(&bad_a).ok();
         std::fs::remove_file(&bad_b).ok();
+    }
+
+    #[test]
+    fn engine_resampled_output_matches_frame_count_contract() {
+        // 端到端守住帧数契约：44.1kHz 单声道 1 秒 -> 设备 48kHz 立体声，
+        // 控制循环写入环形缓冲的样本数必须恰好是 round(44100 * 48000/44100) * 2 = 96000。
+        // 旧实现逐 packet 独立取整，packet 尺寸不整除时总帧数会漂移。
+        let wav = std::env::temp_dir().join("rustmusic_engine_resample_contract.wav");
+        write_test_wav_at(&wav, 1, 44100);
+
+        let (h, ring) = spawn_loop_with_ring(192_000);
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![song_for(&wav)],
+            start_index: 0,
+        });
+        h.send(PlayerCommand::Play);
+        h.send(PlayerCommand::SetMode(PlayMode::Sequential));
+
+        assert!(
+            wait_until(|| h.state.playing.load(Ordering::Relaxed), 5_000),
+            "应先开始播放"
+        );
+        assert!(
+            wait_until(|| !h.state.playing.load(Ordering::Relaxed), 20_000),
+            "顺序模式播完单首后应停止"
+        );
+
+        assert_eq!(
+            ring.available(),
+            96_000,
+            "重采样输出必须恰好满足累计帧数契约（44100 帧 -> 48000 帧 x 2 声道）"
+        );
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn playback_source_always_starts_with_a_fresh_resampler() {
+        // 结构不变量：PlaybackSource 里的重采样器必须是全新的。
+        // 这是「换解码器不会把上一首的相位/历史带过来」的结构保证，
+        // 防止以后有人为了省分配改成复用重采样器。
+        let wav = std::env::temp_dir().join("rustmusic_engine_source_fresh.wav");
+        write_test_wav_at(&wav, 1, 44100);
+        let dec = StreamDecoder::open(std::path::Path::new(&wav)).unwrap();
+        let src = PlaybackSource {
+            resampler: Resampler::new(dec.sample_rate, 48000, dec.channels, 2),
+            decoder: dec,
+        };
+        assert_eq!(src.resampler.out_frames_emitted(), 0, "新播放源的重采样器必须从 0 开始");
+        assert_eq!(src.resampler.src_frames_seen(), 0, "新播放源的重采样器不得带有历史");
+        std::fs::remove_file(&wav).ok();
     }
 
     #[test]
