@@ -193,13 +193,12 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     // ---- v2/v3：远程表补列（老库需要补列，CREATE TABLE IF NOT EXISTS 不会改已有表） ----
     add_column_if_missing(conn, "remote_tracks", "album_audio_id", "INTEGER")?;
     add_column_if_missing(conn, "remote_favorites", "position", "INTEGER NOT NULL DEFAULT 0")?;
-    // 历史遗留：早期版本允许把云端歌曲「存到本地收藏」，在 favorites 里留下了 source_type='remote' 的行。
-    // 这些行在 0.6.0 之后被分类过滤隐藏，但会污染不带走过滤的旧查询，这里统一清掉。
-    // 云端收藏本身保存在 remote_favorites，不受影响；删除的只是本地收藏关系，不涉及任何歌曲/文件。
-    conn.execute(
-        "DELETE FROM favorites WHERE song_id IN (SELECT id FROM songs WHERE source_type='remote')",
-        [],
-    )?;
+    // 历史遗留说明（0.6.x 之前这里有一条无条件清理）：
+    //   DELETE FROM favorites WHERE song_id IN (SELECT id FROM songs WHERE source_type='remote')
+    // 它在每次打开数据库时都执行，而 `favorite_remote_songs` 命令仍在写入这类行，
+    // 结果是用户「存到本地收藏」的云端歌曲重启即被清空，`favorite_remote_ids` 读不到。
+    // 现在不再删除：本地收藏列表由 `playlist_repo::favorites()` 用 `s.source_type='local'`
+    // 过滤，不会被这些行污染；这些行由 `favorite_remote_ids` 正常读取。
 
     add_column_if_missing(conn, "remote_playlists", "position", "INTEGER NOT NULL DEFAULT 0")?;
     conn.execute("UPDATE schema_meta SET version = ?1", [SCHEMA_VERSION])?;
@@ -259,6 +258,39 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap(); // 重复执行不应报错
+    }
+
+    #[test]
+    fn migrate_keeps_saved_remote_favorites() {
+        // 回归：曾经每次启动都 DELETE 掉 source_type='remote' 的收藏行，
+        // 而 favorite_remote_songs 命令仍在写这类行，导致「存到本地收藏」的
+        // 云端歌曲重启即消失（favorite_remote_ids 读不到）。
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO songs (title, source_type, provider_id, remote_id, created_at)
+             VALUES ('云端歌', 'remote', 'kugou', 'hash1', 1)",
+            [],
+        )
+        .unwrap();
+        let song_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO favorites (song_id, source_type, created_at) VALUES (?1, 'remote', 1)",
+            [song_id],
+        )
+        .unwrap();
+
+        // 再次执行迁移（模拟重启）
+        migrate(&conn).unwrap();
+
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM favorites WHERE song_id = ?1",
+                [song_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "云端歌曲的本地收藏不能被迁移清空");
     }
 
     #[test]

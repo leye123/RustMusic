@@ -216,7 +216,35 @@ pub fn delete_all_local(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute("DELETE FROM songs WHERE source_type = 'local'", [])
 }
 
+/// 转义 LIKE 模式中的通配符，使路径按字面量匹配。
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// 生成「位于 root 目录内」的 LIKE 模式（反斜杠与正斜杠两种分隔符）。
+///
+/// 带分隔符边界：root=`C:/Music` 只匹配 `C:/Music/...`，不会误匹配 `C:/Music2/...`。
+/// 路径中的 `%` / `_` 已转义，不会被当作通配符。
+fn dir_prefix_patterns(root: &str) -> [String; 2] {
+    let base = escape_like(root.trim_end_matches(['/', '\\']));
+    let mut backslash = base.clone();
+    // 分隔符要写成两个反斜杠：ESCAPE '\' 下 `\\` 才表示一个字面量反斜杠，
+    // 只写一个会被当成 `%` 的转义符（模式变成字面百分号，匹配不到任何路径）。
+    backslash.push(char::from(92));
+    backslash.push(char::from(92));
+    backslash.push('%');
+    let mut slash = base;
+    slash.push('/');
+    slash.push('%');
+    [backslash, slash]
+}
+
 /// 根据路径集合删除不再存在的本地歌曲（增量扫描清理）。返回删除数量。
+///
+/// 注意：这里的 LIKE 前缀匹配**故意不加分隔符边界、不转义通配符**。
+/// 该函数删除的是「不在任何已启用目录内」的歌曲，模式放宽只会让更多歌曲被保护，
+/// 属于安全方向；收紧边界反而会在「目录被改名成同前缀」时扩大删除范围。
+/// 需要严格判定「已从磁盘删除」时请用 `list_local_paths_in_dirs`。
 pub fn delete_local_not_in_dirs(
     conn: &Connection,
     roots: &[String],
@@ -246,6 +274,9 @@ pub fn delete_local_not_in_dirs(
 
 /// 列出位于给定目录范围内的所有本地歌曲 (id, local_path)。
 /// 供扫描器对比"扫描中实际见到的文件"，精确识别被删除的文件。
+///
+/// 模式带分隔符边界并转义通配符：调用方据此判定「已删除」，
+/// 范围放宽会直接导致误删，因此这里必须严格。
 pub fn list_local_paths_in_dirs(
     conn: &Connection,
     roots: &[String],
@@ -253,15 +284,16 @@ pub fn list_local_paths_in_dirs(
     if roots.is_empty() {
         return Ok(Vec::new());
     }
-    let conditions: Vec<String> = roots.iter().map(|_| "local_path LIKE ?".to_string()).collect();
+    // 每个 root 两个模式（\ 与 / 两种分隔符），配合 ESCAPE '\' 按字面量匹配
+    let conditions: Vec<String> = roots
+        .iter()
+        .map(|_| "(local_path LIKE ? ESCAPE '\\' OR local_path LIKE ? ESCAPE '\\')".to_string())
+        .collect();
     let sql = format!(
         "SELECT id, local_path FROM songs WHERE source_type='local' AND ({})",
         conditions.join(" OR ")
     );
-    let patterns: Vec<String> = roots
-        .iter()
-        .map(|r| format!("{}%", r.trim_end_matches(['/', '\\'])))
-        .collect();
+    let patterns: Vec<String> = roots.iter().flat_map(|r| dir_prefix_patterns(r)).collect();
     let refs: Vec<&dyn rusqlite::ToSql> = patterns
         .iter()
         .map(|s| s as &dyn rusqlite::ToSql)
@@ -542,6 +574,40 @@ mod tests {
         assert_eq!(page1.len(), 2);
         assert_eq!(page2.len(), 2);
         assert_ne!(page1[0].id, page2[0].id);
+    }
+
+    #[test]
+    fn list_in_dirs_respects_separator_boundary() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let mk = |p: &str| Song::new_local("t".into(), "".into(), "".into(), 1, p.into(), 1, 1);
+        upsert_local(&conn, &mk("C:/Music/a.mp3")).unwrap();
+        upsert_local(&conn, &mk("C:/Music2/b.mp3")).unwrap();
+        let got = list_local_paths_in_dirs(&conn, &["C:/Music".into()]).unwrap();
+        assert_eq!(got.len(), 1, "C:/Music2 不应被 C:/Music 匹配");
+        assert!(got[0].1.ends_with("a.mp3"));
+    }
+
+    #[test]
+    fn list_in_dirs_escapes_like_wildcards() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let mk = |p: &str| Song::new_local("t".into(), "".into(), "".into(), 1, p.into(), 1, 1);
+        upsert_local(&conn, &mk("C:/My_Music/a.mp3")).unwrap();
+        upsert_local(&conn, &mk("C:/MyXMusic/b.mp3")).unwrap();
+        let got = list_local_paths_in_dirs(&conn, &["C:/My_Music".into()]).unwrap();
+        assert_eq!(got.len(), 1, "路径中的 _ 不能被当作 LIKE 通配符");
+        assert!(got[0].1.ends_with("a.mp3"));
+    }
+
+    #[test]
+    fn list_in_dirs_matches_backslash_paths() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let mk = |p: &str| Song::new_local("t".into(), "".into(), "".into(), 1, p.into(), 1, 1);
+        upsert_local(&conn, &mk("C:\\Music\\a.mp3")).unwrap();
+        let got = list_local_paths_in_dirs(&conn, &["C:\\Music".into()]).unwrap();
+        assert_eq!(got.len(), 1, "反斜杠路径也要能匹配");
     }
 
     #[test]

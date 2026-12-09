@@ -101,6 +101,12 @@ impl Scanner {
         let mut errors = 0u64;
         // 本次扫描实际见到的文件路径，用于精确识别被删除的文件
         let mut seen_paths: HashSet<String> = HashSet::new();
+        // 本次真正完成遍历的根目录：只有这些目录下的「未见到文件」才能判定为已删除。
+        // 目录暂时不可用（外接盘未插、网络盘断开、目录被改名）时不能参与清理，
+        // 否则其下歌曲会被误删，并因 ON DELETE CASCADE 连带丢掉收藏/歌单/播放历史。
+        let mut scanned_roots: Vec<String> = Vec::new();
+        // 遍历出错的目录（权限不足、IO 抖动）：其下歌曲一律保护，不判定为已删除。
+        let mut failed_dirs: Vec<String> = Vec::new();
 
         for root in &roots {
             if self.cancel.load(Ordering::SeqCst) {
@@ -119,8 +125,11 @@ impl Scanner {
                 }
                 let entry = match entry {
                     Ok(e) => e,
-                    Err(_) => {
+                    Err(e) => {
                         errors += 1;
+                        if let Some(p) = e.path() {
+                            failed_dirs.push(p.to_string_lossy().to_string());
+                        }
                         continue;
                     }
                 };
@@ -195,26 +204,35 @@ impl Scanner {
                 }
                 on_progress(progress.clone());
             }
+            // 该根目录已完整遍历（未取消），允许参与后续的精确清理
+            if !self.cancel.load(Ordering::SeqCst) {
+                scanned_roots.push(root.clone());
+            }
         }
 
         // 清理失效记录。仅在扫描完整完成（未被取消）时执行，避免误删。
         let removed = if !self.cancel.load(Ordering::SeqCst) && !roots.is_empty() {
             let conn = self.db.conn.lock().map_err(|e| e.to_string())?;
             let mut removed = 0u64;
-            // 1) 删除所属目录已被移除的记录（不再位于任何当前 root 内）
+            // 1) 删除所属目录已被移除的记录（不再位于任何当前 root 内）。
+            //    这里用全部已启用目录（含暂时不可用的），避免误删；见 song_repo 内注释。
             removed += song_repo::delete_local_not_in_dirs(&conn, &roots)
                 .map(|n| n as u64)
                 .unwrap_or(0);
-            // 2) 精确删除"在当前目录范围内、但本次扫描未见到（已从磁盘删除）"的文件
-            if let Ok(in_dirs) = song_repo::list_local_paths_in_dirs(&conn, &roots) {
+            // 2) 精确删除"在本次真正遍历过的目录范围内、但未见到（已从磁盘删除）"的文件。
+            //    只用 scanned_roots：目录不可用时其下歌曲不能判定为已删除。
+            if let Ok(in_dirs) = song_repo::list_local_paths_in_dirs(&conn, &scanned_roots) {
                 let stale_ids: Vec<i64> = in_dirs
                     .into_iter()
                     .filter_map(|(id, path)| {
                         if seen_paths.contains(&path) {
-                            None
-                        } else {
-                            Some(id)
+                            return None;
                         }
+                        // 遍历出错的目录下的歌曲保护，避免权限/IO 抖动导致误删
+                        if failed_dirs.iter().any(|d| is_under_dir(&path, d)) {
+                            return None;
+                        }
+                        Some(id)
                     })
                     .collect();
                 removed += song_repo::delete_songs_by_ids(&conn, &stale_ids)
@@ -240,6 +258,15 @@ impl Scanner {
             cancelled: self.cancel.load(Ordering::SeqCst),
         })
     }
+}
+
+/// path 是否位于 dir 目录内（带分隔符边界，避免 `C:/a` 误判 `C:/ab`）。
+fn is_under_dir(path: &str, dir: &str) -> bool {
+    let base = dir.trim_end_matches(['/', '\\']);
+    if base.is_empty() || !path.starts_with(base) || path.len() <= base.len() {
+        return false;
+    }
+    matches!(path.as_bytes()[base.len()], b'/' | b'\\')
 }
 
 #[cfg(test)]
@@ -268,6 +295,52 @@ mod tests {
         let result = scanner.scan(|_| {}).unwrap();
         assert!(!result.cancelled);
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn unavailable_directory_does_not_delete_its_songs() {
+        // 回归：目录暂时不可用（外接盘未插 / 网络盘断开 / 目录改名）时，
+        // 清理逻辑曾把这些歌曲判定为「已删除」并因 ON DELETE CASCADE
+        // 连带删掉收藏、歌单与播放历史。
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let missing = std::env::temp_dir().join("rustmusic_scan_missing_root");
+        let _ = std::fs::remove_dir_all(&missing);
+        let song_path = missing.join("song.mp3");
+        {
+            let conn = db.conn.lock().unwrap();
+            directory_repo::add_directory(&conn, missing.to_string_lossy().as_ref()).unwrap();
+            song_repo::upsert_local(
+                &conn,
+                &Song::new_local(
+                    "保留".into(),
+                    "".into(),
+                    "".into(),
+                    1,
+                    song_path.to_string_lossy().to_string(),
+                    1,
+                    1,
+                ),
+            )
+            .unwrap();
+        }
+
+        let scanner = Scanner::new(db.clone());
+        scanner.scan(|_| {}).unwrap();
+
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            song_repo::count_songs(&conn, None).unwrap(),
+            1,
+            "目录不可用时其下歌曲不能被清理"
+        );
+    }
+
+    #[test]
+    fn is_under_dir_requires_separator_boundary() {
+        assert!(is_under_dir("C:/music/a.mp3", "C:/music"));
+        assert!(is_under_dir("C:/music/a.mp3", "C:/music/"));
+        assert!(!is_under_dir("C:/music2/a.mp3", "C:/music"));
+        assert!(!is_under_dir("C:/music", "C:/music"));
     }
 
     #[test]
