@@ -199,6 +199,8 @@ impl AppState {
                 current_song_title: String::new(),
                 current_song_artist: String::new(),
                 queue_len: 0,
+                sample_rate: 0,
+                bits_per_sample: 0,
             },
         }
     }

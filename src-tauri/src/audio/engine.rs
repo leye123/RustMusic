@@ -37,6 +37,10 @@ pub struct PlayerState {
     pub current_song_artist: String,
     /// 队列长度
     pub queue_len: usize,
+    /// 当前播放源的采样率（Hz）；0 表示未知
+    pub sample_rate: u32,
+    /// 当前播放源的位深；0 表示未知
+    pub bits_per_sample: u32,
 }
 
 /// 计算播放进度：seek 偏移 + 自上次 seek 起已消费样本的时长。
@@ -63,6 +67,12 @@ struct PlayerStateInner {
     /// 从根本上消除进度回滚；暂停时该值保持不变，进度自然冻结。
     position_ms: AtomicU64,
     mode: AtomicU32, // 0 sequential, 1 listloop, 2 single, 3 shuffle
+    /// 当前播放源的采样率与位深（从解码器读取，低频写入）
+    src_sample_rate: AtomicU32,
+    src_bits: AtomicU32,
+    /// 当前播放源的真实文件路径（本地文件或已下载的云端缓存）。
+    /// 供波形分析这类只读功能使用；不在音频回调里访问，所以加锁安全。
+    current_path: std::sync::Mutex<Option<String>>,
 }
 
 impl PlayerStateInner {
@@ -166,6 +176,9 @@ impl AudioEngine {
             seek_offset_ms: AtomicU64::new(0),
             position_ms: AtomicU64::new(0),
             mode: AtomicU32::new(1),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            current_path: std::sync::Mutex::new(None),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
@@ -331,6 +344,13 @@ impl AudioEngine {
             .map_err(|e| format!("音频引擎繁忙，请稍后重试（{}）", e))
     }
 
+    /// 当前播放源的真实文件路径（本地文件或已下载的云端缓存）。
+    ///
+    /// 供波形分析这类只读功能使用；尚未播放或打开失败时返回 None。
+    pub fn current_source_path(&self) -> Option<String> {
+        self.state.current_path.lock().ok().and_then(|g| g.clone())
+    }
+
     /// 当前播放状态快照
     pub fn player_state(&self) -> PlayerState {
         let (title, artist, queue_len, song_id) = self
@@ -351,6 +371,8 @@ impl AudioEngine {
             current_song_title: title,
             current_song_artist: artist,
             queue_len,
+            sample_rate: self.state.src_sample_rate.load(Ordering::Relaxed),
+            bits_per_sample: self.state.src_bits.load(Ordering::Relaxed),
         }
     }
 
@@ -404,6 +426,8 @@ impl AudioEngine {
                         current_song_title: title,
                         current_song_artist: artist,
                         queue_len,
+                        sample_rate: state.src_sample_rate.load(Ordering::Relaxed),
+                        bits_per_sample: state.src_bits.load(Ordering::Relaxed),
                     };
                     // 只在有变化时推送。旧实现无条件每 250ms 发一次：
                     // 暂停/空闲/停止时每秒 4 次 IPC，前端再整体替换 $state，
@@ -1122,6 +1146,13 @@ fn open_current(
             // 时长异常（比如被误写成毫秒）时归一化成秒，避免进度条爆表
             let secs = crate::domain::song::normalize_duration_secs(duration as u64);
             state.duration_ms.store(secs * 1000, Ordering::Relaxed);
+            // 记录源格式与实际文件路径：前者用于沉浸页的规格标签，
+            // 后者用于波形分析（云端歌曲这里已是下载好的缓存文件）
+            state.src_sample_rate.store(dec.sample_rate, Ordering::Relaxed);
+            state.src_bits.store(dec.bits_per_sample, Ordering::Relaxed);
+            if let Ok(mut g) = state.current_path.lock() {
+                *g = Some(path.clone());
+            }
             if let Ok(mut g) = meta.lock() {
                 g.0 = title;
                 g.1 = artist;
@@ -1184,6 +1215,9 @@ mod tests {
             seek_offset_ms: AtomicU64::new(0),
             position_ms: AtomicU64::new(5_000),
             mode: AtomicU32::new(1),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            current_path: std::sync::Mutex::new(None),
         });
         ring.push(&[0.5f32; 32]);
         let before = ring.consumed_samples();
@@ -1223,6 +1257,9 @@ mod tests {
             seek_offset_ms: AtomicU64::new(0),
             position_ms: AtomicU64::new(0),
             mode: AtomicU32::new(1),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            current_path: std::sync::Mutex::new(None),
         };
         for m in [PlayMode::Sequential, PlayMode::ListLoop, PlayMode::SingleLoop, PlayMode::Shuffle] {
             s.set_mode(m);
@@ -1372,6 +1409,9 @@ mod tests {
             seek_offset_ms: AtomicU64::new(0),
             position_ms: AtomicU64::new(0),
             mode: AtomicU32::new(1),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            current_path: std::sync::Mutex::new(None),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
@@ -1397,6 +1437,9 @@ mod tests {
             seek_offset_ms: AtomicU64::new(0),
             position_ms: AtomicU64::new(0),
             mode: AtomicU32::new(1),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            current_path: std::sync::Mutex::new(None),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
@@ -1423,6 +1466,9 @@ mod tests {
             seek_offset_ms: AtomicU64::new(0),
             position_ms: AtomicU64::new(0),
             mode: AtomicU32::new(1),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            current_path: std::sync::Mutex::new(None),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let errors: Arc<std::sync::Mutex<Vec<String>>> =
@@ -1587,6 +1633,44 @@ mod tests {
             96_000,
             "重采样输出必须恰好满足累计帧数契约（44100 帧 -> 48000 帧 x 2 声道）"
         );
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn opened_source_reports_real_format_and_path() {
+        // 回归：规格标签要显示真实的采样率与位深。这两个值必须在打开解码器时
+        // 从容器参数里读出来写进状态，否则前端只能显示 0（不显示）。
+        // 同时验证当前播放源路径被记录——波形分析依赖它。
+        let wav = std::env::temp_dir().join("rustmusic_engine_format.wav");
+        write_test_wav_at(&wav, 1, 44100);
+        let (h, _ring) = spawn_loop_with_ring(192_000);
+
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![song_for(&wav)],
+            start_index: 0,
+        });
+        h.send(PlayerCommand::Play);
+
+        assert!(
+            wait_until(
+                || h.state.src_sample_rate.load(Ordering::Relaxed) == 44100,
+                5_000,
+            ),
+            "打开 44.1kHz 文件后应记录源采样率，实际 {}",
+            h.state.src_sample_rate.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            h.state.src_bits.load(Ordering::Relaxed),
+            16,
+            "测试 WAV 是 16 位，位深应读到 16"
+        );
+        assert_eq!(
+            h.state.current_path.lock().unwrap().as_deref(),
+            Some(wav.to_string_lossy().as_ref()),
+            "应记录当前播放源的真实文件路径（波形分析依赖它）"
+        );
+
+        h.send(PlayerCommand::Shutdown);
         std::fs::remove_file(&wav).ok();
     }
 

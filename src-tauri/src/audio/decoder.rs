@@ -26,6 +26,8 @@ pub struct StreamDecoder {
     track_id: u32,
     pub sample_rate: u32,
     pub channels: usize,
+    /// 源音频位深（来自容器/编码参数）；0 表示未知（如部分流式容器）
+    pub bits_per_sample: u32,
     /// 累积解码出的总帧数（用于 seek/进度）
     pub frames_decoded: u64,
 }
@@ -64,6 +66,8 @@ impl StreamDecoder {
 
         let sample_rate = audio_params.sample_rate.unwrap_or(44100);
         let channels = audio_params.channels.as_ref().map(|c| c.count()).unwrap_or(2);
+        // 位深不一定在容器里声明（部分编码器只写解码后的样本格式），未知时记 0
+        let bits_per_sample = audio_params.bits_per_sample.unwrap_or(0);
 
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
@@ -75,6 +79,7 @@ impl StreamDecoder {
             track_id,
             sample_rate,
             channels,
+            bits_per_sample,
             frames_decoded: 0,
         })
     }

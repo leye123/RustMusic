@@ -7,6 +7,7 @@
   import AlbumBackdrop from './AlbumBackdrop.svelte';
   import { visualStore } from '../stores/visual.svelte';
   import { mediaApi } from '../services/media';
+  import { visualApi } from '../services/visual';
   import { playerApi } from '../services/player';
   import { manageApi } from '../services/manage';
   import { playerStore } from '../stores/player.svelte';
@@ -156,6 +157,75 @@
       .catch(() => (currentSong = null));
   });
 
+  // ---- 波形进度条 ----
+  let wave = $state<number[]>([]);
+  let waveFor = $state<number | null>(null);
+  let waveCanvas: HTMLCanvasElement | null = $state(null);
+
+  $effect(() => {
+    const id = ps.currentSongId;
+    if (id === null || id === undefined) {
+      wave = [];
+      waveFor = null;
+      return;
+    }
+    if (id === waveFor) return;
+    waveFor = id;
+    wave = [];
+    visualApi
+      .getWaveform(id)
+      .then((w) => {
+        if (waveFor === id) wave = w;
+      })
+      .catch(() => {
+        if (waveFor === id) wave = [];
+      });
+  });
+
+  /// 绘制波形：已播放部分高亮，未播放部分淡化。数据为空时整个 canvas 保持空，
+  /// 由下方的细线进度条兜底。
+  function drawWave(pct: number) {
+    const c = waveCanvas;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = c.clientWidth;
+    const h = c.clientHeight;
+    if (!w || !h) return;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(h * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const n = wave.length;
+    if (n === 0) return;
+    const gap = 1;
+    const bw = Math.max(1, (w - gap * (n - 1)) / n);
+    const playedX = (Math.max(0, Math.min(100, pct)) / 100) * w;
+    for (let i = 0; i < n; i++) {
+      const v = Math.max(0.05, Math.min(1, wave[i] ?? 0));
+      const bh = v * h;
+      const x = i * (bw + gap);
+      ctx.fillStyle = x <= playedX ? 'rgba(255,255,255,0.92)' : 'rgba(255,255,255,0.2)';
+      ctx.fillRect(x, (h - bh) / 2, bw, bh);
+    }
+  }
+
+  // 进度或波形变化时重绘
+  $effect(() => {
+    drawWave(progressPct);
+  });
+
+  /// 音频规格：采样率与位深由后端从解码器读出（0 表示未知，不显示）。
+  const specLabels = $derived.by(() => {
+    const out: string[] = [];
+    if (ps.sampleRate > 0) out.push(`${(ps.sampleRate / 1000).toFixed(1)} kHz`);
+    if (ps.bitsPerSample > 0) out.push(`${ps.bitsPerSample}-bit`);
+    return out;
+  });
+
   /// 音频格式：从文件扩展名推断。真实解码格式需要后端额外暴露，这里不假装精确。
   const formatLabel = $derived.by(() => {
     const p = currentSong?.localPath;
@@ -283,15 +353,20 @@
 
       <div class="progress">
         <span class="time t-num">{formatDuration(positionSec)}</span>
-        <div
-          class="bar"
-          role="progressbar"
-          aria-label="播放进度"
-          aria-valuemin="0"
-          aria-valuemax={Math.round(durationSec)}
-          aria-valuenow={Math.round(positionSec)}
-        >
-          <div class="bar-fill" style="width:{progressPct}%"></div>
+        <div class="wave-wrap">
+          {#if wave.length > 0}
+            <canvas class="wave" bind:this={waveCanvas} aria-hidden="true"></canvas>
+          {/if}
+          <div
+            class="bar"
+            role="progressbar"
+            aria-label="播放进度"
+            aria-valuemin="0"
+            aria-valuemax={Math.round(durationSec)}
+            aria-valuenow={Math.round(positionSec)}
+          >
+            <div class="bar-fill" style="width:{progressPct}%"></div>
+          </div>
         </div>
         <span class="time t-num">{formatDuration(durationSec)}</span>
       </div>
@@ -300,6 +375,7 @@
       <div class="specs">
         <span class="spec"><Heart size={11} /> {favDone ? '已收藏' : '收藏'}</span>
         {#if formatLabel}<span class="spec">{formatLabel}</span>{/if}
+        {#each specLabels as s (s)}<span class="spec">{s}</span>{/each}
         <span class="spec">队列 {ps.queueLen}</span>
         <span class="spec">{modeTitle}</span>
       </div>
@@ -593,8 +669,21 @@
   .time:last-child {
     text-align: right;
   }
-  .bar {
+  /* 波形在上、细线进度条在下；没有波形数据时只剩细线 */
+  .wave-wrap {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .wave {
+    width: 100%;
+    height: 42px;
+    display: block;
+  }
+  .bar {
+    width: 100%;
     height: 3px;
     border-radius: var(--r-full);
     background: rgba(255, 255, 255, 0.14);

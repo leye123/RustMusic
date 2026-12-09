@@ -297,6 +297,7 @@ pub fn run() {
             media_commands::prefetch_remote_covers,
             media_commands::clear_cover_cache,
             crate::commands::visual::get_album_visual,
+            crate::commands::visual::get_waveform,
             provider_commands::list_providers,
             provider_commands::get_provider_status,
             provider_commands::provider_login,

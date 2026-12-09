@@ -11,6 +11,8 @@ const initialState: PlayerState = {
   currentSongTitle: '',
   currentSongArtist: '',
   queueLen: 0,
+  sampleRate: 0,
+  bitsPerSample: 0,
 };
 
 /// 全局播放状态（Svelte 5 runes），由 App 初始化并订阅后端事件

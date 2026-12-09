@@ -14,4 +14,12 @@ export const visualApi = {
   async getAlbumVisual(songId: number): Promise<AlbumVisual> {
     return invoke('get_album_visual', { songId });
   },
+
+  /**
+   * 当前播放歌曲的波形峰值（0..=1，200 个点）。
+   * 只对正在播放的歌曲返回数据；其它情况返回空数组，前端退回普通进度条。
+   */
+  async getWaveform(songId: number): Promise<number[]> {
+    return invoke('get_waveform', { songId });
+  },
 };

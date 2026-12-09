@@ -76,6 +76,10 @@ export interface PlayerState {
   currentSongTitle: string;
   currentSongArtist: string;
   queueLen: number;
+  /** 当前播放源采样率（Hz）；0 表示未知 */
+  sampleRate: number;
+  /** 当前播放源位深；0 表示未知 */
+  bitsPerSample: number;
 }
 
 /**
