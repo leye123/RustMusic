@@ -1,0 +1,904 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte';
+  import {
+    Play, Pause, SkipBack, SkipForward, Volume2, Volume1, VolumeX,
+    Repeat, Repeat1, Shuffle, ArrowRightLeft, ListMusic, Mic2, X, Loader2, Heart, Check,
+  } from '@lucide/svelte';
+  import { convertFileSrc } from '@tauri-apps/api/core';
+  import { playerApi } from '../services/player';
+  import { mediaApi } from '../services/media';
+  import { manageApi } from '../services/manage';
+  import PlaylistPicker from './music/PlaylistPicker.svelte';
+  import { playerStore } from '../stores/player.svelte';
+  import { formatDuration, type PlayMode, type Song } from '../types/music';
+
+  interface Props {
+    onLyrics?: () => void;
+    lyricsActive?: boolean;
+    /// 托盘"播放队列"发来的打开计数（每次 +1 打开一次面板）
+    queueSignal?: number;
+  }
+  let { onLyrics, lyricsActive = false, queueSignal = 0 }: Props = $props();
+
+  let ps = $derived(playerStore.state);
+  const durationSec = $derived(Math.max(ps.durationMs / 1000, 0));
+
+  // ---- 封面 ----
+  let coverUrl = $state<string | null>(null);
+  let coverFor = $state<number | null>(null);
+
+  $effect(() => {
+    const id = ps.currentSongId;
+    if (id === coverFor) return;
+    coverFor = id;
+    if (id === null || id === undefined) {
+      coverUrl = null;
+      return;
+    }
+    mediaApi
+      .getCurrentCover()
+      .then((p) => (coverUrl = p ? convertFileSrc(p) : null))
+      .catch(() => (coverUrl = null));
+  });
+
+  // ---- 进度条（点击跳转 + 拖动 + 悬停提示）----
+  let barEl: HTMLDivElement | null = $state(null);
+  let dragging = $state(false);
+  let dragSec = $state(0);
+  let hoverSec = $state<number | null>(null);
+  let hoverX = $state(0);
+
+  const positionSec = $derived(dragging ? dragSec : ps.positionMs / 1000);
+  const progressPct = $derived(
+    durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0,
+  );
+
+  function ratioAt(clientX: number): number {
+    if (!barEl) return 0;
+    const rect = barEl.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  }
+
+  function onBarDown(e: PointerEvent) {
+    if (durationSec <= 0) return;
+    dragging = true;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragSec = ratioAt(e.clientX) * durationSec;
+  }
+
+  function onBarMove(e: PointerEvent) {
+    if (durationSec <= 0) return;
+    const ratio = ratioAt(e.clientX);
+    if (barEl) hoverX = e.clientX - barEl.getBoundingClientRect().left;
+    hoverSec = ratio * durationSec;
+    if (dragging) dragSec = ratio * durationSec;
+  }
+
+  function onBarUp(e: PointerEvent) {
+    if (!dragging) return;
+    dragging = false;
+    const target = ratioAt(e.clientX) * durationSec;
+    playerApi
+      .seek(target)
+      .then((s) => playerStore.update(s))
+      .catch(console.error);
+  }
+
+  function onBarLeave() {
+    if (!dragging) hoverSec = null;
+  }
+
+  function onBarKey(e: KeyboardEvent) {
+    if (durationSec <= 0) return;
+    const step = e.shiftKey ? 10 : 5;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const next = Math.min(
+        durationSec,
+        Math.max(0, positionSec + (e.key === 'ArrowRight' ? step : -step)),
+      );
+      playerApi.seek(next).then((s) => playerStore.update(s)).catch(console.error);
+    }
+  }
+
+  // ---- 控制 ----
+  function togglePlay() {
+    playerApi[ps.playing ? 'pause' : 'play']()
+      .then((s) => playerStore.update(s))
+      .catch(console.error);
+  }
+
+  function next() {
+    playerApi.next().then((s) => playerStore.update(s)).catch(console.error);
+  }
+
+  function prev() {
+    playerApi.previous().then((s) => playerStore.update(s)).catch(console.error);
+  }
+
+  // ---- 音量 ----
+  // 滑块必须"本地优先"：后端每 250ms 广播一次播放状态，命令还在队列里时广播值仍是旧的，
+  // 若直接受控渲染，拖动过程中 thumb 会被拽回原位，看起来就是"改了又变回去"。
+  let volumeDraft = $state<number | null>(null);
+  let volumeTimer: ReturnType<typeof setTimeout> | null = null;
+  let volumeSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  let volumeSeq = 0;
+
+  const displayVolume = $derived(volumeDraft ?? (ps.muted ? 0 : ps.volume));
+
+  /** 下发音量：只采纳"最后一次请求"的响应，避免并发 IPC 响应乱序把新值覆盖成旧值 */
+  function commitVolume(value: number) {
+    const seq = ++volumeSeq;
+    playerApi
+      .setVolume(value)
+      .then((s) => {
+        if (seq === volumeSeq) playerStore.update(s);
+      })
+      .catch(console.error);
+  }
+
+  function onVolume(e: Event) {
+    const value = Number((e.currentTarget as HTMLInputElement).value);
+    volumeDraft = value;
+    // 拖音量时若处于静音，自动解除静音（否则推上去也没声音）
+    if (ps.muted) {
+      playerApi.setMuted(false).then((s) => playerStore.update(s)).catch(console.error);
+    }
+    // 节流：拖动过程中最多每 70ms 发一次，松手时再补最终值
+    if (!volumeTimer) {
+      volumeTimer = setTimeout(() => {
+        volumeTimer = null;
+        if (volumeDraft !== null) commitVolume(volumeDraft);
+      }, 70);
+    }
+  }
+
+  /** 松手 / 键盘调整结束：立即提交最终值，并短暂锁定本地显示等后端对齐 */
+  function onVolumeCommit() {
+    if (volumeTimer) {
+      clearTimeout(volumeTimer);
+      volumeTimer = null;
+    }
+    const value = volumeDraft;
+    if (value === null) return;
+    commitVolume(value);
+    if (volumeSettleTimer) clearTimeout(volumeSettleTimer);
+    volumeSettleTimer = setTimeout(() => {
+      volumeSettleTimer = null;
+      volumeDraft = null;
+    }, 600);
+  }
+
+  onDestroy(() => {
+    if (volumeTimer) clearTimeout(volumeTimer);
+    if (volumeSettleTimer) clearTimeout(volumeSettleTimer);
+    if (barToastTimer) clearTimeout(barToastTimer);
+  });
+
+  function toggleMute() {
+    // 静音/取消静音立即接管显示，不要被拖动后的本地音量残留挡住
+    volumeDraft = null;
+    if (volumeSettleTimer) {
+      clearTimeout(volumeSettleTimer);
+      volumeSettleTimer = null;
+    }
+    playerApi.setMuted(!ps.muted).then((s) => playerStore.update(s)).catch(console.error);
+  }
+
+  function cycleMode() {
+    const order: PlayMode[] = ['listLoop', 'sequential', 'singleLoop', 'shuffle'];
+    const idx = order.indexOf(ps.mode);
+    const nextMode = order[(idx + 1) % order.length];
+    playerApi.setMode(nextMode).then((s) => playerStore.update(s)).catch(console.error);
+  }
+
+  const ModeIcon = $derived(
+    ps.mode === 'shuffle'
+      ? Shuffle
+      : ps.mode === 'singleLoop'
+        ? Repeat1
+        : ps.mode === 'sequential'
+          ? ArrowRightLeft
+          : Repeat,
+  );
+  const modeTitle = $derived(
+    ps.mode === 'shuffle'
+      ? '随机播放'
+      : ps.mode === 'singleLoop'
+        ? '单曲循环'
+        : ps.mode === 'sequential'
+          ? '顺序播放'
+          : '列表循环',
+  );
+
+  const VolumeIcon = $derived(
+    ps.muted || ps.volume === 0 ? VolumeX : ps.volume < 45 ? Volume1 : Volume2,
+  );
+
+  // ---- 收藏 / 加入歌单 ----
+  let favDone = $state(false);
+  let pickerSongs = $state<Song[] | null>(null);
+  let barToast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  let barToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function notify(kind: 'ok' | 'err', text: string) {
+    barToast = { kind, text };
+    if (barToastTimer) clearTimeout(barToastTimer);
+    barToastTimer = setTimeout(() => (barToast = null), 3200);
+  }
+
+  /// 播放状态里只有 id/标题，这里取完整 Song（含 sourceType / remoteId）
+  async function currentSong(): Promise<Song | null> {
+    try {
+      return await playerApi.getCurrentSong();
+    } catch {
+      return null;
+    }
+  }
+
+  async function addFavorite() {
+    const song = await currentSong();
+    if (!song) {
+      notify('err', '当前没有可收藏的歌曲');
+      return;
+    }
+    // 本地收藏只收录本地歌曲；云端歌曲的收藏状态由平台同步维护，不做假成功
+    if (song.sourceType === 'remote') {
+      notify('err', '云端歌曲请在酷狗客户端收藏；可用右侧按钮「收藏到歌单」');
+      return;
+    }
+    try {
+      const res = await manageApi.favoriteSongs([song]);
+      if (res.added > 0) {
+        favDone = true;
+        setTimeout(() => (favDone = false), 1600);
+        notify('ok', `已收藏：${song.title}`);
+      } else if (res.skipped > 0) {
+        notify('ok', `已在收藏中：${song.title}`);
+      } else {
+        notify('err', `收藏失败：${song.title}`);
+      }
+    } catch (e) {
+      notify('err', `收藏失败：${String(e)}`);
+    }
+  }
+
+  async function addCurrentToPlaylist() {
+    const song = await currentSong();
+    if (!song) {
+      notify('err', '当前没有可加入歌单的歌曲');
+      return;
+    }
+    pickerSongs = [song];
+  }
+
+  // ---- 播放队列 ----
+  let showQueue = $state(false);
+  let queue = $state<Song[]>([]);
+  let queueLoading = $state(false);
+
+  async function refreshQueue() {
+    queueLoading = true;
+    try {
+      queue = await playerApi.getQueue();
+    } catch {
+      queue = [];
+    } finally {
+      queueLoading = false;
+    }
+  }
+
+  function toggleQueue() {
+    showQueue = !showQueue;
+    if (showQueue) void refreshQueue();
+  }
+
+  // 托盘菜单选择"播放队列"：直接展开面板并刷新
+  let seenQueueSignal = 0;
+  $effect(() => {
+    if (queueSignal > seenQueueSignal) {
+      seenQueueSignal = queueSignal;
+      showQueue = true;
+      void refreshQueue();
+    }
+  });
+
+  function playQueueIndex(index: number) {
+    playerApi.playIndex(index).then((s) => playerStore.update(s)).catch(console.error);
+  }
+
+  async function queueRemove(index: number) {
+    try {
+      playerStore.update(await playerApi.queueRemove(index));
+      await refreshQueue();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  async function queueMove(index: number, delta: number) {
+    const target = index + delta;
+    if (target < 0 || target >= queue.length) return;
+    try {
+      playerStore.update(await playerApi.queueMove(index, target));
+      await refreshQueue();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  async function queueClear() {
+    try {
+      playerStore.update(await playerApi.queueClear());
+      await refreshQueue();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  $effect(() => {
+    void ps.queueLen;
+    if (showQueue) void refreshQueue();
+  });
+</script>
+
+<footer class="player-bar">
+  {#if showQueue}
+    <div class="queue-panel" role="dialog" aria-label="播放队列">
+      <div class="queue-head">
+        <span class="queue-title">播放队列</span>
+        <span class="queue-count">{queue.length} 首</span>
+        {#if queue.length > 0}
+          <button class="btn ghost sm" onclick={queueClear}>清空</button>
+        {/if}
+        <button class="icon-btn" onclick={() => (showQueue = false)} title="关闭队列">
+          <X size={15} />
+        </button>
+      </div>
+      <div class="queue-list">
+        {#if queueLoading && queue.length === 0}
+          <div class="queue-empty"><Loader2 size={15} class="rm-spin" /> 加载中…</div>
+        {:else if queue.length === 0}
+          <div class="queue-empty">队列为空，先播放一首歌吧</div>
+        {:else}
+          {#each queue as song, i (song.id + '-' + i)}
+            <div
+              class="queue-item"
+              class:active={song.id === ps.currentSongId}
+              role="button"
+              tabindex="0"
+              onclick={() => playQueueIndex(i)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') playQueueIndex(i);
+              }}
+            >
+              <span class="q-index">{song.id === ps.currentSongId ? '▶' : i + 1}</span>
+              <span class="q-title truncate">{song.title}</span>
+              <span class="q-artist truncate">{song.artist || '—'}</span>
+              <span class="q-time">{formatDuration(song.duration)}</span>
+              <span class="q-actions">
+                <button
+                  class="q-btn"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    queueMove(i, -1);
+                  }}
+                  title="上移"
+                  disabled={i === 0}>↑</button
+                >
+                <button
+                  class="q-btn"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    queueMove(i, 1);
+                  }}
+                  title="下移"
+                  disabled={i === queue.length - 1}>↓</button
+                >
+                <button
+                  class="q-btn"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    queueRemove(i);
+                  }}
+                  title="移出队列">×</button
+                >
+              </span>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  <!-- 左：当前歌曲 -->
+  <div class="track">
+    <div class="cover track-cover">
+      {#if coverUrl}
+        <img src={coverUrl} alt="专辑封面" />
+      {/if}
+    </div>
+    <div class="track-text">
+      <p class="track-title truncate" title={ps.currentSongTitle}>
+        {ps.currentSongTitle || '暂无播放'}
+      </p>
+      <p class="track-artist truncate">
+        {ps.currentSongArtist || '从音乐库选择一首歌开始'}
+      </p>
+    </div>
+    <button
+      class="icon-btn fav-btn"
+      class:is-active={favDone}
+      onclick={addFavorite}
+      disabled={ps.currentSongId === null}
+      title={favDone ? '已加入收藏' : '添加到收藏'}
+      aria-label="添加到收藏"
+    >
+      {#if favDone}<Check size={16} />{:else}<Heart size={16} />{/if}
+    </button>
+    <button
+      class="icon-btn"
+      onclick={addCurrentToPlaylist}
+      disabled={ps.currentSongId === null}
+      title="收藏到歌单"
+      aria-label="收藏到歌单"
+    >
+      <ListMusic size={16} />
+    </button>
+  </div>
+
+  <!-- 中：播放控制 -->
+  <div class="center">
+    <div class="controls">
+      <button class="icon-btn ctrl-mode" onclick={cycleMode} title={modeTitle} aria-label={modeTitle}>
+        <ModeIcon size={17} />
+      </button>
+      <button class="icon-btn" onclick={prev} title="上一首" aria-label="上一首">
+        <SkipBack size={19} fill="currentColor" />
+      </button>
+      <button
+        class="play-btn"
+        onclick={togglePlay}
+        title={ps.playing ? '暂停' : '播放'}
+        aria-label={ps.playing ? '暂停' : '播放'}
+      >
+        {#if ps.playing}
+          <Pause size={19} fill="currentColor" />
+        {:else}
+          <Play size={19} fill="currentColor" />
+        {/if}
+      </button>
+      <button class="icon-btn" onclick={next} title="下一首" aria-label="下一首">
+        <SkipForward size={19} fill="currentColor" />
+      </button>
+      <button
+        class="icon-btn ctrl-mode"
+        onclick={toggleQueue}
+        class:is-active={showQueue}
+        title="播放队列"
+        aria-label="播放队列"
+      >
+        <ListMusic size={17} />
+      </button>
+    </div>
+
+    <div class="progress-row">
+      <span class="time t-num">{formatDuration(positionSec)}</span>
+      <div
+        class="bar"
+        bind:this={barEl}
+        role="slider"
+        tabindex="0"
+        aria-label="播放进度"
+        aria-valuemin="0"
+        aria-valuemax={Math.round(durationSec)}
+        aria-valuenow={Math.round(positionSec)}
+        onpointerdown={onBarDown}
+        onpointermove={onBarMove}
+        onpointerup={onBarUp}
+        onpointercancel={onBarUp}
+        onpointerleave={onBarLeave}
+        onkeydown={onBarKey}
+      >
+        <div class="bar-track">
+          <div class="bar-fill" style="width:{progressPct}%"></div>
+          <div class="bar-thumb" style="left:{progressPct}%"></div>
+          {#if hoverSec !== null && !dragging}
+            <div class="bar-hover" style="left:{hoverX}px"></div>
+          {/if}
+        </div>
+        {#if hoverSec !== null && !dragging}
+          <div class="bar-tip" style="left:{hoverX}px">{formatDuration(hoverSec)}</div>
+        {/if}
+      </div>
+      <span class="time t-num">{formatDuration(durationSec)}</span>
+    </div>
+  </div>
+
+  <!-- 右：辅助控制 -->
+  <div class="aux">
+    <button
+      class="icon-btn"
+      class:is-active={lyricsActive}
+      onclick={() => onLyrics?.()}
+      title="歌词与播放详情"
+      aria-label="歌词与播放详情"
+    >
+      <Mic2 size={18} />
+    </button>
+    <div class="volume">
+      <button class="icon-btn" onclick={toggleMute} title={ps.muted ? '取消静音' : '静音'} aria-label="静音">
+        <VolumeIcon size={18} />
+      </button>
+      <input
+        type="range"
+        min="0"
+        max="100"
+        step="1"
+        value={displayVolume}
+        oninput={onVolume}
+        onchange={onVolumeCommit}
+        aria-label="音量"
+        aria-valuetext={`${displayVolume}%`}
+      />
+    </div>
+  </div>
+</footer>
+
+{#if pickerSongs}
+  <PlaylistPicker
+    songs={pickerSongs}
+    onclose={() => (pickerSongs = null)}
+    ondone={(text, ok) => notify(ok ? 'ok' : 'err', text)}
+  />
+{/if}
+
+{#if barToast}
+  <div class="bar-toast" class:err={barToast.kind === 'err'} role="status">{barToast.text}</div>
+{/if}
+
+<style>
+  .bar-toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(var(--player-h) + 14px);
+    transform: translateX(-50%);
+    z-index: 58;
+    padding: 8px 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.18);
+  }
+  .bar-toast.err { border-color: #fca5a5; color: #b91c1c; }
+  .player-bar {
+    position: relative;
+    flex-shrink: 0;
+    height: var(--player-h);
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 4fr) minmax(0, 3fr);
+    align-items: center;
+    gap: 20px;
+    padding: 0 22px;
+    background: var(--sidebar);
+    border-top: 1px solid var(--border);
+  }
+
+  /* ---------- 左 ---------- */
+  .track {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .track-cover {
+    width: 58px;
+    height: 58px;
+    border-radius: var(--r-sm);
+    font-size: 0;
+  }
+  .track-text {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .track-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+  .track-artist {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .fav-btn {
+    flex-shrink: 0;
+  }
+
+  /* ---------- 中 ---------- */
+  .center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .play-btn {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: none;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--accent-contrast);
+    cursor: pointer;
+    transition: transform var(--t-fast) var(--ease), background var(--t-base) var(--ease);
+  }
+  .play-btn:hover {
+    background: var(--accent-hover);
+    transform: scale(1.04);
+  }
+  .play-btn:active {
+    transform: scale(0.98);
+  }
+  .ctrl-mode {
+    color: var(--text-faint);
+  }
+
+  .progress-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    max-width: 560px;
+  }
+  .time {
+    font-size: 11px;
+    color: var(--text-faint);
+    min-width: 36px;
+  }
+  .time:last-child {
+    text-align: right;
+  }
+
+  .bar {
+    position: relative;
+    flex: 1;
+    height: 16px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    outline: none;
+  }
+  .bar:focus-visible .bar-track {
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .bar-track {
+    position: relative;
+    width: 100%;
+    height: 4px;
+    border-radius: var(--r-full);
+    background: var(--border);
+    transition: height var(--t-fast) var(--ease);
+  }
+  .bar:hover .bar-track,
+  .bar:focus-visible .bar-track {
+    height: 6px;
+  }
+  .bar-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: var(--r-full);
+    background: var(--accent);
+  }
+  .bar-thumb {
+    position: absolute;
+    top: 50%;
+    width: 0;
+    height: 0;
+    border-radius: 50%;
+    background: var(--text);
+    transform: translate(-50%, -50%);
+    transition: width var(--t-fast) var(--ease), height var(--t-fast) var(--ease);
+  }
+  .bar:hover .bar-thumb,
+  .bar:focus-visible .bar-thumb {
+    width: 11px;
+    height: 11px;
+  }
+  .bar-hover {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 2px;
+    border-radius: 1px;
+    background: var(--text-faint);
+    opacity: 0.7;
+  }
+  .bar-tip {
+    position: absolute;
+    bottom: 16px;
+    transform: translateX(-50%);
+    padding: 2px 6px;
+    border-radius: var(--r-xs);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+    white-space: nowrap;
+  }
+
+  /* ---------- 右 ---------- */
+  .aux {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .volume {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .volume input[type='range'] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100px;
+    height: 14px;
+    background: transparent;
+    cursor: pointer;
+  }
+  .volume input[type='range']::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: var(--r-full);
+    background: var(--border);
+  }
+  .volume input[type='range']::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 11px;
+    height: 11px;
+    margin-top: -3.5px;
+    border-radius: 50%;
+    background: var(--text);
+  }
+
+  /* ---------- 队列面板 ---------- */
+  .queue-panel {
+    position: absolute;
+    right: 18px;
+    bottom: calc(100% + 10px);
+    width: 380px;
+    max-height: 56vh;
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--r-lg);
+    border: 1px solid var(--border);
+    background: var(--panel);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.32);
+    overflow: hidden;
+    z-index: 40;
+    animation: menu-in var(--t-page) var(--ease);
+  }
+  .queue-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .queue-title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .queue-count {
+    font-size: 11px;
+    color: var(--text-faint);
+    margin-right: auto;
+  }
+  .queue-list {
+    overflow-y: auto;
+    padding: 4px;
+  }
+  .queue-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 26px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .queue-item {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr) 88px 42px 56px;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .queue-item:hover {
+    background: var(--panel-hover);
+  }
+  .queue-item.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .q-index {
+    color: var(--text-faint);
+    text-align: center;
+    font-size: 11px;
+  }
+  .q-artist,
+  .q-time {
+    color: var(--text-faint);
+    font-size: 11px;
+  }
+  .q-time {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .q-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 2px;
+    opacity: 0;
+  }
+  .queue-item:hover .q-actions {
+    opacity: 1;
+  }
+  .q-btn {
+    width: 17px;
+    height: 17px;
+    display: grid;
+    place-items: center;
+    border: none;
+    border-radius: var(--r-xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .q-btn:hover:not(:disabled) {
+    background: var(--panel-hover);
+    color: var(--text);
+  }
+  .q-btn:disabled {
+    opacity: 0.25;
+    cursor: default;
+  }
+
+  /* ---------- 窄窗口 ---------- */
+  @media (max-width: 1180px) {
+    .player-bar {
+      gap: 12px;
+      padding: 0 16px;
+    }
+    .volume input[type='range'] {
+      width: 72px;
+    }
+  }
+  @media (max-width: 1060px) {
+    .volume {
+      display: none;
+    }
+    .ctrl-mode:first-child {
+      display: none;
+    }
+  }
+</style>

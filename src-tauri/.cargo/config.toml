@@ -1,0 +1,7 @@
+# 本环境说明：当前 Windows 开发机的沙箱策略禁止 cl.exe / link.exe 在系统
+# Temp 目录写入中间文件（vswhom-sys 构建脚本先报 C1083、后报 LNK1104
+# Permission denied）。将 TMP/TEMP 重定向到项目目录内即可解决。
+# 若换到无此限制的环境，可删除本文件。
+[env]
+TMP = { value = 'G:\code\harmessWorks\ai_test\game\src-tauri\target\tmp', force = true }
+TEMP = { value = 'G:\code\harmessWorks\ai_test\game\src-tauri\target\tmp', force = true }

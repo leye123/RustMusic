@@ -1,0 +1,438 @@
+<script lang="ts">
+  import { onMount, onDestroy } from 'svelte';
+  import {
+    FolderPlus, RefreshCw, Search, Trash2, Folder, LoaderCircle, X, Music2,
+    ListChecks, Play, CheckCheck, ListPlus, Heart, ListMusic as ListMusicIcon
+  } from '@lucide/svelte';
+  import { libraryApi } from '../services/library';
+  import { mediaApi } from '../services/media';
+  import { playerApi } from '../services/player';
+  import SongList from '../components/music/SongList.svelte';
+  import PlaylistPicker from '../components/music/PlaylistPicker.svelte';
+  import { manageApi } from '../services/manage';
+  import type { MusicDirectory, ScanProgress, ScanResult, Song } from '../types/music';
+
+  let directories = $state<MusicDirectory[]>([]);
+  let songs = $state<Song[]>([]);
+  let total = $state(0);
+  let query = $state('');
+  let newPath = $state('');
+  let loading = $state(true);
+  let scanning = $state(false);
+  let scanProgress = $state<ScanProgress | null>(null);
+  let scanSummary = $state<ScanResult | null>(null);
+  let errorMsg = $state('');
+  let page = $state(0);
+  const pageSize = 50;
+  let selectMode = $state(false);
+  let selectedIds = $state<Set<number>>(new Set());
+  /// 批量操作反馈（收藏/加入歌单）
+  let notice = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  let pickerSongs = $state<Song[] | null>(null);
+  let unlisten: (() => void) | null = null;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function loadDirectories() {
+    try {
+      directories = await libraryApi.listDirectories();
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function loadSongs() {
+    loading = true;
+    try {
+      const q = query.trim() || null;
+      const pageData = await libraryApi.querySongs(q, pageSize, page * pageSize);
+      songs = pageData.songs;
+      total = pageData.total;
+      // 翻页/搜索后清空选择，保证「已选 N 首」与批量操作范围一致
+      selectedIds = new Set();
+      // 后台提取封面缩略图（不阻塞列表）
+      void hydrateCovers(songs);
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  /** 后台补齐当前页的封面缩略图（内嵌封面 / 同目录图片），最多 4 个并发 */
+  async function hydrateCovers(list: Song[]) {
+    const targets = list.filter((s) => !s.coverPath);
+    if (targets.length === 0) return;
+    let cursor = 0;
+    const workers = Array.from({ length: 4 }, async () => {
+      while (cursor < targets.length) {
+        const song = targets[cursor++];
+        try {
+          const path = await mediaApi.getCover(song.id);
+          if (path) {
+            songs = songs.map((s) => (s.id === song.id ? { ...s, coverPath: path } : s));
+          }
+        } catch {
+          /* 无封面：保持占位图标 */
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  /// 当前页选中的歌曲对象（跨页会随分页清空，避免误操作）
+  function selectedSongs(): Song[] {
+    return songs.filter((s) => selectedIds.has(s.id));
+  }
+
+  async function favoriteSelected() {
+    const list = selectedSongs();
+    if (list.length === 0) {
+      notice = { kind: 'err', text: '请先勾选要收藏的歌曲' };
+      return;
+    }
+    try {
+      const res = await manageApi.favoriteSongs(list);
+      const skipped = res.skipped > 0 ? `，跳过 ${res.skipped} 首重复` : '';
+      notice = {
+        kind: 'ok',
+        text: `已收藏 ${res.added} 首${skipped}`,
+      };
+    } catch (e) {
+      notice = { kind: 'err', text: `收藏失败：${String(e)}` };
+    }
+  }
+
+  function addSelectedToPlaylist() {
+    const list = selectedSongs();
+    if (list.length === 0) {
+      notice = { kind: 'err', text: '请先勾选要加入歌单的歌曲' };
+      return;
+    }
+    pickerSongs = list;
+  }
+
+  async function addDirectory() {
+    const path = newPath.trim();
+    if (!path) return;
+    try {
+      await libraryApi.addDirectory(path);
+      newPath = '';
+      errorMsg = '';
+      await loadDirectories();
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function removeDirectory(path: string) {
+    try {
+      await libraryApi.removeDirectory(path);
+      await loadDirectories();
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function startScan() {
+    if (scanning) return;
+    scanning = true;
+    scanSummary = null;
+    scanProgress = null;
+    errorMsg = '';
+    try {
+      const result = await libraryApi.scan();
+      scanSummary = result;
+      await Promise.all([loadSongs(), loadDirectories()]);
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      scanning = false;
+    }
+  }
+
+  async function cancelScan() {
+    try {
+      await libraryApi.cancelScan();
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  function onQueryInput() {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      page = 0;
+      loadSongs();
+    }, 250);
+  }
+
+  function toggleSelectMode() {
+    selectMode = !selectMode;
+    selectedIds = new Set();
+  }
+
+  function toggleSelect(id: number) {
+    const next = new Set(selectedIds);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    selectedIds = next;
+  }
+
+  function selectAllPage() {
+    selectedIds = new Set(songs.map((s) => s.id));
+  }
+
+  async function queueSelected() {
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    try {
+      await playerApi.queueAddLocal(ids);
+      errorMsg = '';
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function playSelected() {
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    try {
+      await playerApi.playLocalIds(ids);
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  function nextPage() {
+    if ((page + 1) * pageSize < total) {
+      page += 1;
+      loadSongs();
+    }
+  }
+
+  function prevPage() {
+    if (page > 0) {
+      page -= 1;
+      loadSongs();
+    }
+  }
+
+  onMount(async () => {
+    unlisten = await libraryApi.onScanProgress((p) => {
+      scanProgress = p;
+    });
+    await Promise.all([loadDirectories(), loadSongs()]);
+  });
+
+  onDestroy(() => {
+    if (unlisten) unlisten();
+    if (searchTimer) clearTimeout(searchTimer);
+  });
+</script>
+
+<div class="local-music">
+  {#if errorMsg}
+    <div class="error-banner">
+      <span>{errorMsg}</span>
+      <button class="icon-btn" onclick={() => (errorMsg = '')} title="关闭"><X size={15} /></button>
+    </div>
+  {/if}
+
+  {#if notice}
+    <div class="notice-banner" class:err={notice.kind === 'err'}>
+      <span>{notice.text}</span>
+      <button class="icon-btn" onclick={() => (notice = null)} title="关闭"><X size={15} /></button>
+    </div>
+  {/if}
+
+  <!-- 目录管理 -->
+  <section class="card dir-card">
+    <div class="card-title">
+      <Folder size={16} />
+      <span>音乐目录</span>
+      <span class="count-badge">{directories.length}</span>
+    </div>
+
+    <div class="add-row">
+      <input
+        type="text"
+        placeholder="输入音乐文件夹路径，例如 D:\Music"
+        bind:value={newPath}
+        onkeydown={(e) => e.key === 'Enter' && addDirectory()}
+      />
+      <button class="btn" onclick={addDirectory} disabled={!newPath.trim()}>
+        <FolderPlus size={15} /> 添加目录
+      </button>
+      <button class="btn primary" onclick={startScan} disabled={scanning}>
+        {#if scanning}<LoaderCircle size={15} class="spin" />{:else}<RefreshCw size={15} />{/if}
+        {scanning ? '扫描中' : '扫描音乐'}
+      </button>
+      {#if scanning}
+        <button class="btn" onclick={cancelScan}><X size={15} /> 取消</button>
+      {/if}
+    </div>
+
+    {#if directories.length === 0}
+      <p class="hint">尚未添加音乐目录。添加后将自动扫描其中的音频文件（MP3/FLAC/WAV/AAC/M4A/OGG/OPUS/APE）。</p>
+    {:else}
+      <div class="dir-list">
+        {#each directories as dir (dir.id)}
+          <div class="dir-item">
+            <Folder size={14} class="muted" />
+            <span class="dir-path">{dir.path}</span>
+            <button class="icon-btn" onclick={() => removeDirectory(dir.path)} title="移除目录">
+              <Trash2 size={14} />
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    {#if scanProgress && (scanning || scanProgress.finished)}
+      <div class="scan-progress">
+        <div class="progress-bar">
+          <div class="progress-fill" style={`width:${scanProgress.found > 0 ? 100 : 0}%`}></div>
+        </div>
+        <div class="progress-text">
+          已扫描 {scanProgress.scanned} · 新增 {scanProgress.added} · 更新 {scanProgress.updated}
+          · 跳过 {scanProgress.skipped}{#if scanProgress.currentPath && scanning} · {scanProgress.currentPath}{/if}
+        </div>
+      </div>
+    {/if}
+
+    {#if scanSummary}
+      <div class="scan-summary">
+        扫描完成：新增 {scanSummary.added} · 更新 {scanSummary.updated} · 删除 {scanSummary.removed}
+        · 跳过 {scanSummary.skipped} · 错误 {scanSummary.errors}{#if scanSummary.cancelled} · 已取消{/if}
+      </div>
+    {/if}
+  </section>
+
+  <!-- 歌曲列表 -->
+  <section class="songs-section">
+    <div class="list-toolbar">
+      <div class="list-title">
+        <Music2 size={17} />
+        <span>全部歌曲</span>
+        <span class="count-badge">{total}</span>
+      </div>
+      {#if selectMode}
+        <div class="select-actions">
+          <span class="muted">已选 {selectedIds.size} 首</span>
+          <button class="btn" onclick={selectAllPage}><CheckCheck size={14} /> 全选本页</button>
+          <button class="btn" onclick={() => (selectedIds = new Set())}>清空</button>
+          <button class="btn" onclick={favoriteSelected} disabled={selectedIds.size === 0}>
+            <Heart size={14} /> 收藏
+          </button>
+          <button class="btn" onclick={addSelectedToPlaylist} disabled={selectedIds.size === 0}>
+            <ListMusicIcon size={14} /> 加入歌单
+          </button>
+          <button class="btn" onclick={queueSelected} disabled={selectedIds.size === 0}>
+            <ListPlus size={14} /> 加入队列
+          </button>
+          <button class="btn primary" onclick={playSelected} disabled={selectedIds.size === 0}>
+            <Play size={14} fill="currentColor" /> 播放选中
+          </button>
+        </div>
+      {/if}
+      <button class="btn" class:active={selectMode} onclick={toggleSelectMode}>
+        <ListChecks size={14} /> {selectMode ? '退出多选' : '批量选择'}
+      </button>
+      <div class="search-box">
+        <Search size={15} />
+        <input
+          type="text"
+          placeholder="搜索歌曲、艺术家、专辑"
+          bind:value={query}
+          oninput={onQueryInput}
+        />
+        {#if query}
+          <button class="icon-btn" onclick={() => { query = ''; page = 0; loadSongs(); }} title="清除">
+            <X size={14} />
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <SongList
+      {songs}
+      {loading}
+      selectable={selectMode}
+      selected={selectedIds}
+      onselect={(song) => toggleSelect(song.id)}
+      emptyText={query ? '没有匹配的歌曲' : '还没有歌曲，请先添加目录并扫描'}
+      onplay={(song) => playerApi.playSong(song.id).catch((e) => (errorMsg = String(e)))}
+      onqueue={(song) => playerApi.queueAddLocal([song.id]).catch((e) => (errorMsg = String(e)))}
+    />
+
+    {#if total > pageSize}
+      <div class="pagination">
+        <button class="btn" onclick={prevPage} disabled={page === 0}>上一页</button>
+        <span>第 {page + 1} / {Math.ceil(total / pageSize)} 页</span>
+        <button class="btn" onclick={nextPage} disabled={(page + 1) * pageSize >= total}>下一页</button>
+      </div>
+    {/if}
+  </section>
+</div>
+
+{#if pickerSongs}
+  <PlaylistPicker
+    songs={pickerSongs}
+    onclose={() => (pickerSongs = null)}
+    ondone={(text, ok) => (notice = { kind: ok ? 'ok' : 'err', text })}
+  />
+{/if}
+
+<style>
+  .local-music { display: flex; flex-direction: column; gap: 20px; max-width: 1100px; margin: 0 auto; }
+  .notice-banner {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 9px 13px; border-radius: 10px; font-size: 12.5px;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .notice-banner.err { background: #fee2e2; color: #991b1b; }
+  :global([data-theme='dark']) .notice-banner.err { background: #451e1e; color: #fca5a5; }
+  .error-banner {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 10px 14px; border-radius: 10px;
+    background: #fee2e2; color: #991b1b; font-size: 13px;
+  }
+  :global([data-theme='dark']) .error-banner { background: #451e1e; color: #fca5a5; }
+  .card-title, .list-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+  .count-badge {
+    background: var(--panel-hover); color: var(--text-muted);
+    border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 500;
+  }
+  .add-row { display: flex; gap: 8px; margin: 14px 0; flex-wrap: wrap; }
+  .select-actions { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .select-actions .muted { color: var(--text-muted); }
+  .add-row input, .search-box input {
+    flex: 1; min-width: 200px; padding: 8px 12px; font-size: 13px;
+    border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg); color: var(--text); outline: none;
+  }
+  .add-row input:focus, .search-box input:focus { border-color: var(--accent); }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.1); }
+  .hint { font-size: 12px; color: var(--text-muted); margin: 8px 0 0; line-height: 1.6; }
+  .dir-list { display: flex; flex-direction: column; gap: 4px; }
+  .dir-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 7px 8px; border-radius: 8px; font-size: 13px;
+  }
+  .dir-item:hover { background: var(--panel-hover); }
+  .dir-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  :global(.muted) { color: var(--text-muted); }
+  .scan-progress { margin-top: 12px; }
+  .progress-bar { height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--accent); transition: width 0.2s; }
+  .progress-text { margin-top: 6px; font-size: 11px; color: var(--text-muted); }
+  .scan-summary {
+    margin-top: 10px; padding: 8px 10px; border-radius: 8px;
+    background: var(--panel-hover); font-size: 12px; color: var(--text-muted);
+  }
+  .songs-section { display: flex; flex-direction: column; gap: 12px; }
+  .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .search-box { display: flex; align-items: center; gap: 8px; min-width: 260px; color: var(--text-muted); }
+  .pagination { display: flex; align-items: center; justify-content: center; gap: 16px; font-size: 13px; color: var(--text-muted); }
+  :global(.spin) { animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>

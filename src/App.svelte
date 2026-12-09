@@ -1,0 +1,282 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
+  import { X, Info } from '@lucide/svelte';
+
+  import Sidebar from './components/layout/Sidebar.svelte';
+  import TopBar from './components/layout/TopBar.svelte';
+  import PlayerBar from './components/PlayerBar.svelte';
+  import LyricsPanel from './components/LyricsPanel.svelte';
+
+  import Home from './pages/Home.svelte';
+  import LocalMusic from './pages/LocalMusic.svelte';
+  import RecentPage from './pages/RecentPage.svelte';
+  import Favorites from './pages/Favorites.svelte';
+  import Playlists from './pages/Playlists.svelte';
+  import KugouPage from './pages/KugouPage.svelte';
+  import SettingsPage from './pages/SettingsPage.svelte';
+  import SearchPage from './pages/SearchPage.svelte';
+
+  import { playerApi } from './services/player';
+  import { playerStore } from './stores/player.svelte';
+
+  type NavId =
+    | 'home'
+    | 'local'
+    | 'recent'
+    | 'new'
+    | 'favorites'
+    | 'playlists'
+    | 'kugou'
+    | 'settings'
+    | 'search';
+  type Theme = 'light' | 'dark';
+
+  interface AppInfo {
+    name: string;
+    version: string;
+    phase: string;
+  }
+
+  const pageInfo: Record<NavId, { title: string; desc: string }> = {
+    home: { title: '首页', desc: '最近听过、最近添加与收藏' },
+    local: { title: '本地音乐', desc: '目录、扫描与本地歌曲库' },
+    recent: { title: '最近播放', desc: '按时间倒序的真实播放记录' },
+    new: { title: '最近添加', desc: '最近扫描入库的歌曲' },
+    favorites: { title: '我的收藏', desc: '本地收藏与酷狗云端收藏' },
+    playlists: { title: '我的歌单', desc: '自建歌单与曲目管理' },
+    kugou: { title: '酷狗音乐', desc: '账号、同步与在线搜索' },
+    settings: { title: '设置', desc: '外观、播放、存储与快捷键' },
+    search: { title: '搜索', desc: '同时搜索本地音乐库与酷狗曲库' },
+  };
+
+  let currentPage = $state<NavId>('home');
+  let globalQuery = $state('');
+  let searchQuery = $state('');
+  let showNowPlaying = $state(false);
+  let theme = $state<Theme>('dark');
+  let appInfo = $state<AppInfo | null>(null);
+
+  // 播放错误提示（如云端歌曲因版权限制被自动跳过）
+  let playerError = $state<string | null>(null);
+  let playerErrorTimer: ReturnType<typeof setTimeout> | null = null;
+  let unlistenPlayer: (() => void) | null = null;
+  let unlistenPlayerError: (() => void) | null = null;
+  let unlistenNav: (() => void) | null = null;
+  /// 托盘"播放队列"通过该计数通知播放栏打开队列面板
+  let queueSignal = $state(0);
+
+  function showPlayerError(msg: string) {
+    playerError = msg;
+    if (playerErrorTimer) clearTimeout(playerErrorTimer);
+    playerErrorTimer = setTimeout(() => (playerError = null), 6000);
+  }
+
+  function navigate(id: string) {
+    if (id === currentPage) return;
+    currentPage = id as NavId;
+    showNowPlaying = false;
+  }
+
+  function runSearch(query: string) {
+    searchQuery = query;
+    currentPage = 'search';
+    showNowPlaying = false;
+  }
+
+  function toggleTheme() {
+    theme = theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('rustmusic-theme', theme);
+  }
+
+  onMount(() => {
+    const saved = localStorage.getItem('rustmusic-theme');
+    if (saved === 'light' || saved === 'dark') {
+      theme = saved;
+    }
+    document.documentElement.dataset.theme = theme;
+
+    invoke<AppInfo>('get_app_info')
+      .then((info) => (appInfo = info))
+      .catch(() => {});
+
+    playerApi.onState((s) => playerStore.update(s)).then((un) => (unlistenPlayer = un));
+    playerApi.getState().then((s) => playerStore.update(s)).catch(() => {});
+
+    listen<string>('player-error', (e) => showPlayerError(e.payload))
+      .then((un) => (unlistenPlayerError = un))
+      .catch(() => {});
+
+    // 托盘菜单 / 系统入口发来的页面跳转请求
+    listen<string>('nav-request', (e) => {
+      const page = e.payload;
+      if (page === 'queue') {
+        showNowPlaying = false;
+        queueSignal += 1;
+      } else {
+        navigate(page);
+      }
+    })
+      .then((un) => (unlistenNav = un))
+      .catch(() => {});
+
+    return () => {
+      if (unlistenPlayer) unlistenPlayer();
+      if (unlistenPlayerError) unlistenPlayerError();
+      if (unlistenNav) unlistenNav();
+      if (playerErrorTimer) clearTimeout(playerErrorTimer);
+    };
+  });
+</script>
+
+<div class="app">
+  <div class="app-body">
+    <Sidebar current={currentPage} onnavigate={navigate} version={appInfo?.version ?? ''} />
+
+    <main class="main">
+      <TopBar
+        title={pageInfo[currentPage].title}
+        desc={pageInfo[currentPage].desc}
+        bind:query={globalQuery}
+        onsearch={runSearch}
+        {theme}
+        ontoggleTheme={toggleTheme}
+      />
+
+      <div class="page-scroll" class:is-now-playing={showNowPlaying}>
+        {#if showNowPlaying}
+          <div class="fade-in">
+            <LyricsPanel onclose={() => (showNowPlaying = false)} />
+          </div>
+        {:else}
+          {#key currentPage}
+            <div class="fade-in">
+              {#if currentPage === 'home'}
+                <Home onnavigate={navigate} />
+              {:else if currentPage === 'local'}
+                <LocalMusic />
+              {:else if currentPage === 'recent'}
+                <RecentPage kind="played" />
+              {:else if currentPage === 'new'}
+                <RecentPage kind="added" />
+              {:else if currentPage === 'favorites'}
+                <Favorites onnavigate={navigate} />
+              {:else if currentPage === 'playlists'}
+                <Playlists />
+              {:else if currentPage === 'kugou'}
+                <KugouPage />
+              {:else if currentPage === 'settings'}
+                <SettingsPage />
+              {:else if currentPage === 'search'}
+                <SearchPage query={searchQuery} />
+              {/if}
+            </div>
+          {/key}
+        {/if}
+      </div>
+    </main>
+  </div>
+
+  {#if playerError}
+    <div class="toast" role="status">
+      <Info size={15} />
+      <span>{playerError}</span>
+      <button onclick={() => (playerError = null)} title="关闭" aria-label="关闭提示">
+        <X size={14} />
+      </button>
+    </div>
+  {/if}
+
+  <PlayerBar
+    onLyrics={() => (showNowPlaying = !showNowPlaying)}
+    lyricsActive={showNowPlaying}
+    {queueSignal}
+  />
+</div>
+
+<style>
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .app-body {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+  }
+  .main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
+  .page-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 22px 28px 10px;
+  }
+  .page-scroll.is-now-playing {
+    overflow: hidden;
+    padding: 0;
+  }
+
+  .fade-in {
+    animation: page-in var(--t-page) var(--ease);
+    height: 100%;
+  }
+  @keyframes page-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: calc(var(--player-h) + 14px);
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 420px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.5;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.26);
+  }
+  .toast :global(svg) {
+    flex-shrink: 0;
+    color: var(--accent);
+  }
+  .toast button {
+    margin-left: auto;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border: none;
+    border-radius: var(--r-xs);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .toast button:hover {
+    background: var(--panel-hover);
+    color: var(--text);
+  }
+</style>

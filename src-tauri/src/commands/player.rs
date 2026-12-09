@@ -1,0 +1,512 @@
+//! 播放控制命令：把前端操作转发给音频引擎，并持久化播放历史。
+
+use tauri::{AppHandle, Emitter, State};
+
+use crate::audio::{PlayMode, PlayerCommand, PlayerState};
+use crate::database::repositories::{song_repo, sync_repo};
+use crate::domain::song::{Song, SourceType};
+use crate::providers::kugou::playback;
+use crate::state::AppState;
+
+fn emit_state(app: &AppHandle, state: &AppState) {
+    let _ = app.emit("player-state", state.player_state());
+}
+
+/// 播放全部歌曲（从第一首开始）
+#[tauri::command]
+pub fn play_all(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    let songs = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        // 一次加载全部歌曲 id 用于队列（10000 首规模下 id+path 内存可控）
+        song_repo::query_songs(&conn, None, 10000, 0).map_err(|e| e.to_string())?
+    };
+    state.set_queue(songs.clone());
+    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: 0 })?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+/// 播放指定歌曲（在给定歌曲列表中定位）
+#[tauri::command]
+pub fn play_song(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song_id: i64,
+) -> Result<PlayerState, String> {
+    let songs = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        song_repo::query_songs(&conn, None, 10000, 0).map_err(|e| e.to_string())?
+    };
+    let start = songs.iter().position(|s| s.id == song_id).unwrap_or(0);
+    state.set_queue(songs.clone());
+    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
+    state.send_audio_sync(PlayerCommand::Play)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn play(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::Play)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn pause(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::Pause)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn stop(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::Stop)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn next(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::Next)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn previous(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::Previous)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn seek(app: AppHandle, state: State<'_, AppState>, seconds: f64) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::Seek(seconds))?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn set_volume(app: AppHandle, state: State<'_, AppState>, volume: u32) -> Result<PlayerState, String> {
+    let volume = volume.min(100);
+    // 统一走播放控制器：落库 + 下发，与托盘/快捷键/系统媒体控制的音量行为一致
+    crate::services::player_controller::set_volume(&app, volume);
+    // 乐观返回：立刻把用户设定的值回给前端，避免滑杆被旧状态拽回。
+    let mut ps = state.player_state();
+    ps.volume = volume;
+    let _ = app.emit("player-state", ps.clone());
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn set_muted(app: AppHandle, state: State<'_, AppState>, muted: bool) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::SetMuted(muted))?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn set_play_mode(app: AppHandle, state: State<'_, AppState>, mode: PlayMode) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::SetMode(mode))?;
+    if let Ok(conn) = state.db.conn.lock() {
+        let _ = crate::services::playback_state::save_mode(&conn, mode);
+    }
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+#[tauri::command]
+pub fn get_player_state(state: State<'_, AppState>) -> Result<PlayerState, String> {
+    Ok(state.player_state())
+}
+
+/// 当前播放歌曲的完整信息（含 sourceType / providerId / remoteId）。
+///
+/// 播放器上的"收藏 / 加入歌单"需要这些字段才能区分本地与云端歌曲，
+/// 而 `PlayerState` 只带了 id 与标题、歌手。
+#[tauri::command]
+pub fn get_current_song(state: State<'_, AppState>) -> Result<Option<Song>, String> {
+    let Some(id) = state.player_state().current_song_id else {
+        return Ok(None);
+    };
+    Ok(state.queue().into_iter().find(|s| s.id == id))
+}
+
+/// 最近播放列表：本地播放历史 + 云端歌曲播放历史，按时间合并排序
+#[tauri::command]
+pub fn get_recently_played(state: State<'_, AppState>, limit: i64) -> Result<Vec<Song>, String> {
+    let limit = limit.clamp(1, 200);
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+
+    let mut merged: Vec<(i64, Song)> = Vec::new();
+    match song_repo::recently_played_with_time(&conn, limit) {
+        Ok(local) => {
+            for (song, played_at) in local {
+                merged.push((played_at, song));
+            }
+        }
+        // 查询失败不能静默吞掉，否则界面看起来像"历史被清空"
+        Err(e) => eprintln!("[recent] 读取本地播放历史失败: {}", e),
+    }
+    match sync_repo::recently_played_remote(&conn, "kugou", limit) {
+        Ok(remote) => {
+            for (track, played_at) in remote {
+                merged.push((played_at, remote_track_to_song(&track)));
+            }
+        }
+        Err(e) => eprintln!("[recent] 读取云端播放历史失败: {}", e),
+    }
+    merged.sort_by(|a, b| b.0.cmp(&a.0));
+    merged.truncate(limit as usize);
+    Ok(merged.into_iter().map(|(_, s)| s).collect())
+}
+
+/// 播放云端歌曲：解析酷狗播放地址 → 下载到本地缓存 → 交给本地解码引擎。
+///
+/// 复用现有播放链路的好处是进度、seek、音量、播放模式全部无需改动；
+/// 缓存文件名按歌曲 hash 固定，重复播放不会重复下载。
+#[tauri::command]
+pub async fn play_remote_song(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    remote_id: String,
+) -> Result<PlayerState, String> {
+    let track = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        sync_repo::find_remote_track(&conn, "kugou", &remote_id)
+            .map_err(|e| e.to_string())?
+    }
+    .ok_or_else(|| "未找到该云端歌曲，请先在「我的收藏 → 酷狗」同步".to_string())?;
+
+    let auth = state.providers.kugou_community_auth();
+
+    // 解析直链 + 下载缓存（内部会补 MixSongID 并做 hash 规范化）
+    let cache_dir = playback::audio_cache_dir(&state.data_dir);
+    let file = playback::ensure_cached_audio_async(
+        auth,
+        &state.db,
+        &cache_dir,
+        &track.remote_id,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // 云端歌曲使用稳定的负数 id，避免与本地歌曲 id 冲突
+    let song = Song {
+        id: -1_000_000 - track.id,
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration: normalize_secs(track.duration),
+        cover_path: None,
+        source_type: SourceType::Remote,
+        provider_id: Some(track.provider_id.clone()),
+        remote_id: Some(track.remote_id.clone()),
+        local_path: Some(file.to_string_lossy().into_owned()),
+        file_mtime: None,
+        file_size: std::fs::metadata(&file).ok().map(|m| m.len() as i64),
+        created_at: crate::domain::song::now_secs(),
+    };
+    state.set_queue(vec![song.clone()]);
+    state.send_audio_sync(PlayerCommand::PlayQueue {
+        songs: vec![song],
+        start_index: 0,
+    })?;
+    state.send_audio_sync(PlayerCommand::Play)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+/// 读取某个云歌单的歌曲（按云端顺序，供 "我的收藏 → 酷狗" 分组展示）
+#[tauri::command]
+pub fn get_remote_playlist_tracks(
+    state: State<'_, AppState>,
+    provider_id: String,
+    playlist_remote_id: String,
+) -> Result<Vec<crate::domain::RemoteTrack>, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    sync_repo::list_playlist_tracks(&conn, &provider_id, &playlist_remote_id)
+        .map_err(|e| e.to_string())
+}
+
+/// 时长归一化：酷狗部分接口返回毫秒（如 189000），统一转成秒
+fn normalize_secs(v: u32) -> u32 {
+    if v > 10_000 {
+        v / 1000
+    } else {
+        v
+    }
+}
+
+/// 远程歌曲的稳定负数 id。
+///
+/// 正常情况用远程表行 id（`-1_000_000 - row_id`，与封面/歌词查询约定一致）；
+/// 云端播放历史里如果查不到对应行（曲目已被同步清理），用 remote_id 派生一个
+/// 稳定的负数 id，避免整列表出现重复 id 把 UI 的 keyed each 弄崩。
+fn remote_song_id(t: &crate::domain::RemoteTrack) -> i64 {
+    if t.id > 0 {
+        return -1_000_000 - t.id;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in t.remote_id.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1_0000_0001_b3);
+    }
+    -2_000_000 - (h % 900_000_000) as i64
+}
+
+/// 克隆一条远程记录为可入队的 Song（云端歌曲 local_path 为空，由引擎现场解析）
+pub(crate) fn remote_track_to_song(t: &crate::domain::RemoteTrack) -> Song {
+    let duration = normalize_secs(t.duration);
+    Song {
+        id: remote_song_id(t),
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        album: t.album.clone(),
+        duration,
+        cover_path: None,
+        source_type: SourceType::Remote,
+        provider_id: Some(t.provider_id.clone()),
+        remote_id: Some(t.remote_id.clone()),
+        local_path: None,
+        file_mtime: None,
+        file_size: None,
+        created_at: crate::domain::song::now_secs(),
+    }
+}
+
+/// 播放整个（本地）歌单：把歌单里的歌曲按顺序入队
+#[tauri::command]
+pub fn play_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist_id: i64,
+    start_song_id: Option<i64>,
+) -> Result<PlayerState, String> {
+    let songs = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        crate::database::repositories::playlist_repo::playlist_songs(&conn, playlist_id)
+            .map_err(|e| e.to_string())?
+    };
+    if songs.is_empty() {
+        return Err("该歌单还没有歌曲".to_string());
+    }
+    let start = start_song_id
+        .and_then(|id| songs.iter().position(|s| s.id == id))
+        .unwrap_or(0);
+    state.set_queue(songs.clone());
+    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
+    state.send_audio_sync(PlayerCommand::Play)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+/// 批量播放本地歌曲（按传入顺序入队）
+#[tauri::command]
+pub fn play_local_ids(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song_ids: Vec<i64>,
+) -> Result<PlayerState, String> {
+    let songs = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        song_repo::get_by_ids(&conn, &song_ids).map_err(|e| e.to_string())?
+    };
+    if songs.is_empty() {
+        return Err("没有可播放的歌曲".to_string());
+    }
+    state.set_queue(songs.clone());
+    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: 0 })?;
+    state.send_audio_sync(PlayerCommand::Play)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+/// 播放一批云端歌曲：整队列入队，引擎在切到某首时才解析并缓存
+#[tauri::command]
+pub async fn play_remote_ids(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    remote_ids: Vec<String>,
+    start_remote_id: Option<String>,
+) -> Result<PlayerState, String> {
+    let tracks = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for rid in &remote_ids {
+            if let Ok(Some(t)) = sync_repo::find_remote_track(&conn, "kugou", rid) {
+                out.push(t);
+            }
+        }
+        out
+    };
+    if tracks.is_empty() {
+        return Err("没有可播放的云端歌曲，请先在「我的收藏 → 酷狗」同步".to_string());
+    }
+    let songs: Vec<Song> = tracks.iter().map(remote_track_to_song).collect();
+    let start = start_remote_id
+        .and_then(|rid| songs.iter().position(|s| s.remote_id.as_deref() == Some(rid.as_str())))
+        .unwrap_or(0);
+    // 预缓存起始曲目：避免解码线程在切歌时长时间阻塞（其余曲目在切到时按需缓存）
+    if let Some(rid) = songs.get(start).and_then(|s| s.remote_id.clone()) {
+        let auth = state.providers.kugou_community_auth();
+        let dir = playback::audio_cache_dir(&state.data_dir);
+        // 限时预缓存：解析不到就交给引擎按"跳过"策略处理，不阻塞界面
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            playback::ensure_cached_audio_async(auth, &state.db, &dir, &rid),
+        )
+        .await;
+    }
+    state.set_queue(songs.clone());
+    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
+    // 云端歌曲可能还在解析/缓存：Play 用非阻塞发送，避免调用方等待超时
+    state.send_audio(PlayerCommand::Play)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+/// 播放队列中的第 index 首（队列面板点击使用）
+#[tauri::command]
+pub fn play_index(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    index: usize,
+) -> Result<PlayerState, String> {
+    state.send_audio_sync(PlayerCommand::PlayIndex(index))?;
+    state.send_audio_sync(PlayerCommand::Play)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+/// 当前播放队列（供队列面板展示，顺序与队列一致）
+#[tauri::command]
+pub fn get_queue(state: State<'_, AppState>) -> Vec<Song> {
+    state.queue()
+}
+
+// ===== 播放队列编辑（增删 / 排序 / 清空） =====
+
+/// 用新队列替换当前队列；keep_current=true 时保留正在播放的曲目与进度
+fn replace_queue(
+    app: &AppHandle,
+    state: &AppState,
+    songs: Vec<Song>,
+    keep_current: bool,
+) -> Result<PlayerState, String> {
+    state.set_queue(songs.clone());
+    state.send_audio_sync(PlayerCommand::ReplaceQueue { songs, keep_current })?;
+    let ps = state.player_state();
+    emit_state(app, state);
+    Ok(ps)
+}
+
+/// 把本地歌曲追加到播放队列
+#[tauri::command]
+pub fn queue_add_local(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song_ids: Vec<i64>,
+) -> Result<PlayerState, String> {
+    let mut queue = state.queue();
+    let additions = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        song_repo::get_by_ids(&conn, &song_ids).map_err(|e| e.to_string())?
+    };
+    for song in additions {
+        if !queue.iter().any(|s| s.id == song.id) {
+            queue.push(song);
+        }
+    }
+    replace_queue(&app, &state, queue, true)
+}
+
+/// 把云端歌曲追加到播放队列
+#[tauri::command]
+pub fn queue_add_remote(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    remote_ids: Vec<String>,
+) -> Result<PlayerState, String> {
+    let mut queue = state.queue();
+    let tracks = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for rid in &remote_ids {
+            if let Ok(Some(t)) = sync_repo::find_remote_track(&conn, "kugou", rid) {
+                out.push(t);
+            }
+        }
+        out
+    };
+    for track in tracks {
+        let song = remote_track_to_song(&track);
+        if !queue.iter().any(|s| s.id == song.id) {
+            queue.push(song);
+        }
+    }
+    replace_queue(&app, &state, queue, true)
+}
+
+/// 从队列移除第 index 首
+#[tauri::command]
+pub fn queue_remove(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    index: usize,
+) -> Result<PlayerState, String> {
+    let mut queue = state.queue();
+    if index < queue.len() {
+        queue.remove(index);
+    }
+    replace_queue(&app, &state, queue, true)
+}
+
+/// 调整队列中歌曲顺序（把 from 移到 to）
+#[tauri::command]
+pub fn queue_move(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from: usize,
+    to: usize,
+) -> Result<PlayerState, String> {
+    let mut queue = state.queue();
+    if from < queue.len() && to < queue.len() && from != to {
+        let song = queue.remove(from);
+        queue.insert(to, song);
+    }
+    replace_queue(&app, &state, queue, true)
+}
+
+/// 清空播放队列并停止播放
+#[tauri::command]
+pub fn queue_clear(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    state.set_queue(Vec::new());
+    state.send_audio_sync(PlayerCommand::Stop)?;
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(ps)
+}
+
+/// 清空播放历史（本地与云端）
+#[tauri::command]
+pub fn clear_recent_plays(state: State<'_, AppState>) -> Result<(), String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    song_repo::clear_recent_plays(&conn).map_err(|e| e.to_string())
+}

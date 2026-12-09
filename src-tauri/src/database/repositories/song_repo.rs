@@ -1,0 +1,557 @@
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use crate::domain::song::{Song, SourceType};
+
+/// 歌曲查询列（供其他仓储复用）
+pub const SONG_COLUMNS: &str =
+    "id, title, artist, album, duration, cover_path, source_type,
+     provider_id, remote_id, local_path, file_mtime, file_size, created_at";
+
+/// JOIN 查询时带 s. 前缀的版本，避免与其他表的同名字段冲突
+pub const SONG_COLUMNS_PREFIXED: &str =
+    "s.id, s.title, s.artist, s.album, s.duration, s.cover_path, s.source_type,
+     s.provider_id, s.remote_id, s.local_path, s.file_mtime, s.file_size, s.created_at";
+
+/// 从数据库行构造 Song
+pub fn row_to_song(r: &Row<'_>) -> rusqlite::Result<Song> {
+    let source_str: String = r.get("source_type")?;
+    let source_type = if source_str == "remote" {
+        SourceType::Remote
+    } else {
+        SourceType::Local
+    };
+    Ok(Song {
+        id: r.get("id")?,
+        title: r.get("title")?,
+        artist: r.get("artist")?,
+        album: r.get("album")?,
+        duration: r.get::<_, i64>("duration")? as u32,
+        cover_path: r.get("cover_path")?,
+        source_type,
+        provider_id: r.get("provider_id")?,
+        remote_id: r.get("remote_id")?,
+        local_path: r.get("local_path")?,
+        file_mtime: r.get("file_mtime")?,
+        file_size: r.get("file_size")?,
+        created_at: r.get("created_at")?,
+    })
+}
+
+/// 插入或更新一首本地歌曲（按 local_path 去重）。返回歌曲 id。
+pub fn upsert_local(conn: &Connection, song: &Song) -> rusqlite::Result<i64> {
+    let path = song.local_path.as_deref().unwrap_or("");
+    conn.execute(
+        "INSERT INTO songs (title, artist, album, duration, cover_path, source_type,
+             local_path, file_mtime, file_size, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'local', ?6, ?7, ?8, ?9)
+         ON CONFLICT(local_path) WHERE local_path IS NOT NULL DO UPDATE SET
+             title=excluded.title, artist=excluded.artist, album=excluded.album,
+             duration=excluded.duration, file_mtime=excluded.file_mtime,
+             file_size=excluded.file_size",
+        params![
+            song.title,
+            song.artist,
+            song.album,
+            song.duration as i64,
+            song.cover_path,
+            path,
+            song.file_mtime,
+            song.file_size,
+            song.created_at,
+        ],
+    )?;
+    let id: i64 = conn.query_row(
+        "SELECT id FROM songs WHERE local_path = ?1",
+        params![path],
+        |r| r.get(0),
+    )?;
+    Ok(id)
+}
+
+/// 一次性加载所有本地歌曲的文件指纹，供扫描器在内存中比对，
+/// 避免每首歌都查询数据库（10000 首规模下显著提速）。
+pub fn all_local_fingerprints(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::HashMap<String, (i64, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT local_path, file_mtime, file_size FROM songs
+         WHERE source_type='local' AND local_path IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+    })?;
+    let mut map = std::collections::HashMap::new();
+    for row in rows {
+        let (path, fp) = row?;
+        map.insert(path, fp);
+    }
+    Ok(map)
+}
+
+/// 查询某路径下已存在的歌曲的 (mtime, size)，用于增量扫描跳过未变化文件。
+pub fn get_file_fingerprint(
+    conn: &Connection,
+    path: &str,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.query_row(
+        "SELECT file_mtime, file_size FROM songs WHERE local_path = ?1",
+        params![path],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )
+    .optional()
+}
+
+/// 分页查询歌曲（全部来源，供播放队列按 id 定位使用）。
+///
+/// 界面上的「本地音乐库」请使用 `query_local_songs`：云端歌曲虽然会物化进 `songs`
+/// 表以支持歌单，但不应出现在本地库列表里。
+pub fn query_songs(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> rusqlite::Result<Vec<Song>> {
+    query_songs_scoped(conn, query, limit, offset, false)
+}
+
+/// 只查询本地歌曲（本地音乐库/最近添加等界面入口统一用它）
+pub fn query_local_songs(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> rusqlite::Result<Vec<Song>> {
+    query_songs_scoped(conn, query, limit, offset, true)
+}
+
+fn query_songs_scoped(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: i64,
+    offset: i64,
+    local_only: bool,
+) -> rusqlite::Result<Vec<Song>> {
+    let scope = if local_only { "source_type='local' AND " } else { "" };
+    if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+        let pattern = format!("%{}%", q.trim());
+        let sql = format!(
+            "SELECT {} FROM songs
+             WHERE {}(title LIKE ?1 OR artist LIKE ?1 OR album LIKE ?1)
+             ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+            SONG_COLUMNS, scope
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![pattern, limit, offset], row_to_song)?.collect();
+        rows
+    } else {
+        let sql = format!(
+            "SELECT {} FROM songs WHERE {}1=1 ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
+            SONG_COLUMNS,
+            if local_only { "source_type='local' AND " } else { "" }
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit, offset], row_to_song)?.collect();
+        rows
+    }
+}
+
+/// 统计歌曲总数（可按查询过滤）
+/// 按 id 列表批量取歌曲，并保持传入顺序（用于"批量播放选中歌曲"）
+pub fn get_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Song>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT {} FROM songs WHERE id IN ({})",
+        SONG_COLUMNS, placeholders
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+    let rows = stmt.query_map(params.as_slice(), row_to_song)?;
+    let mut by_id = std::collections::HashMap::new();
+    for r in rows {
+        let song = r?;
+        by_id.insert(song.id, song);
+    }
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
+pub fn count_songs(conn: &Connection, query: Option<&str>) -> rusqlite::Result<i64> {
+    count_songs_scoped(conn, query, false)
+}
+
+/// 只统计本地歌曲（与 `query_local_songs` 配套，保证分页总数与列表一致）
+pub fn count_local_songs(conn: &Connection, query: Option<&str>) -> rusqlite::Result<i64> {
+    count_songs_scoped(conn, query, true)
+}
+
+fn count_songs_scoped(
+    conn: &Connection,
+    query: Option<&str>,
+    local_only: bool,
+) -> rusqlite::Result<i64> {
+    let scope = if local_only { "source_type='local' AND " } else { "" };
+    if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+        let pattern = format!("%{}%", q.trim());
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM songs WHERE {}(title LIKE ?1 OR artist LIKE ?1 OR album LIKE ?1)",
+                scope
+            ),
+            params![pattern],
+            |r| r.get(0),
+        )
+    } else {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM songs WHERE {}1=1", if local_only { "source_type='local' AND " } else { "" }),
+            [],
+            |r| r.get(0),
+        )
+    }
+}
+
+/// 删除所有本地歌曲（重新全量扫描前的清理，由调用方在事务中执行）
+pub fn delete_all_local(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM songs WHERE source_type = 'local'", [])
+}
+
+/// 根据路径集合删除不再存在的本地歌曲（增量扫描清理）。返回删除数量。
+pub fn delete_local_not_in_dirs(
+    conn: &Connection,
+    roots: &[String],
+) -> rusqlite::Result<usize> {
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    // 构造 NOT LIKE 条件
+    let conditions: Vec<String> = roots
+        .iter()
+        .map(|_| "local_path NOT LIKE ?".to_string())
+        .collect();
+    let sql = format!(
+        "DELETE FROM songs WHERE source_type='local' AND ({})",
+        conditions.join(" AND ")
+    );
+    let params_vec: Vec<String> = roots
+        .iter()
+        .map(|r| format!("{}%", r.trim_end_matches(['/', '\\'])))
+        .collect();
+    let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+    conn.execute(&sql, params_refs.as_slice())
+}
+
+/// 列出位于给定目录范围内的所有本地歌曲 (id, local_path)。
+/// 供扫描器对比"扫描中实际见到的文件"，精确识别被删除的文件。
+pub fn list_local_paths_in_dirs(
+    conn: &Connection,
+    roots: &[String],
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conditions: Vec<String> = roots.iter().map(|_| "local_path LIKE ?".to_string()).collect();
+    let sql = format!(
+        "SELECT id, local_path FROM songs WHERE source_type='local' AND ({})",
+        conditions.join(" OR ")
+    );
+    let patterns: Vec<String> = roots
+        .iter()
+        .map(|r| format!("{}%", r.trim_end_matches(['/', '\\'])))
+        .collect();
+    let refs: Vec<&dyn rusqlite::ToSql> = patterns
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(refs.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// 按 id 批量删除歌曲
+pub fn delete_songs_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
+    let sql = format!("DELETE FROM songs WHERE id IN ({})", placeholders.join(","));
+    let refs: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
+    conn.execute(&sql, refs.as_slice())
+}
+
+/// 按平台标识查找已物化的云端歌曲行。
+///
+/// 收藏与歌单都只认 `songs.id`，云端歌曲必须先落成一行才能复用同一套逻辑。
+pub fn find_id_by_remote(
+    conn: &Connection,
+    provider_id: &str,
+    remote_id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM songs WHERE provider_id=?1 AND remote_id=?2 LIMIT 1",
+        params![provider_id, remote_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// 把云端曲目物化到 `songs` 表（本地收藏/歌单的统一载体）。
+///
+/// 幂等：同一 `(provider_id, remote_id)` 只会有一行，重复收藏复用同一 id；
+/// 已存在时刷新标题/歌手/专辑/时长，避免云端改名后本地仍是旧信息。
+pub fn upsert_remote_song(
+    conn: &Connection,
+    provider_id: &str,
+    remote_id: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration: u32,
+) -> rusqlite::Result<i64> {
+    if let Some(id) = find_id_by_remote(conn, provider_id, remote_id)? {
+        conn.execute(
+            "UPDATE songs SET title=?1, artist=?2, album=?3, duration=?4 WHERE id=?5",
+            params![title, artist, album, duration, id],
+        )?;
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO songs
+            (title, artist, album, duration, cover_path, source_type, provider_id, remote_id,
+             local_path, file_mtime, file_size, created_at)
+         VALUES (?1, ?2, ?3, ?4, NULL, 'remote', ?5, ?6, NULL, NULL, NULL, ?7)",
+        params![
+            title,
+            artist,
+            album,
+            duration,
+            provider_id,
+            remote_id,
+            crate::domain::song::now_secs()
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 设置歌曲封面路径
+pub fn set_cover_path(conn: &Connection, id: i64, cover_path: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE songs SET cover_path = ?1 WHERE id = ?2",
+        params![cover_path, id],
+    )?;
+    Ok(())
+}
+
+/// 获取最近添加（按 created_at 倒序，全部来源）。
+/// 界面「最近添加」用 `recently_added_local`，避免物化的云端行混进本地库时间线。
+pub fn recently_added(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<Song>> {
+    let sql = format!(
+        "SELECT {} FROM songs ORDER BY created_at DESC, id DESC LIMIT ?1",
+        SONG_COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit], row_to_song)?.collect();
+    rows
+}
+
+/// 最近添加（仅本地歌曲）
+pub fn recently_added_local(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<Song>> {
+    let sql = format!(
+        "SELECT {} FROM songs WHERE source_type='local' ORDER BY created_at DESC, id DESC LIMIT ?1",
+        SONG_COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit], row_to_song)?.collect();
+    rows
+}
+
+/// 记录一次播放（更新播放次数与最后播放时间）
+pub fn record_play(conn: &Connection, song_id: i64) -> rusqlite::Result<()> {
+    let now = crate::domain::song::now_secs();
+    conn.execute(
+        "INSERT INTO recent_plays (song_id, play_count, last_played) VALUES (?1, 1, ?2)
+         ON CONFLICT(song_id) DO UPDATE SET
+             play_count = play_count + 1,
+             last_played = excluded.last_played",
+        params![song_id, now],
+    )?;
+    Ok(())
+}
+
+/// 查询最近播放的歌曲（按最后播放时间倒序）
+/// 最近播放（含播放时间，供与云端历史合并排序）
+pub fn recently_played_with_time(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<(Song, i64)>> {
+    let sql = format!(
+        "SELECT {}, p.last_played FROM songs s
+         INNER JOIN recent_plays p ON p.song_id = s.id
+         ORDER BY p.last_played DESC LIMIT ?1",
+        SONG_COLUMNS_PREFIXED
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit], |r| Ok((row_to_song(r)?, r.get::<_, i64>("last_played")?)))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// 清空全部播放历史（本地 + 云端）
+pub fn clear_recent_plays(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM recent_plays", [])?;
+    conn.execute("DELETE FROM remote_recent_plays", [])?;
+    Ok(())
+}
+
+pub fn recently_played(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<Song>> {
+    let sql = format!(
+        "SELECT {} FROM songs s
+         INNER JOIN recent_plays rp ON rp.song_id = s.id
+         ORDER BY rp.last_played DESC LIMIT ?1",
+        SONG_COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let result = stmt.query_map(params![limit], row_to_song)?.collect();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::connection::Db;
+
+    fn sample(path: &str) -> Song {
+        Song::new_local(
+            "歌曲".into(), "歌手".into(), "专辑".into(), 200,
+            path.into(), 1000, 5000,
+        )
+    }
+
+    #[test]
+    fn local_scope_excludes_materialized_remote_songs() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        upsert_local(&conn, &sample("C:/local.mp3")).unwrap();
+        upsert_remote_song(&conn, "kugou", "H1", "云歌", "歌手", "", 200).unwrap();
+
+        // 本地音乐库 / 最近添加：只包含本地歌曲
+        assert_eq!(query_local_songs(&conn, None, 10, 0).unwrap().len(), 1);
+        assert_eq!(count_local_songs(&conn, None).unwrap(), 1);
+        assert_eq!(recently_added_local(&conn, 10).unwrap().len(), 1);
+
+        // 全量查询仍能看到两行（播放队列按 id 定位需要）
+        assert_eq!(query_songs(&conn, None, 10, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn upsert_and_query() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let s = sample("C:/music/a.mp3");
+        let id = upsert_local(&conn, &s).unwrap();
+        assert!(id > 0);
+
+        let all = query_songs(&conn, None, 10, 0).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].title, "歌曲");
+        assert_eq!(count_songs(&conn, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn record_and_query_recent_plays() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let id = upsert_local(&conn, &sample("C:/music/a.mp3")).unwrap();
+        assert!(recently_played(&conn, 10).unwrap().is_empty());
+        record_play(&conn, id).unwrap();
+        record_play(&conn, id).unwrap();
+        let recent = recently_played(&conn, 10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, id);
+    }
+
+    #[test]
+    fn recently_played_with_time_returns_rows_and_order() {
+        // 回归：曾因 SELECT 里写了不存在的 played_at 列，整条查询直接报错，
+        // 导致"最近播放"里本地历史全部消失（看起来像被清空）。
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let a = upsert_local(&conn, &sample("C:/music/a.mp3")).unwrap();
+        let b = upsert_local(&conn, &sample("C:/music/b.mp3")).unwrap();
+        record_play(&conn, a).unwrap();
+        conn.execute("UPDATE recent_plays SET last_played = 100 WHERE song_id = ?1", params![a])
+            .unwrap();
+        record_play(&conn, b).unwrap();
+
+        let list = recently_played_with_time(&conn, 10).unwrap();
+        assert_eq!(list.len(), 2, "本地历史必须能查出来");
+        assert_eq!(list[0].0.id, b, "最近播放的排前面");
+        assert!(list[0].1 >= list[1].1);
+
+        clear_recent_plays(&conn).unwrap();
+        assert!(recently_played_with_time(&conn, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn upsert_dedupes_by_path() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        upsert_local(&conn, &sample("C:/music/a.mp3")).unwrap();
+        upsert_local(&conn, &sample("C:/music/a.mp3")).unwrap();
+        assert_eq!(count_songs(&conn, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn fingerprint_enables_incremental_scan() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        assert!(get_file_fingerprint(&conn, "C:/x.mp3").unwrap().is_none());
+        upsert_local(&conn, &sample("C:/x.mp3")).unwrap();
+        assert_eq!(
+            get_file_fingerprint(&conn, "C:/x.mp3").unwrap(),
+            Some((1000, 5000))
+        );
+    }
+
+    #[test]
+    fn search_filters_by_keyword() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        upsert_local(&conn, &Song::new_local("晴天".into(), "周杰伦".into(), "".into(), 1, "C:/a.mp3".into(), 1, 1)).unwrap();
+        upsert_local(&conn, &Song::new_local("稻香".into(), "周杰伦".into(), "".into(), 1, "C:/b.mp3".into(), 1, 1)).unwrap();
+        assert_eq!(count_songs(&conn, Some("晴天")).unwrap(), 1);
+        assert_eq!(query_songs(&conn, Some("周杰伦"), 10, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pagination_works() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        for i in 0..5 {
+            upsert_local(&conn, &Song::new_local(format!("s{}", i), "".into(), "".into(), 1, format!("C:/{}.mp3", i), 1, 1)).unwrap();
+        }
+        let page1 = query_songs(&conn, None, 2, 0).unwrap();
+        let page2 = query_songs(&conn, None, 2, 2).unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page2.len(), 2);
+        assert_ne!(page1[0].id, page2[0].id);
+    }
+
+    #[test]
+    fn delete_not_in_dirs() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        upsert_local(&conn, &sample("C:/keep/a.mp3")).unwrap();
+        upsert_local(&conn, &sample("D:/remove/b.mp3")).unwrap();
+        let n = delete_local_not_in_dirs(&conn, &["C:/keep".into()]).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(count_songs(&conn, None).unwrap(), 1);
+    }
+}

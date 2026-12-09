@@ -1,0 +1,260 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { Music2, Loader2, Play, ListPlus, Heart, HeartOff, ListMusic } from '@lucide/svelte';
+  import SongRow from './SongRow.svelte';
+  import SongContextMenu, { type MenuItem } from './SongContextMenu.svelte';
+  import PlaylistPicker from './PlaylistPicker.svelte';
+  import { playerStore } from '../../stores/player.svelte';
+  import { manageApi } from '../../services/manage';
+  import type { Song } from '../../types/music';
+
+  interface Props {
+    songs: Song[];
+    loading?: boolean;
+    emptyText?: string;
+    emptyDesc?: string;
+    selectable?: boolean;
+    selected?: Set<number>;
+    showAlbum?: boolean;
+    maxHeight?: string;
+    onplay?: (song: Song) => void;
+    onqueue?: (song: Song) => void;
+    onselect?: (song: Song) => void;
+    onfavorite?: (song: Song) => void;
+    onunfavorite?: (song: Song) => void;
+    /// 收藏列表里不需要再显示「添加到收藏」
+    hideAddFavorite?: boolean;
+  }
+
+  let {
+    songs,
+    loading = false,
+    emptyText = '暂无歌曲',
+    emptyDesc = '',
+    selectable = false,
+    selected,
+    showAlbum = true,
+    maxHeight = '',
+    onplay,
+    onqueue,
+    onselect,
+    onfavorite,
+    onunfavorite,
+    hideAddFavorite = false,
+  }: Props = $props();
+
+  const ROW = 62;
+  /// 超过这个数量才启用虚拟滚动（小列表直接渲染，交互更简单）
+  const VIRTUAL_THRESHOLD = 80;
+  const OVERSCAN = 6;
+
+  let scrollTop = $state(0);
+  let viewportH = $state(0);
+
+  const useVirtual = $derived(songs.length > VIRTUAL_THRESHOLD);
+  const start = $derived(useVirtual ? Math.max(0, Math.floor(scrollTop / ROW) - OVERSCAN) : 0);
+  const end = $derived(
+    useVirtual
+      ? Math.min(songs.length, Math.ceil((scrollTop + Math.max(viewportH, 480)) / ROW) + OVERSCAN)
+      : songs.length,
+  );
+  const visible = $derived(songs.slice(start, end));
+
+  const cols = $derived(
+    (selectable ? '26px ' : '') +
+      '30px minmax(180px, 2.6fr) minmax(90px, 1.1fr) ' +
+      (showAlbum ? 'minmax(90px, 1.2fr) ' : '') +
+      '58px 76px',
+  );
+
+  const ps = $derived(playerStore.state);
+
+  function rowKey(song: Song): string {
+    return song.sourceType === 'remote' ? `r-${song.remoteId}` : `l-${song.id}`;
+  }
+
+  // ---- 右键菜单 ----
+  let menu = $state<{ song: Song; x: number; y: number } | null>(null);
+  /// 需要加入歌单的歌曲（单首右键或批量操作都会走这个弹窗）
+  let pickerSongs = $state<Song[] | null>(null);
+
+  // ---- 轻量反馈：收藏/入歌单的结果直接显示在列表底部，避免各页面重复实现 ----
+  let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function notify(kind: 'ok' | 'err', text: string) {
+    toast = { kind, text };
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = null), 3500);
+  }
+
+  onDestroy(() => {
+    if (toastTimer) clearTimeout(toastTimer);
+  });
+
+  /// 暴露给批量操作：页面可以复用同一个歌单选择器
+  export function addSongsToPlaylist(list: Song[]) {
+    pickerSongs = list;
+  }
+
+  function openMenu(song: Song, e: MouseEvent) {
+    menu = { song, x: e.clientX, y: e.clientY };
+  }
+
+  async function addFavorite(song: Song) {
+    if (onfavorite) {
+      onfavorite(song);
+      return;
+    }
+    try {
+      const res = await manageApi.favoriteSongs([song]);
+      if (res.added > 0) {
+        notify('ok', `已收藏：${song.title}`);
+      } else if (res.skipped > 0) {
+        notify('ok', `已在收藏中：${song.title}`);
+      } else {
+        notify('err', `收藏失败：${song.title}`);
+      }
+    } catch (e) {
+      notify('err', `收藏失败：${String(e)}`);
+    }
+  }
+
+  const menuItems = $derived.by<MenuItem[]>(() => {
+    const song = menu?.song;
+    if (!song) return [];
+    const items: MenuItem[] = [];
+    if (onplay) {
+      items.push({ id: 'play', label: '播放', icon: Play, run: () => onplay(song) });
+    }
+    if (onqueue) {
+      items.push({ id: 'queue', label: '添加到播放队列', icon: ListPlus, run: () => onqueue(song) });
+    }
+    // 本地收藏只收录本地歌曲；云端歌曲的收藏由平台同步管理（只读）
+    if (!hideAddFavorite && (song.sourceType === 'local' || !!onfavorite)) {
+      items.push({ id: 'fav', label: '添加到收藏', icon: Heart, run: () => addFavorite(song) });
+    }
+    items.push({
+      id: 'playlist',
+      label: '加入歌单…',
+      icon: ListMusic,
+      run: () => (pickerSongs = [song]),
+    });
+    if (onunfavorite) {
+      items.push({
+        id: 'unfav',
+        label: '取消收藏',
+        icon: HeartOff,
+        danger: true,
+        run: () => onunfavorite(song),
+      });
+    }
+    return items;
+  });
+</script>
+
+<div class="songs" style="--cols:{cols}">
+  {#if loading}
+    <div class="loading-state"><Loader2 size={15} class="rm-spin" /> 加载中…</div>
+  {:else if songs.length === 0}
+    <div class="empty-state">
+      <Music2 size={26} strokeWidth={1.5} />
+      <span class="empty-title">{emptyText}</span>
+      {#if emptyDesc}<span class="empty-desc">{emptyDesc}</span>{/if}
+    </div>
+  {:else}
+    <div class="songs-head" role="row">
+      {#if selectable}<span></span>{/if}
+      <span></span>
+      <span>歌曲</span>
+      <span class="col-artist">艺术家</span>
+      {#if showAlbum}<span class="col-album">专辑</span>{/if}
+      <span style="text-align:right">时长</span>
+      <span></span>
+    </div>
+
+    {#if useVirtual}
+      <div
+        class="songs-scroll"
+        style="--songs-h:{maxHeight || 'calc(100vh - 336px)'}"
+        onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
+        bind:clientHeight={viewportH}
+      >
+        <div style="height:{start * ROW}px"></div>
+        {#each visible as song, i (rowKey(song))}
+          <SongRow
+            {song}
+            index={start + i}
+            isCurrent={ps.currentSongId === song.id}
+            isPlaying={ps.playing}
+            {selectable}
+            selected={selected?.has(song.id) ?? false}
+            {showAlbum}
+            {onplay}
+            {onqueue}
+            {onselect}
+            onmenu={openMenu}
+          />
+        {/each}
+        <div style="height:{Math.max(0, (songs.length - end) * ROW)}px"></div>
+      </div>
+    {:else}
+      {#each songs as song, i (rowKey(song))}
+        <SongRow
+          {song}
+          index={i}
+          isCurrent={ps.currentSongId === song.id}
+          isPlaying={ps.playing}
+          {selectable}
+          selected={selected?.has(song.id) ?? false}
+          {showAlbum}
+          {onplay}
+          {onqueue}
+          {onselect}
+          onmenu={openMenu}
+        />
+      {/each}
+    {/if}
+  {/if}
+</div>
+
+{#if menu && menuItems.length > 0}
+  <SongContextMenu x={menu.x} y={menu.y} items={menuItems} onclose={() => (menu = null)} />
+{/if}
+
+{#if pickerSongs}
+  <PlaylistPicker
+    songs={pickerSongs}
+    onclose={() => (pickerSongs = null)}
+    ondone={(text, ok) => notify(ok ? 'ok' : 'err', text)}
+  />
+{/if}
+
+{#if toast}
+  <div class="list-toast" class:err={toast.kind === 'err'} role="status">{toast.text}</div>
+{/if}
+
+<style>
+  .list-toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(var(--player-h) + 18px);
+    transform: translateX(-50%);
+    z-index: 55;
+    padding: 8px 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.18);
+  }
+  .list-toast.err { border-color: #fca5a5; color: #b91c1c; }
+  .songs-scroll {
+    height: var(--songs-h);
+    overflow-y: auto;
+    overflow-x: hidden;
+    /* 虚拟滚动时行高必须固定，避免测量误差累积 */
+    contain: strict;
+  }
+</style>

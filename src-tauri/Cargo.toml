@@ -1,0 +1,67 @@
+[package]
+name = "rustmusic"
+version = "0.6.3"
+description = "RustMusic - 轻量级桌面音乐播放器"
+authors = ["RustMusic"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "rustmusic_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+tauri-plugin-global-shortcut = "2.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Phase 2: 本地音乐库
+lofty = "0.25"
+rusqlite = { version = "0.43", features = ["bundled"] }
+walkdir = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "time", "macros"] }
+tracing = "0.1"
+
+# Phase 3: 音频播放引擎
+symphonia = { version = "0.6", features = ["all"] }
+cpal = "0.18"
+
+# Phase 5: 歌词与封面
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+base64 = "0.23"
+
+# Phase 6: Provider 架构
+async-trait = "0.1"
+
+# 登录（社区接口）：HTTP + AES/RSA 加密（对齐 kugou_api Dart 包行为）
+reqwest = { version = "0.12", features = ["json"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["block-padding"] }
+md-5 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+rand = "0.8"
+num-bigint = "0.4"
+
+# 迷你播放器窗口：设置 WS_EX_NOACTIVATE，避免悬浮面板抢焦点（Windows）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+# 任务栏缩略图工具栏（ITaskbarList3）与 Windows SMTC（WinRT）
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Foundation",
+    "Foundation_Collections",
+    "Media",
+    "Storage",
+    "Storage_Streams",
+] }

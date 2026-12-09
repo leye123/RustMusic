@@ -1,0 +1,122 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import type { PlayerState, PlayMode, Song } from '../types/music';
+
+export const playerApi = {
+  async getState(): Promise<PlayerState> {
+    return invoke('get_player_state');
+  },
+
+  /** 当前播放歌曲的完整信息（收藏 / 加入歌单需要来源与远端标识） */
+  async getCurrentSong(): Promise<Song | null> {
+    return invoke('get_current_song');
+  },
+
+  /** 迷你播放器：拖动进度条时告诉后端"正在交互"，避免被自动隐藏 */
+  async setMiniInteracting(interacting: boolean): Promise<void> {
+    return invoke('mini_set_interacting', { interacting });
+  },
+
+  async playAll(): Promise<PlayerState> {
+    return invoke('play_all');
+  },
+
+  async playSong(songId: number): Promise<PlayerState> {
+    return invoke('play_song', { songId });
+  },
+
+  /** 播放云端歌曲：后端解析酷狗直链并缓存为本地文件后开始播放 */
+  async playRemote(remoteId: string): Promise<PlayerState> {
+    return invoke('play_remote_song', { remoteId });
+  },
+
+  /** 播放整个本地歌单（可指定从哪首开始） */
+  async playPlaylist(playlistId: number, startSongId?: number): Promise<PlayerState> {
+    return invoke('play_playlist', { playlistId, startSongId: startSongId ?? null });
+  },
+
+  /** 批量播放本地歌曲（按传入顺序） */
+  async playLocalIds(songIds: number[]): Promise<PlayerState> {
+    return invoke('play_local_ids', { songIds });
+  },
+
+  /** 播放一批云端歌曲：整队列入队，逐首解析缓存 */
+  async playRemoteIds(remoteIds: string[], startRemoteId?: string): Promise<PlayerState> {
+    return invoke('play_remote_ids', { remoteIds, startRemoteId: startRemoteId ?? null });
+  },
+
+  /** 播放队列中的第 index 首 */
+  async playIndex(index: number): Promise<PlayerState> {
+    return invoke('play_index', { index });
+  },
+
+  /** 当前播放队列 */
+  async getQueue(): Promise<Song[]> {
+    return invoke('get_queue');
+  },
+
+  /** 队列编辑：追加本地/云端歌曲 */
+  async queueAddLocal(songIds: number[]): Promise<PlayerState> {
+    return invoke('queue_add_local', { songIds });
+  },
+  async queueAddRemote(remoteIds: string[]): Promise<PlayerState> {
+    return invoke('queue_add_remote', { remoteIds });
+  },
+  async queueRemove(index: number): Promise<PlayerState> {
+    return invoke('queue_remove', { index });
+  },
+  async queueMove(from: number, to: number): Promise<PlayerState> {
+    return invoke('queue_move', { from, to });
+  },
+  async queueClear(): Promise<PlayerState> {
+    return invoke('queue_clear');
+  },
+
+  async play(): Promise<PlayerState> {
+    return invoke('play');
+  },
+
+  async pause(): Promise<PlayerState> {
+    return invoke('pause');
+  },
+
+  async stop(): Promise<PlayerState> {
+    return invoke('stop');
+  },
+
+  async next(): Promise<PlayerState> {
+    return invoke('next');
+  },
+
+  async previous(): Promise<PlayerState> {
+    return invoke('previous');
+  },
+
+  async seek(seconds: number): Promise<PlayerState> {
+    return invoke('seek', { seconds });
+  },
+
+  async setVolume(volume: number): Promise<PlayerState> {
+    return invoke('set_volume', { volume });
+  },
+
+  async setMuted(muted: boolean): Promise<PlayerState> {
+    return invoke('set_muted', { muted });
+  },
+
+  async setMode(mode: PlayMode): Promise<PlayerState> {
+    return invoke('set_play_mode', { mode });
+  },
+
+  async recentlyPlayed(limit: number): Promise<Song[]> {
+    return invoke('get_recently_played', { limit });
+  },
+
+  async clearRecentPlays(): Promise<void> {
+    return invoke('clear_recent_plays');
+  },
+
+  onState(callback: (state: PlayerState) => void): Promise<() => void> {
+    return listen<PlayerState>('player-state', (event) => callback(event.payload));
+  },
+};

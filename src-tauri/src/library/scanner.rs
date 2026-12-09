@@ -1,0 +1,298 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde::Serialize;
+use walkdir::WalkDir;
+
+use crate::database::Db;
+use crate::database::repositories::{directory_repo, song_repo};
+use crate::domain::song::Song;
+
+use super::metadata::{is_supported, read_metadata};
+
+/// 扫描进度快照，通过事件推送给前端
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgress {
+    pub scanned: u64,
+    pub found: u64,
+    pub added: u64,
+    pub updated: u64,
+    pub skipped: u64,
+    pub current_path: String,
+    pub finished: bool,
+    pub cancelled: bool,
+}
+
+impl Default for ScanProgress {
+    fn default() -> Self {
+        Self {
+            scanned: 0,
+            found: 0,
+            added: 0,
+            updated: 0,
+            skipped: 0,
+            current_path: String::new(),
+            finished: false,
+            cancelled: false,
+        }
+    }
+}
+
+/// 扫描结果汇总
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanResult {
+    pub scanned: u64,
+    pub added: u64,
+    pub updated: u64,
+    pub skipped: u64,
+    pub removed: u64,
+    pub errors: u64,
+    pub cancelled: bool,
+}
+
+/// 扫描器：持有数据库句柄与取消标志
+pub struct Scanner {
+    db: Arc<Db>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Scanner {
+    pub fn new(db: Arc<Db>) -> Self {
+        Self {
+            db,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 获取取消标志的句柄，供命令层取消扫描
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// 执行扫描。on_progress 在每条文件与结束时回调。
+    /// 增量策略：文件 (mtime, size) 与数据库一致则跳过解析。
+    pub fn scan<F>(&self, mut on_progress: F) -> Result<ScanResult, String>
+    where
+        F: FnMut(ScanProgress) + Send,
+    {
+        self.cancel.store(false, Ordering::SeqCst);
+
+        let (dirs, fingerprints) = {
+            let conn = self.db.conn.lock().map_err(|e| e.to_string())?;
+            (
+                directory_repo::list_directories(&conn).map_err(|e| e.to_string())?,
+                song_repo::all_local_fingerprints(&conn).map_err(|e| e.to_string())?,
+            )
+        };
+        let roots: Vec<String> = dirs.into_iter().filter(|d| d.enabled).map(|d| d.path).collect();
+
+        let mut progress = ScanProgress::default();
+        let mut added = 0u64;
+        let mut updated = 0u64;
+        let mut skipped = 0u64;
+        let mut errors = 0u64;
+        // 本次扫描实际见到的文件路径，用于精确识别被删除的文件
+        let mut seen_paths: HashSet<String> = HashSet::new();
+
+        for root in &roots {
+            if self.cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            let root_path = PathBuf::from(root);
+            if !root_path.exists() {
+                continue;
+            }
+
+            // 限制遍历深度，避免异常目录导致无限递归
+            for entry in WalkDir::new(&root_path).follow_links(false).max_depth(32) {
+                if self.cancel.load(Ordering::SeqCst) {
+                    progress.cancelled = true;
+                    break;
+                }
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                if !entry.file_type().is_file() || !is_supported(entry.path()) {
+                    continue;
+                }
+
+                progress.current_path = entry.path().to_string_lossy().to_string();
+                progress.scanned += 1;
+
+                let path_str = progress.current_path.clone();
+                seen_paths.insert(path_str.clone());
+
+                // 读取文件指纹（mtime + size）
+                let (mtime, size) = match std::fs::metadata(entry.path()) {
+                    Ok(m) => {
+                        let mt = m.modified().ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        (mt, m.len() as i64)
+                    }
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+
+                // 增量判断：从内存指纹快照比对（避免每首歌查询数据库）
+                let existing = fingerprints.get(&path_str).copied();
+
+                let song: Song = match existing {
+                    Some((em, es)) if em == mtime && es == size => {
+                        skipped += 1;
+                        progress.skipped = skipped;
+                        on_progress(progress.clone());
+                        continue;
+                    }
+                    Some(_) => {
+                        match read_metadata(entry.path()) {
+                            Ok(s) => {
+                                updated += 1;
+                                progress.updated = updated;
+                                s
+                            }
+                            Err(_) => {
+                                errors += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    None => match read_metadata(entry.path()) {
+                        Ok(s) => {
+                            added += 1;
+                            progress.added = added;
+                            s
+                        }
+                        Err(_) => {
+                            errors += 1;
+                            continue;
+                        }
+                    },
+                };
+
+                progress.found += 1;
+                {
+                    let conn = self.db.conn.lock().map_err(|e| e.to_string())?;
+                    if let Err(e) = song_repo::upsert_local(&conn, &song) {
+                        errors += 1;
+                        eprintln!("[scanner] upsert failed for {}: {}", path_str, e);
+                    }
+                }
+                on_progress(progress.clone());
+            }
+        }
+
+        // 清理失效记录。仅在扫描完整完成（未被取消）时执行，避免误删。
+        let removed = if !self.cancel.load(Ordering::SeqCst) && !roots.is_empty() {
+            let conn = self.db.conn.lock().map_err(|e| e.to_string())?;
+            let mut removed = 0u64;
+            // 1) 删除所属目录已被移除的记录（不再位于任何当前 root 内）
+            removed += song_repo::delete_local_not_in_dirs(&conn, &roots)
+                .map(|n| n as u64)
+                .unwrap_or(0);
+            // 2) 精确删除"在当前目录范围内、但本次扫描未见到（已从磁盘删除）"的文件
+            if let Ok(in_dirs) = song_repo::list_local_paths_in_dirs(&conn, &roots) {
+                let stale_ids: Vec<i64> = in_dirs
+                    .into_iter()
+                    .filter_map(|(id, path)| {
+                        if seen_paths.contains(&path) {
+                            None
+                        } else {
+                            Some(id)
+                        }
+                    })
+                    .collect();
+                removed += song_repo::delete_songs_by_ids(&conn, &stale_ids)
+                    .map(|n| n as u64)
+                    .unwrap_or(0);
+            }
+            removed
+        } else {
+            0
+        };
+
+        progress.finished = true;
+        progress.cancelled = self.cancel.load(Ordering::SeqCst);
+        on_progress(progress.clone());
+
+        Ok(ScanResult {
+            scanned: progress.scanned,
+            added,
+            updated,
+            skipped,
+            removed,
+            errors,
+            cancelled: self.cancel.load(Ordering::SeqCst),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::repositories::directory_repo;
+
+    #[test]
+    fn scan_progress_defaults() {
+        let p = ScanProgress::default();
+        assert_eq!(p.scanned, 0);
+        assert!(!p.finished);
+        assert!(!p.cancelled);
+    }
+
+    #[test]
+    fn scanning_empty_dir_returns_zero_and_cleans_stale() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let tmp = std::env::temp_dir().join("rustmusic_scan_test_empty");
+        std::fs::create_dir_all(&tmp).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            directory_repo::add_directory(&conn, tmp.to_string_lossy().as_ref()).unwrap();
+        }
+        let scanner = Scanner::new(db.clone());
+        let result = scanner.scan(|_| {}).unwrap();
+        assert!(!result.cancelled);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn cancel_handle_stops_scan_midway() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        // 创建一个含若干文件的目录，让扫描有可取消的过程
+        let tmp = std::env::temp_dir().join("rustmusic_scan_cancel_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        for i in 0..5 {
+            std::fs::write(tmp.join(format!("{}.mp3", i)), b"dummy").unwrap();
+        }
+        {
+            let conn = db.conn.lock().unwrap();
+            directory_repo::add_directory(&conn, tmp.to_string_lossy().as_ref()).unwrap();
+        }
+        let scanner = Arc::new(Scanner::new(db));
+        let handle = scanner.cancel_handle();
+        // 扫描进行中触发取消
+        let result = scanner
+            .scan(|_| {
+                handle.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .unwrap();
+        assert!(result.cancelled);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+}

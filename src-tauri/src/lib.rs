@@ -1,0 +1,325 @@
+pub mod audio;
+pub mod cache;
+pub mod commands;
+pub mod database;
+pub mod domain;
+pub mod error;
+pub mod library;
+pub mod lyrics;
+pub mod providers;
+pub mod services;
+pub mod state;
+pub mod storage;
+pub mod system;
+
+use std::sync::Arc;
+
+use serde::Serialize;
+use tauri::{Emitter, Manager};
+
+use crate::commands::library as library_commands;
+use crate::commands::player as player_commands;
+use crate::commands::manage as manage_commands;
+use crate::commands::media as media_commands;
+use crate::commands::provider as provider_commands;
+use crate::commands::sync as sync_commands;
+use crate::commands::system as system_commands;
+use crate::commands::auth as auth_commands;
+use crate::commands::storage as storage_commands;
+use crate::database::{connection::database_path, repositories::settings_repo, Db};
+use crate::state::AppState;
+use crate::system::{hotkey, tray, window as window_state};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub phase: &'static str,
+}
+
+/// 真实的后端信息查询命令，用于验证前端 <-> Rust IPC 链路。
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
+        name: "RustMusic",
+        version: env!("CARGO_PKG_VERSION"),
+        phase: "Phase 9 - 系统级媒体集成",
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // Windows 上 WebView2 需要一个可写的 User Data Folder。
+    #[cfg(windows)]
+    {
+        if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+            if let Some(mut dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
+                dir.push("webview-data");
+                let _ = std::fs::create_dir_all(&dir);
+                std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
+            }
+        }
+    }
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
+            let base_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            // 用户可以把数据目录迁到别的盘：storage.json 里存着真实位置
+            let mut data_dir = storage::resolve_data_dir(&base_dir);
+            let mut db = Db::open(database_path(&data_dir));
+            if db.is_err() && data_dir != base_dir {
+                // 自定义目录不可用（外接盘未插、网络盘断开等）：
+                // 回落到默认目录，指针保留，下次仍会尝试自定义位置
+                eprintln!(
+                    "[storage] 自定义数据目录不可用（{}），本次使用默认目录",
+                    data_dir.display()
+                );
+                data_dir = base_dir.clone();
+                db = Db::open(database_path(&data_dir));
+            }
+            let db = db.map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&data_dir).ok();
+            let state = AppState::new(Arc::new(db), &data_dir);
+            // 恢复上次的队列 / 音量 / 播放模式（不自动播放）
+            crate::services::playback_state::restore(&state);
+
+            // 启动 250ms 播放状态事件推送（低频 IPC）
+            // 播放历史写入需要的 DB 句柄（在 state 被 manage 移走前克隆）
+            let history_db = state.db.clone();
+            let state_queue = state.queue_songs.clone();
+
+            if let Some(engine) = &state.audio {
+                let handle = app.handle().clone();
+                // 记录"切歌"时的播放历史（含云端歌曲、自动连播、跳过后的下一首）
+                // 只有真正播放满 5 秒才计入历史：
+                // 避免"播放整个队列"时把尚未听过的歌瞬间写进最近播放。
+                let recorded_id: Arc<std::sync::Mutex<Option<i64>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                engine.start_state_events(Box::new(move |ps| {
+                    let _ = handle.emit("player-state", ps.clone());
+                    // 统一同步到托盘 / 任务栏缩略图 / Windows SMTC（内部做差异与节流）
+                    crate::system::state_sync::notify(ps.clone());
+
+                    let Some(id) = ps.current_song_id else { return; };
+                    if ps.position_ms < 5_000 {
+                        return;
+                    }
+                    let should_record = recorded_id
+                        .lock()
+                        .map(|mut g| {
+                            if *g == Some(id) {
+                                false
+                            } else {
+                                *g = Some(id);
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !should_record {
+                        return;
+                    }
+
+                    // 持久化当前索引，重启后能从同一首恢复
+                    if let Ok(q) = state_queue.lock() {
+                        if let Some(idx) = q.iter().position(|s| s.id == id) {
+                            if let Ok(conn) = history_db.conn.lock() {
+                                let _ = crate::services::playback_state::save_queue(&conn, &q, idx);
+                            }
+                        }
+                    }
+
+                    if let Ok(conn) = history_db.conn.lock() {
+                        if id >= 0 {
+                            let _ = crate::database::repositories::song_repo::record_play(&conn, id);
+                        } else {
+                            let row_id = -1_000_000 - id;
+                            if let Ok(Some(track)) =
+                                crate::database::repositories::sync_repo::find_remote_track_by_row_id(&conn, row_id)
+                            {
+                                let _ = crate::database::repositories::sync_repo::record_remote_play(&conn, &track);
+                            }
+                        }
+                    }
+                }));
+                // 播放错误（如歌曲因版权限制被跳过）推送到前端
+                let err_handle = app.handle().clone();
+                engine.start_error_events(Box::new(move |msg| {
+                    let _ = err_handle.emit("player-error", msg);
+                }));
+            }
+
+            // 读取退出行为设置（在 move state 之前）
+            let minimize_on_close = {
+                let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+                settings_repo::get_or(&conn, "minimize_to_tray", "true").unwrap_or_else(|_| "true".into()) == "true"
+            };
+
+            // 恢复酷狗社区登录会话（token 存用户数据目录，不写入 SQLite）
+            state.providers.kugou_community_auth().init_data_dir(data_dir.clone());
+
+            app.manage(state);
+
+            // 恢复窗口状态
+            if let Some(window) = app.get_webview_window("main") {
+                if let Some(s) = app.try_state::<AppState>() {
+                    window_state::restore_window_state(&window, &s);
+                }
+                // 关闭按钮：按设置最小化到托盘或退出
+                let window_clone = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if minimize_on_close {
+                            api.prevent_close();
+                            let _ = window_clone.hide();
+                        }
+                    }
+                });
+            }
+
+            // 迷你播放器窗口（托盘图标悬浮时显示）
+            if let Err(e) = crate::system::mini::create(app.handle()) {
+                eprintln!("[mini] 创建迷你播放器窗口失败: {}", e);
+            }
+
+            // 创建系统托盘 + 注册全局快捷键
+            let _ = tray::setup_tray(app.handle());
+            let _ = hotkey::register_hotkeys(app.handle());
+
+            // 系统级控制入口：状态同步（托盘/SMTC/任务栏）、任务栏缩略图按钮、系统媒体控制
+            crate::system::init(app.handle());
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            library_commands::add_music_directory,
+            library_commands::remove_music_directory,
+            library_commands::list_music_directories,
+            library_commands::scan_music,
+            library_commands::cancel_scan,
+            library_commands::query_songs,
+            library_commands::recently_added,
+            library_commands::song_count,
+            player_commands::play_all,
+            player_commands::play_song,
+            player_commands::play_remote_song,
+            player_commands::play_playlist,
+            player_commands::play_local_ids,
+            player_commands::play_remote_ids,
+            player_commands::play_index,
+            player_commands::get_queue,
+            player_commands::queue_add_local,
+            player_commands::queue_add_remote,
+            player_commands::queue_remove,
+            player_commands::queue_move,
+            player_commands::queue_clear,
+            player_commands::get_remote_playlist_tracks,
+            player_commands::play,
+            player_commands::pause,
+            player_commands::stop,
+            player_commands::next,
+            player_commands::previous,
+            player_commands::seek,
+            player_commands::set_volume,
+            player_commands::set_muted,
+            player_commands::set_play_mode,
+            player_commands::get_player_state,
+            player_commands::get_current_song,
+            player_commands::get_recently_played,
+            player_commands::clear_recent_plays,
+            manage_commands::create_playlist,
+            manage_commands::rename_playlist,
+            manage_commands::delete_playlist,
+            manage_commands::list_playlists,
+            manage_commands::playlist_songs,
+            manage_commands::add_to_playlist,
+            manage_commands::add_remote_to_playlist,
+            manage_commands::remove_from_playlist,
+            manage_commands::move_in_playlist,
+            manage_commands::add_favorite,
+            manage_commands::remove_favorite,
+            manage_commands::is_favorite,
+            manage_commands::get_favorites,
+            manage_commands::add_favorites_batch,
+            manage_commands::favorite_remote_songs,
+            manage_commands::unfavorite_remote_song,
+            manage_commands::favorite_remote_ids,
+            manage_commands::remove_favorites_batch,
+            manage_commands::get_recently_added,
+            media_commands::get_lyrics,
+            media_commands::get_current_lyrics,
+            storage_commands::get_storage_info,
+            storage_commands::migrate_storage,
+            storage_commands::open_storage_dir,
+            storage_commands::restart_app,
+            crate::system::mini::mini_set_interacting,
+            storage_commands::clear_cache,
+            media_commands::get_cover,
+            media_commands::get_current_cover,
+            media_commands::backfill_remote_covers,
+            media_commands::remote_cover_paths,
+            media_commands::prefetch_remote_covers,
+            media_commands::clear_cover_cache,
+            provider_commands::list_providers,
+            provider_commands::get_provider_status,
+            provider_commands::provider_login,
+            provider_commands::provider_logout,
+            provider_commands::provider_sync,
+            sync_commands::get_remote_favorites,
+            sync_commands::get_remote_playlists,
+            sync_commands::get_remote_tracks,
+            sync_commands::get_sync_history,
+            sync_commands::sync_provider_with_report,
+            sync_commands::sync_kugou,
+            sync_commands::search_kugou_songs,
+            system_commands::get_app_settings,
+            system_commands::set_theme,
+            system_commands::set_exit_behavior,
+            system_commands::set_minimize_to_tray,
+            system_commands::save_window_state,
+            system_commands::minimize_to_tray,
+            auth_commands::get_community_login_enabled,
+            auth_commands::set_community_login_enabled,
+            auth_commands::get_login_session,
+            auth_commands::send_captcha,
+            auth_commands::login_by_captcha,
+            auth_commands::login_by_password,
+            auth_commands::refresh_login,
+            auth_commands::get_login_session_status,
+            auth_commands::community_logout,
+            auth_commands::qr_get_code,
+            auth_commands::qr_check_state,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building RustMusic")
+        .run(|_app, event| {
+            // 退出前释放 COM 与系统事件订阅
+            if let tauri::RunEvent::Exit = event {
+                crate::system::shutdown();
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_info_returns_real_metadata() {
+        let info = get_app_info();
+        assert_eq!(info.name, "RustMusic");
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(info.phase.contains("Phase 9"));
+    }
+
+    #[test]
+    fn app_error_serializes() {
+        use crate::error::AppError;
+        let e = AppError::new("TEST_CODE", "test message");
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains("TEST_CODE"));
+        assert!(json.contains("test message"));
+    }
+}

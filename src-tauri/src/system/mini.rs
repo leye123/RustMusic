@@ -1,0 +1,194 @@
+//! 托盘悬浮迷你播放器。
+//!
+//! 鼠标移入托盘图标时，在任务栏上方弹出一个小窗（无边框、置顶、不进任务栏、
+//! 不抢焦点）；鼠标离开小窗后自动隐藏。窗内可以播放/暂停、上一首/下一首、
+//! 点击或拖动进度条。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+
+pub const LABEL: &str = "mini";
+const WIDTH: f64 = 378.0;
+const HEIGHT: f64 = 120.0;
+/// 鼠标离开面板多久后隐藏
+const HIDE_DELAY_MS: u64 = 420;
+
+pub struct MiniPanel {
+    visible: Arc<AtomicBool>,
+    /// 用户正在拖动进度条/按着鼠标：此时不做自动隐藏
+    interacting: Arc<AtomicBool>,
+}
+
+/// 创建隐藏的迷你窗口（启动时调用一次）
+pub fn create(app: &AppHandle) -> tauri::Result<()> {
+    if app.get_webview_window(LABEL).is_some() {
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("mini.html".into()))
+        .title("RustMusic Mini")
+        .inner_size(WIDTH, HEIGHT)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focused(false)
+        .visible(false)
+        .build()?;
+
+    // 关键：悬浮面板不能抢走当前应用的焦点
+    #[cfg(target_os = "windows")]
+    set_no_activate(&win);
+
+    app.manage(MiniPanel {
+        visible: Arc::new(AtomicBool::new(false)),
+        interacting: Arc::new(AtomicBool::new(false)),
+    });
+    spawn_watcher(app.clone());
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn set_no_activate(win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    let Ok(hwnd) = win.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as _;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = style
+            | (WS_EX_NOACTIVATE as isize)
+            | (WS_EX_TOOLWINDOW as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+    }
+}
+
+/// 在托盘图标正上方显示面板
+pub fn show_at_cursor(app: &AppHandle) {
+    let Some(win) = app.get_webview_window(LABEL) else {
+        return;
+    };
+    if let Some(panel) = app.try_state::<MiniPanel>() {
+        panel.visible.store(true, Ordering::Relaxed);
+        panel.interacting.store(false, Ordering::Relaxed);
+    }
+
+    if let (Ok(cursor), Ok(size)) = (app.cursor_position(), win.outer_size()) {
+        let w = size.width as f64;
+        let h = size.height as f64;
+        let mut x = cursor.x - w / 2.0;
+        let mut y = cursor.y - h - 12.0;
+
+        // 限制在当前屏幕内，避免贴边时跑到屏幕外
+        if let Ok(monitors) = app.available_monitors() {
+            if let Some(monitor) = monitors.into_iter().find(|m| {
+                let p = m.position();
+                let s = m.size();
+                cursor.x >= p.x as f64
+                    && cursor.x <= (p.x + s.width as i32) as f64
+                    && cursor.y >= p.y as f64
+                    && cursor.y <= (p.y + s.height as i32) as f64
+            }) {
+                let p = monitor.position();
+                let s = monitor.size();
+                x = x.clamp(
+                    p.x as f64 + 6.0,
+                    (p.x + s.width as i32) as f64 - w - 6.0,
+                );
+                y = y.clamp(
+                    p.y as f64 + 6.0,
+                    (p.y + s.height as i32) as f64 - h - 6.0,
+                );
+            }
+        }
+
+        let _ = win.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    }
+
+    let _ = win.show();
+    let _ = win.set_always_on_top(true);
+}
+
+pub fn hide(app: &AppHandle) {
+    if let Some(panel) = app.try_state::<MiniPanel>() {
+        panel.visible.store(false, Ordering::Relaxed);
+        panel.interacting.store(false, Ordering::Relaxed);
+    }
+    if let Some(win) = app.get_webview_window(LABEL) {
+        let _ = win.hide();
+    }
+}
+
+pub fn is_visible(app: &AppHandle) -> bool {
+    app.try_state::<MiniPanel>()
+        .map(|p| p.visible.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// 后台线程：鼠标离开面板（且不在交互中）一段时间后自动隐藏
+fn spawn_watcher(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("rustmusic-mini-watch".into())
+        .spawn(move || {
+            let mut last_inside = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(90));
+
+                let (visible, interacting) = match app.try_state::<MiniPanel>() {
+                    Some(panel) => (
+                        panel.visible.load(Ordering::Relaxed),
+                        panel.interacting.load(Ordering::Relaxed),
+                    ),
+                    None => continue,
+                };
+                if !visible {
+                    last_inside = Instant::now();
+                    continue;
+                }
+                if interacting {
+                    last_inside = Instant::now();
+                    continue;
+                }
+
+                let Some(win) = app.get_webview_window(LABEL) else {
+                    continue;
+                };
+                let (Ok(pos), Ok(size), Ok(cursor)) =
+                    (win.outer_position(), win.outer_size(), app.cursor_position())
+                else {
+                    continue;
+                };
+
+                let inside = cursor.x >= pos.x as f64
+                    && cursor.x <= (pos.x + size.width as i32) as f64
+                    && cursor.y >= pos.y as f64
+                    && cursor.y <= (pos.y + size.height as i32) as f64;
+
+                if inside {
+                    last_inside = Instant::now();
+                    continue;
+                }
+                if last_inside.elapsed() >= Duration::from_millis(HIDE_DELAY_MS) {
+                    hide(&app);
+                }
+            }
+        })
+        .ok();
+}
+
+/// 前端在拖动进度条/按住鼠标时调用，避免拖到窗口外被自动隐藏
+#[tauri::command]
+pub fn mini_set_interacting(app: AppHandle, interacting: bool) {
+    if let Some(panel) = app.try_state::<MiniPanel>() {
+        panel.interacting.store(interacting, Ordering::Relaxed);
+    }
+}

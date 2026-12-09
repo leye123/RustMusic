@@ -1,0 +1,320 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2 } from '@lucide/svelte';
+  import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
+  import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
+
+  let settings = $state<AppSettings | null>(null);
+  let error = $state<string | null>(null);
+  let saved = $state(false);
+
+  // ---- 存储位置 ----
+  let storage = $state<StorageInfo | null>(null);
+  let targetDir = $state('');
+  let migrating = $state(false);
+  let migrateMsg = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  let restartHint = $state(false);
+  let clearing = $state(false);
+  let cacheMsg = $state<string | null>(null);
+
+  async function clearCache(kind: string) {
+    clearing = true;
+    cacheMsg = null;
+    try {
+      const freed = await storageApi.clearCache(kind);
+      await loadStorage();
+      cacheMsg = freed > 0 ? `已清理，释放 ${formatBytes(freed)}` : '没有可清理的文件';
+    } catch (e) {
+      cacheMsg = String(e);
+    } finally {
+      clearing = false;
+    }
+  }
+
+  async function loadStorage() {
+    try {
+      storage = await storageApi.getInfo();
+    } catch (e) {
+      migrateMsg = { kind: 'err', text: String(e) };
+    }
+  }
+
+  async function migrateTo(target: string) {
+    const path = target.trim().replace(/^"|"$/g, '');
+    if (!path) {
+      migrateMsg = { kind: 'err', text: '请先填写目标目录，例如 D://RustMusicData' };
+      return;
+    }
+    const confirmed = confirm(
+      `将把音乐库数据库、封面与云端缓存复制到：\n${path}\n\n原目录的数据不会被删除，确认后马上开始复制。`,
+    );
+    if (!confirmed) return;
+
+    migrating = true;
+    migrateMsg = null;
+    try {
+      storage = await storageApi.migrate(path);
+      migrateMsg = {
+        kind: 'ok',
+        text: `已复制到新位置（共 ${formatBytes(storage.totalBytes)}）。应用将自动重启以使用新目录…`,
+      };
+      restartHint = true;
+      setTimeout(() => {
+        void storageApi.restart();
+      }, 1500);
+    } catch (e) {
+      migrateMsg = { kind: 'err', text: String(e) };
+    } finally {
+      migrating = false;
+    }
+  }
+
+  function useDefaultLocation() {
+    if (!storage) return;
+    targetDir = storage.baseDir;
+    void migrateTo(storage.baseDir);
+  }
+
+  const themeOptions = [
+    { value: 'system', label: '跟随系统' },
+    { value: 'light', label: '浅色' },
+    { value: 'dark', label: '深色' },
+  ];
+
+  async function load() {
+    try {
+      settings = await systemApi.getSettings();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function flashSaved() {
+    saved = true;
+    setTimeout(() => (saved = false), 1500);
+  }
+
+  function applyThemeLocal(theme: string) {
+    const dark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    localStorage.setItem('rustmusic-theme', theme);
+  }
+
+  async function chooseTheme(theme: string) {
+    if (!settings) return;
+    settings.theme = theme;
+    applyThemeLocal(theme);
+    try { await systemApi.setTheme(theme); flashSaved(); } catch (e) { error = String(e); }
+  }
+
+  async function toggleMinimize(enabled: boolean) {
+    if (!settings) return;
+    settings.minimizeToTray = enabled;
+    try { await systemApi.setMinimizeToTray(enabled); flashSaved(); } catch (e) { error = String(e); }
+  }
+
+  onMount(() => {
+    void load();
+    void loadStorage();
+  });
+</script>
+
+<div class="settings-page">
+  {#if error}
+    <div class="error">{error}</div>
+  {/if}
+  {#if saved}<div class="saved"><Check size={14} /> 已保存</div>{/if}
+
+  <section class="card">
+    <div class="head"><Palette size={18} /><h3>外观主题</h3></div>
+    <p class="muted">选择应用主题。深色/浅色主题影响整个界面。</p>
+    <div class="options">
+      {#each themeOptions as opt (opt.value)}
+        <button class="option" class:active={settings?.theme === opt.value} onclick={() => chooseTheme(opt.value)}>
+          {opt.label}
+        </button>
+      {/each}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <HardDrive size={18} /><h3>存储位置</h3>
+      {#if storage?.isCustom}<span class="badge">自定义</span>{/if}
+    </div>
+    <p class="muted">
+      音乐库数据库、封面与云端音频缓存都存放在这里。可以迁到容量更大的磁盘；
+      本地音乐目录请在「本地音乐」页添加，不受此设置影响。
+    </p>
+
+    {#if storage}
+      <div class="path-box">
+        <span class="path-label">当前目录</span>
+        <code class="path">{storage.dataDir}</code>
+      </div>
+      <div class="usage">
+        <span>总计 <strong>{formatBytes(storage.totalBytes)}</strong></span>
+        <span>数据库 {formatBytes(storage.dbBytes)}</span>
+        <span>缓存 {formatBytes(storage.cacheBytes)}</span>
+      </div>
+
+      <div class="cache-list">
+        {#each storage.items as item (item.key)}
+          <div class="cache-row">
+            <span class="cache-name">{item.name}</span>
+            <span class="cache-size">{formatBytes(item.bytes)}</span>
+            {#if item.kind === 'cache'}
+              <button
+                class="link-btn"
+                onclick={() => clearCache(item.key)}
+                disabled={clearing || item.bytes === 0}
+              >
+                清理
+              </button>
+            {:else}
+              <span class="cache-keep">保留</span>
+            {/if}
+          </div>
+        {/each}
+      </div>
+
+      <div class="cache-actions">
+        <button class="btn" onclick={() => clearCache('all')} disabled={clearing || storage.cacheBytes === 0}>
+          {#if clearing}<Loader2 size={14} class="rm-spin" />{:else}<Trash2 size={14} />{/if}
+          {clearing ? '清理中…' : '清理全部缓存'}
+        </button>
+        <span class="muted small">清理缓存不会删除歌曲与收藏；正在播放的音频文件会跳过。</span>
+      </div>
+      {#if cacheMsg}<div class="msg ok">{cacheMsg}</div>{/if}
+
+      <div class="migrate-row">
+        <input
+          class="path-input"
+          type="text"
+          placeholder="目标目录，例如 D://RustMusicData"
+          bind:value={targetDir}
+          disabled={migrating}
+        />
+        <button class="btn primary" onclick={() => migrateTo(targetDir)} disabled={migrating || !targetDir.trim()}>
+          {#if migrating}<Loader2 size={14} class="rm-spin" />{:else}<ArrowRightLeft size={14} />{/if}
+          {migrating ? '正在迁移…' : '迁移到此目录'}
+        </button>
+      </div>
+      <div class="btn-row">
+        <button class="btn" onclick={() => storageApi.openDir().catch((e) => (migrateMsg = { kind: 'err', text: String(e) }))}>
+          <FolderOpen size={14} /> 打开目录
+        </button>
+        {#if storage.isCustom}
+          <button class="btn" onclick={useDefaultLocation} disabled={migrating}>
+            <RotateCcw size={14} /> 恢复到默认位置
+          </button>
+        {/if}
+        {#if restartHint}
+          <button class="btn" onclick={() => storageApi.restart()}>立即重启</button>
+        {/if}
+      </div>
+
+      {#if migrateMsg}
+        <div class="msg" class:ok={migrateMsg.kind === 'ok'} class:err={migrateMsg.kind === 'err'}>
+          {migrateMsg.text}
+        </div>
+      {/if}
+
+      <p class="muted hint">
+        迁移只做复制，不会删除原目录。确认新位置能正常使用后，可手动删除旧目录里的
+        <code>rustmusic.db</code> 与缓存文件夹以释放空间。
+      </p>
+    {:else}
+      <p class="muted">读取存储信息…</p>
+    {/if}
+  </section>
+
+  <section class="card">
+    <div class="head"><LogOut size={18} /><h3>窗口与退出</h3></div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">关闭按钮行为</p>
+        <p class="muted">选择点击窗口关闭按钮时的动作。</p>
+      </div>
+      <div class="options inline">
+        <button class="option" class:active={settings?.minimizeToTray === true} onclick={() => toggleMinimize(true)}>最小化到托盘</button>
+        <button class="option" class:active={settings?.minimizeToTray === false} onclick={() => toggleMinimize(false)}>直接退出</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">退出行为</p>
+        <p class="muted">托盘菜单"退出"始终完全退出应用。</p>
+      </div>
+      <span class="value">完全退出</span>
+    </div>
+    <button class="btn" onclick={() => systemApi.minimizeToTray().catch((e) => (error = String(e)))}>
+      <Minus size={14} /> 立即最小化到托盘
+    </button>
+  </section>
+
+  <section class="card">
+    <div class="head"><Keyboard size={18} /><h3>全局快捷键</h3></div>
+    <p class="muted">以下快捷键在应用后台时同样有效。</p>
+    <div class="shortcut-list">
+      {#each DEFAULT_SHORTCUTS as sc (sc.keys)}
+        <div class="shortcut-row">
+          <span>{sc.action}</span>
+          <kbd>{sc.keys}</kbd>
+        </div>
+      {/each}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="head"><Mic2 size={18} /><h3>系统媒体控制</h3></div>
+    <p class="muted">已接入 Windows 系统媒体控制（SMTC）：音量浮层、锁屏与蓝牙耳机按键都能控制播放，并显示歌曲名、歌手、专辑与封面。</p>
+    <p class="muted">任务栏缩略图提供「上一首 / 播放暂停 / 下一首」三个原生按钮；隐藏主窗口后这些控制仍然可用。</p>
+  </section>
+</div>
+
+<style>
+  .settings-page { display: flex; flex-direction: column; gap: 16px; max-width: 760px; margin: 0 auto; }
+  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .head h3 { margin: 0; font-size: 15px; }
+  .options { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  .options.inline { margin-top: 0; }
+  .option { padding: 7px 14px; font-size: 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; }
+  .option.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--border); }
+  .row-title { margin: 0 0 4px; font-size: 13px; font-weight: 500; }
+  .value { font-size: 12px; color: var(--text-muted); }
+  .shortcut-list { margin-top: 14px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .shortcut-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .shortcut-row:last-child { border-bottom: none; }
+  kbd { padding: 3px 8px; border-radius: 6px; background: var(--panel-hover); border: 1px solid var(--border); font-size: 11px; font-family: inherit; color: var(--text-muted); }
+  .badge { padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; }
+  .path-box { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+  .path-label { display: block; font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
+  .path { font-size: 12px; word-break: break-all; }
+  .usage { display: flex; gap: 16px; margin-top: 10px; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
+  .usage strong { color: var(--text); }
+  .migrate-row { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  .path-input { flex: 1; min-width: 220px; padding: 8px 12px; font-size: 13px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); outline: none; }
+  .path-input:focus { border-color: var(--accent); }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .cache-list { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .cache-row { display: grid; grid-template-columns: 1fr auto 64px; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 12px; }
+  .cache-row:last-child { border-bottom: none; }
+  .cache-name { color: var(--text); }
+  .cache-size { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .cache-keep { color: var(--text-muted); font-size: 11px; text-align: center; }
+  .link-btn { border: none; background: transparent; color: var(--accent); font-size: 12px; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
+  .link-btn:hover:not(:disabled) { background: var(--accent-soft); }
+  .link-btn:disabled { color: var(--text-muted); cursor: default; opacity: 0.6; }
+  .cache-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+  .cache-actions .btn { margin-top: 0; }
+  .small { font-size: 11px; }
+  .msg { margin-top: 12px; padding: 10px 12px; border-radius: 8px; font-size: 12px; line-height: 1.5; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .hint { margin-top: 12px; }
+  .hint code { background: var(--panel-hover); padding: 1px 5px; border-radius: 4px; }
+  .error { padding: 10px 14px; border-radius: 8px; background: #fee2e2; color: #991b1b; font-size: 12px; }
+  .saved { display: flex; align-items: center; gap: 6px; padding: 10px 14px; border-radius: 8px; background: #dcfce7; color: #166534; font-size: 12px; }
+</style>

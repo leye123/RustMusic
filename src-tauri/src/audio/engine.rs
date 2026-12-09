@@ -1,0 +1,998 @@
+//! 音频播放引擎核心。
+//!
+//! 架构：Decoder -> Bounded PCM Ring Buffer -> CPAL Output
+//! - 解码控制线程（常驻）：接收命令，维护播放队列与解码器，流式解码写入有界环形缓冲
+//! - CPAL 音频回调：只从环形缓冲读取样本 + 应用音量，零 I/O、零数据库、零锁等待
+//! - 状态以 250ms 低频事件同步给前端
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+use super::decoder::{DecodeOutcome, StreamDecoder};
+use super::queue::{PlayMode, PlayQueue};
+use super::ring_buffer::PcmRingBuffer;
+use crate::domain::song::Song;
+use crate::domain::{BlockReason, PlaybackBlock};
+
+/// 推送给前端的播放状态快照
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerState {
+    pub playing: bool,
+    /// 当前播放位置（毫秒）
+    pub position_ms: u64,
+    /// 总时长（毫秒）
+    pub duration_ms: u64,
+    pub volume: u32,
+    pub muted: bool,
+    pub mode: PlayMode,
+    pub current_song_id: Option<i64>,
+    pub current_song_title: String,
+    pub current_song_artist: String,
+    /// 队列长度
+    pub queue_len: usize,
+}
+
+/// 计算播放进度：seek 偏移 + 自上次 seek 起已消费样本的时长。
+/// consumed 为交错样本数（左右声道交替），ch 为声道数，sr 为采样率。
+fn compute_position_ms(seek_offset_ms: u64, consumed_samples: u64, channels: u64, sample_rate: u64) -> u64 {
+    let ch = channels.max(1);
+    let sr = sample_rate.max(1);
+    let played_ms = (consumed_samples / ch * 1000) / sr;
+    seek_offset_ms.saturating_add(played_ms)
+}
+
+/// 内部原子状态
+struct PlayerStateInner {
+    playing: AtomicBool,
+    muted: AtomicBool,
+    volume: AtomicU32,
+    sample_rate: AtomicU32,
+    channels: AtomicU32,
+    duration_ms: AtomicU64,
+    /// seek 后的起始位置偏移（毫秒）。进度基准，供控制线程计算 position_ms。
+    seek_offset_ms: AtomicU64,
+    /// 权威播放位置（毫秒）。由解码控制线程单点更新；前端/事件线程只做单次原子读取。
+    /// 这样 seek 时 ring.clear() 造成的 consumed_samples 归零不会让外部读到"撕裂"的中间态，
+    /// 从根本上消除进度回滚；暂停时该值保持不变，进度自然冻结。
+    position_ms: AtomicU64,
+    mode: AtomicU32, // 0 sequential, 1 listloop, 2 single, 3 shuffle
+}
+
+impl PlayerStateInner {
+    fn mode(&self) -> PlayMode {
+        match self.mode.load(Ordering::Relaxed) {
+            0 => PlayMode::Sequential,
+            1 => PlayMode::ListLoop,
+            2 => PlayMode::SingleLoop,
+            _ => PlayMode::Shuffle,
+        }
+    }
+    fn set_mode(&self, m: PlayMode) {
+        let v = match m {
+            PlayMode::Sequential => 0,
+            PlayMode::ListLoop => 1,
+            PlayMode::SingleLoop => 2,
+            PlayMode::Shuffle => 3,
+        };
+        self.mode.store(v, Ordering::Relaxed);
+    }
+}
+
+/// 发给解码控制线程的命令
+pub enum PlayerCommand {
+    /// 用给定队列开始播放（可指定起始索引）
+    PlayQueue { songs: Vec<Song>, start_index: usize },
+    /// 播放/恢复
+    Play,
+    /// 暂停
+    Pause,
+    /// 停止（清空缓冲）
+    Stop,
+    /// 恢复上次的队列（启动时用）：只装载队列与元数据，不打开解码器、不发声，
+    /// 用户点播放时才开始解析/解码。
+    RestoreQueue { songs: Vec<Song>, start_index: usize },
+    /// 替换队列内容（增删/排序时使用）。keep_current=true 时保留当前播放曲与解码器。
+    ReplaceQueue { songs: Vec<Song>, keep_current: bool },
+    /// 指定索引播放
+    PlayIndex(usize),
+    Next,
+    Previous,
+    /// 跳转（秒）
+    Seek(f64),
+    SetVolume(u32),
+    SetMuted(bool),
+    SetMode(PlayMode),
+    Shutdown,
+}
+
+/// 带同步确认的命令封装。
+///
+/// 关键：Tauri 命令在发送后必须等待控制线程"已应用"再读取状态，
+/// 否则读到的还是旧状态（播放/暂停切换延迟、进度条跳变皆源于此）。
+/// ack 在控制线程处理完该命令后立即发送。
+struct CommandEnvelope {
+    cmd: PlayerCommand,
+    ack: Option<Sender<()>>,
+}
+
+/// 状态事件回调类型
+pub type StateCallback = Box<dyn Fn(PlayerState) + Send + Sync>;
+
+/// 播放错误回调（例如某首歌因版权限制无法播放）
+pub type ErrorCallback = Box<dyn Fn(String) + Send + Sync>;
+
+/// 云端歌曲解析器：给定 (provider_id, remote_id)，返回可直接解码的本地文件路径。
+/// 失败时返回结构化原因（版权 / 会员 / 频控 / 登录 / 加密格式），
+/// 引擎据此决定"跳过下一首"还是"停下来提示用户"。
+pub type RemoteResolver =
+    Arc<dyn Fn(&str, &str) -> Result<std::path::PathBuf, PlaybackBlock> + Send + Sync>;
+
+pub struct AudioEngine {
+    ring: Arc<PcmRingBuffer>,
+    state: Arc<PlayerStateInner>,
+    cmd_tx: Sender<CommandEnvelope>,
+    /// 保存标题/艺术家（非原子，用 Mutex；仅低频访问，不在音频回调中）
+    meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
+    /// 播放错误回调（由上层注入，用于向 UI 推送"某首歌无法播放"）
+    error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
+    _stream: Option<cpal::Stream>,
+}
+
+impl AudioEngine {
+    /// 创建引擎：初始化 CPAL 输出 + 启动常驻解码控制线程
+    pub fn new() -> Result<Self, String> {
+        Self::with_resolver(None)
+    }
+
+    /// 带云端解析器的引擎：队列里的远程歌曲会在播放时现场解析并缓存
+    pub fn with_resolver(resolver: Option<RemoteResolver>) -> Result<Self, String> {
+        const RING_SAMPLES: usize = 192_000; // 约 1 秒 @48kHz 立体声，有界
+
+        let ring = Arc::new(PcmRingBuffer::new(RING_SAMPLES));
+        let state = Arc::new(PlayerStateInner {
+            playing: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(80),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(2),
+            duration_ms: AtomicU64::new(0),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(0),
+            mode: AtomicU32::new(1),
+        });
+        let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        // 构建 CPAL 输出流
+        let stream = Self::build_output_stream(ring.clone(), state.clone())?;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<CommandEnvelope>();
+
+        // 启动常驻解码控制线程
+        let ctrl_ring = ring.clone();
+        let ctrl_state = state.clone();
+        let ctrl_meta = meta.clone();
+        let ctrl_error = error_cb.clone();
+        std::thread::Builder::new()
+            .name("rustmusic-decoder".into())
+            .spawn(move || {
+                control_loop(cmd_rx, ctrl_ring, ctrl_state, ctrl_meta, resolver, ctrl_error);
+            })
+            .map_err(|e| format!("启动解码线程失败: {}", e))?;
+
+        Ok(Self {
+            ring,
+            state,
+            cmd_tx,
+            meta,
+            error_cb,
+            _stream: Some(stream),
+        })
+    }
+
+    /// 构建音频输出：回调只读取环形缓冲并应用音量
+    fn build_output_stream(
+        ring: Arc<PcmRingBuffer>,
+        state: Arc<PlayerStateInner>,
+    ) -> Result<cpal::Stream, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "未找到默认音频输出设备".to_string())?;
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("获取音频输出配置失败: {}", e))?;
+        let sample_rate = supported.sample_rate();
+        let channels = supported.channels() as u32;
+        state.sample_rate.store(sample_rate, Ordering::Relaxed);
+        state.channels.store(channels, Ordering::Relaxed);
+        let sample_format = supported.sample_format();
+        let stream_config: cpal::StreamConfig = supported.config();
+
+        let build_result = match sample_format {
+            cpal::SampleFormat::F32 => {
+                let r = ring.clone();
+                let s = state.clone();
+                device.build_output_stream(
+                    stream_config.clone(),
+                    move |data: &mut [f32], _| {
+                        audio_callback_f32(data, &r, &s);
+                    },
+                    |e| eprintln!("[audio] 输出流错误: {}", e),
+                    None,
+                )
+            }
+            cpal::SampleFormat::I16 => {
+                let r = ring.clone();
+                let s = state.clone();
+                device.build_output_stream(
+                    stream_config.clone(),
+                    move |data: &mut [i16], _| {
+                        let mut buf = vec![0.0f32; data.len()];
+                        audio_callback_f32(&mut buf, &r, &s);
+                        for (out, sample) in data.iter_mut().zip(buf.iter()) {
+                            *out = (*sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                        }
+                    },
+                    |e| eprintln!("[audio] 输出流错误: {}", e),
+                    None,
+                )
+            }
+            cpal::SampleFormat::U16 => {
+                let r = ring.clone();
+                let s = state.clone();
+                device.build_output_stream(
+                    stream_config.clone(),
+                    move |data: &mut [u16], _| {
+                        let mut buf = vec![0.0f32; data.len()];
+                        audio_callback_f32(&mut buf, &r, &s);
+                        for (out, sample) in data.iter_mut().zip(buf.iter()) {
+                            *out = ((*sample + 1.0) * 32767.5).clamp(0.0, 65535.0) as u16;
+                        }
+                    },
+                    |e| eprintln!("[audio] 输出流错误: {}", e),
+                    None,
+                )
+            }
+            other => return Err(format!("不支持的采样格式: {:?}", other)),
+        };
+
+        let stream = build_result.map_err(|e| format!("创建音频输出流失败: {}", e))?;
+        // 启动流（否则回调不会触发）
+        stream.play().map_err(|e| format!("启动音频输出流失败: {}", e))?;
+        Ok(stream)
+    }
+
+    /// 异步发送命令（不等待应用完成）。用于 Drop/Shutdown 等无需回读状态的场景。
+    pub fn send(&self, cmd: PlayerCommand) -> Result<(), String> {
+        self.cmd_tx
+            .send(CommandEnvelope { cmd, ack: None })
+            .map_err(|e| e.to_string())
+    }
+
+    /// 同步发送命令并等待控制线程应用完成后返回。
+    /// 保证随后 player_state() 读到的是命令生效后的状态（修复播放/暂停状态切换延迟）。
+    pub fn send_sync(&self, cmd: PlayerCommand) -> Result<(), String> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.cmd_tx
+            .send(CommandEnvelope { cmd, ack: Some(ack_tx) })
+            .map_err(|e| e.to_string())?;
+        // 控制线程通常数毫秒内响应；切歌类命令已在应用前 ack，
+        // 这里给普通命令留 10s 余量（解码线程可能正在解析云端歌曲）。
+        ack_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("音频引擎繁忙，请稍后重试（{}）", e))
+    }
+
+    /// 当前播放状态快照
+    pub fn player_state(&self) -> PlayerState {
+        let (title, artist, queue_len, song_id) = self
+            .meta
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        // 直接读取控制线程单点维护的权威位置，单次原子读，无撕裂、无回滚
+        let position_ms = self.state.position_ms.load(Ordering::Relaxed);
+        PlayerState {
+            playing: self.state.playing.load(Ordering::Relaxed),
+            position_ms,
+            duration_ms: self.state.duration_ms.load(Ordering::Relaxed),
+            volume: self.state.volume.load(Ordering::Relaxed),
+            muted: self.state.muted.load(Ordering::Relaxed),
+            mode: self.state.mode(),
+            current_song_id: song_id,
+            current_song_title: title,
+            current_song_artist: artist,
+            queue_len,
+        }
+    }
+
+    /// 用持久化的音量初始化引擎。
+    ///
+    /// 启动时直接写入原子状态，不依赖命令队列（命令可能因控制线程忙碌而排队），
+    /// 保证"上次的音量"从第一帧就生效，不会先出现默认 80 再跳变。
+    pub fn set_initial_volume(&self, volume: u32) {
+        self.state.volume.store(volume.min(100), Ordering::Relaxed);
+    }
+
+    /// 在当前音量上做增量调整并返回新音量（全局快捷键用）。
+    ///
+    /// 直接改原子量而不是"读状态→发命令"，避免连按时命令尚未执行、
+    /// 每次读到的都是旧值而导致步进丢失。
+    pub fn adjust_volume(&self, delta: i32) -> u32 {
+        loop {
+            let cur = self.state.volume.load(Ordering::Relaxed);
+            let next = step_volume(cur, delta);
+            if self
+                .state
+                .volume
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+
+    /// 启动 250ms 状态事件推送线程
+    pub fn start_state_events(&self, callback: StateCallback) {
+        let state = self.state.clone();
+        let meta = self.meta.clone();
+        std::thread::Builder::new()
+            .name("rustmusic-state-events".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let (title, artist, queue_len, song_id) =
+                    meta.lock().map(|g| g.clone()).unwrap_or_default();
+                let position_ms = state.position_ms.load(Ordering::Relaxed);
+                callback(PlayerState {
+                    playing: state.playing.load(Ordering::Relaxed),
+                    position_ms,
+                    duration_ms: state.duration_ms.load(Ordering::Relaxed),
+                    volume: state.volume.load(Ordering::Relaxed),
+                    muted: state.muted.load(Ordering::Relaxed),
+                    mode: state.mode(),
+                    current_song_id: song_id,
+                    current_song_title: title,
+                    current_song_artist: artist,
+                    queue_len,
+                });
+            })
+            .ok();
+    }
+
+    /// 注册播放错误回调（例如歌曲因版权限制无法播放）
+    pub fn start_error_events(&self, callback: ErrorCallback) {
+        if let Ok(mut slot) = self.error_cb.lock() {
+            *slot = Some(callback);
+        }
+    }
+
+    pub fn ring(&self) -> &PcmRingBuffer {
+        &self.ring
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(CommandEnvelope { cmd: PlayerCommand::Shutdown, ack: None });
+    }
+}
+
+/// CPAL 音频回调：无锁读取 + 音量应用，绝不执行 I/O / DB / 等待锁
+fn audio_callback_f32(data: &mut [f32], ring: &PcmRingBuffer, state: &PlayerStateInner) {
+    // 暂停时输出静音且不消费缓冲：这样 consumed_samples 冻结（进度不再推进），
+    // 且已缓冲的音频保留，恢复播放时能从暂停点无缝继续。
+    if !state.playing.load(Ordering::Relaxed) {
+        for s in data.iter_mut() {
+            *s = 0.0;
+        }
+        return;
+    }
+    let n = ring.pop_into(data);
+    // 缓冲不足部分填静音（欠载保护）
+    if n < data.len() {
+        for s in &mut data[n..] {
+            *s = 0.0;
+        }
+    }
+    let muted = state.muted.load(Ordering::Relaxed);
+    let gain = if muted {
+        0.0
+    } else {
+        state.volume.load(Ordering::Relaxed).min(100) as f32 / 100.0
+    };
+    if gain < 1.0 {
+        for s in data.iter_mut() {
+            *s *= gain;
+        }
+    }
+}
+
+/// 音量步进：夹在 0..=100，避免快捷键连按溢出或越界。
+fn step_volume(current: u32, delta: i32) -> u32 {
+    let cur = current.min(100);
+    if delta >= 0 {
+        (cur + delta as u32).min(100)
+    } else {
+        cur.saturating_sub((-delta) as u32)
+    }
+}
+
+/// 解码控制线程主循环（常驻，切歌只替换 decoder，不新建线程）
+fn control_loop(
+    rx: Receiver<CommandEnvelope>,
+    ring: Arc<PcmRingBuffer>,
+    state: Arc<PlayerStateInner>,
+    meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
+    resolver: Option<RemoteResolver>,
+    error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
+) {
+    let mut queue = PlayQueue::new();
+    let mut decoder: Option<StreamDecoder> = None;
+    let mut target_sr = state.sample_rate.load(Ordering::Relaxed);
+    let mut target_ch = state.channels.load(Ordering::Relaxed) as usize;
+    // 上一次写入的权威进度；暂停时不重算，故进度自然冻结
+    let mut last_position_ms = 0u64;
+
+    loop {
+        // ---- 1. 排空所有待处理命令（保证暂停/切歌命令不被解码阻塞） ----
+        let mut should_break = false;
+        let mut ack_after_apply: Vec<Sender<()>> = Vec::new();
+        while let Ok(mut envelope) = rx.try_recv() {
+            // PlayQueue / 切歌类命令可能触发云端歌曲的网络解析与下载。
+            // 先回 ack（命令已被接受），再做耗时工作，避免调用方 5s 超时。
+            let heavy = matches!(
+                &envelope.cmd,
+                PlayerCommand::PlayQueue { .. }
+                    | PlayerCommand::RestoreQueue { .. }
+                    | PlayerCommand::ReplaceQueue { .. }
+                    | PlayerCommand::PlayIndex(_)
+                    | PlayerCommand::Next
+                    | PlayerCommand::Previous
+            );
+            if heavy {
+                if let Some(ack) = envelope.ack.take() {
+                    let _ = ack.send(());
+                }
+            }
+            match envelope.cmd {
+                PlayerCommand::RestoreQueue { songs, start_index } => {
+                    let start = start_index.min(songs.len().saturating_sub(1));
+                    queue.set_songs(songs, Some(start));
+                    decoder = None;
+                    ring.clear();
+                    state.playing.store(false, Ordering::Relaxed);
+                    state.position_ms.store(0, Ordering::Relaxed);
+                    last_position_ms = 0;
+                    if let Some(song) = queue.current_song() {
+                        let secs = if song.duration > 10_000 {
+                            song.duration / 1000
+                        } else {
+                            song.duration
+                        };
+                        state.duration_ms.store(secs as u64 * 1000, Ordering::Relaxed);
+                        if let Ok(mut g) = meta.lock() {
+                            g.0 = song.title.clone();
+                            g.1 = song.artist.clone();
+                            g.2 = queue.songs.len();
+                            g.3 = Some(song.id);
+                        }
+                    }
+                }
+                PlayerCommand::PlayQueue { songs, start_index } => {
+                    queue.set_songs(songs, Some(start_index));
+                    decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                    target_sr = state.sample_rate.load(Ordering::Relaxed);
+                    target_ch = state.channels.load(Ordering::Relaxed) as usize;
+                    last_position_ms = 0;
+                    state.position_ms.store(0, Ordering::Relaxed);
+                    // "播放全部/指定歌曲"发送 PlayQueue 即应开始播放（play_all 不会再单独发 Play）
+                    if decoder.is_some() {
+                        state.playing.store(true, Ordering::Relaxed);
+                    }
+                }
+                PlayerCommand::Play => {
+                    // 恢复队列后 decoder 为空：点播放时才真正打开当前曲
+                    if decoder.is_none() && !queue.songs.is_empty() {
+                        decoder = open_with_skip(
+                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr,
+                        );
+                        last_position_ms = 0;
+                    }
+                    if decoder.is_some() {
+                        state.playing.store(true, Ordering::Relaxed);
+                    }
+                }
+                PlayerCommand::Pause => {
+                    // 立即落盘当前进度，随后由音频回调冻结 consumed_samples
+                    state.position_ms.store(last_position_ms, Ordering::Relaxed);
+                    state.playing.store(false, Ordering::Relaxed);
+                }
+                PlayerCommand::Stop => {
+                    state.playing.store(false, Ordering::Relaxed);
+                    ring.clear();
+                    state.seek_offset_ms.store(0, Ordering::Relaxed);
+                    state.position_ms.store(0, Ordering::Relaxed);
+                    state.duration_ms.store(0, Ordering::Relaxed);
+                    last_position_ms = 0;
+                }
+                PlayerCommand::ReplaceQueue { songs, keep_current } => {
+                    let current_id = if keep_current {
+                        queue.current_song().map(|s| s.id)
+                    } else {
+                        None
+                    };
+                    let was_empty = queue.songs.is_empty();
+                    let was_playing = state.playing.load(Ordering::Relaxed);
+                    queue.set_songs(songs, Some(0));
+
+                    let mut reopen = false;
+                    if let Some(cid) = current_id {
+                        if let Some(idx) = queue.songs.iter().position(|s| s.id == cid) {
+                            // 当前曲仍在队列中：只调整索引，不重开解码器（播放不中断）
+                            queue.select(idx);
+                        } else {
+                            reopen = true;
+                        }
+                    } else {
+                        reopen = true;
+                    }
+                    if was_empty && !queue.songs.is_empty() {
+                        reopen = true;
+                    }
+                    if let Ok(mut g) = meta.lock() {
+                        g.2 = queue.songs.len();
+                    }
+                    if reopen && !queue.songs.is_empty() {
+                        decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                        if decoder.is_some() {
+                            state.playing.store(true, Ordering::Relaxed);
+                            state.position_ms.store(0, Ordering::Relaxed);
+                            last_position_ms = 0;
+                        }
+                    } else if queue.songs.is_empty() {
+                        decoder = None;
+                        state.playing.store(false, Ordering::Relaxed);
+                        ring.clear();
+                        state.position_ms.store(0, Ordering::Relaxed);
+                        state.duration_ms.store(0, Ordering::Relaxed);
+                        last_position_ms = 0;
+                    }
+                    // 如果原本在播放且当前曲保留，继续播放
+                    if !reopen && was_playing && decoder.is_some() {
+                        state.playing.store(true, Ordering::Relaxed);
+                    }
+                }
+                PlayerCommand::PlayIndex(idx) => {
+                    if queue.select(idx).is_some() {
+                        decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                        state.playing.store(true, Ordering::Relaxed);
+                        last_position_ms = 0;
+                        state.position_ms.store(0, Ordering::Relaxed);
+                    }
+                }
+                PlayerCommand::Next => {
+                    if queue.next().is_some() {
+                        decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                        state.playing.store(true, Ordering::Relaxed);
+                        last_position_ms = 0;
+                        state.position_ms.store(0, Ordering::Relaxed);
+                    }
+                }
+                PlayerCommand::Previous => {
+                    if queue.previous().is_some() {
+                        decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                        state.playing.store(true, Ordering::Relaxed);
+                        last_position_ms = 0;
+                        state.position_ms.store(0, Ordering::Relaxed);
+                    }
+                }
+                PlayerCommand::Seek(sec) => {
+                    if let Some(path) = queue.current_song().and_then(|s| s.local_path.clone()) {
+                        if let Ok(mut dec) = StreamDecoder::open(std::path::Path::new(&path)) {
+                            let target_sec = sec.max(0.0);
+                            let target_frames = (target_sec * dec.sample_rate as f64) as u64;
+                            let mut skip = 0u64;
+                            // 解码丢弃到目标位置（本地文件，功能正确）
+                            while skip < target_frames {
+                                match dec.decode_next() {
+                                    DecodeOutcome::Samples(s) => skip += (s.len() / dec.channels.max(1)) as u64,
+                                    DecodeOutcome::EndOfStream => break,
+                                    DecodeOutcome::Skip => {}
+                                }
+                            }
+                            dec.frames_decoded = skip;
+                            // 先设置偏移再清缓冲；二者都完成后统一更新权威 position_ms
+                            let offset_ms = (target_sec * 1000.0) as u64;
+                            state.seek_offset_ms.store(offset_ms, Ordering::Relaxed);
+                            ring.clear();
+                            decoder = Some(dec);
+                            // 立即发布目标位置，外部单次读取即可拿到正确值（无回滚）
+                            last_position_ms = offset_ms;
+                            state.position_ms.store(offset_ms, Ordering::Relaxed);
+                        }
+                    }
+                }
+                PlayerCommand::SetVolume(v) => {
+                    state.volume.store(v.min(100), Ordering::Relaxed);
+                }
+                PlayerCommand::SetMuted(m) => {
+                    state.muted.store(m, Ordering::Relaxed);
+                }
+                PlayerCommand::SetMode(m) => {
+                    state.set_mode(m);
+                    queue.set_mode(m);
+                }
+                PlayerCommand::Shutdown => {
+                    should_break = true;
+                }
+            }
+            if let Some(ack) = envelope.ack {
+                ack_after_apply.push(ack);
+            }
+        }
+        // 命令已应用，通知同步调用方再回读状态
+        for ack in ack_after_apply {
+            let _ = ack.send(());
+        }
+        if should_break {
+            break;
+        }
+
+        // ---- 2. 解码推进（仅在播放态） ----
+        if state.playing.load(Ordering::Relaxed) {
+            if let Some(dec) = decoder.as_mut() {
+                match dec.decode_next() {
+                    DecodeOutcome::Samples(mut samples) => {
+                        // 重采样到设备采样率（在解码线程完成，回调端不做）
+                        if dec.sample_rate != target_sr || dec.channels != target_ch {
+                            samples = resample(&samples, dec.sample_rate, target_sr, dec.channels, target_ch);
+                        }
+                        // 有界写入：缓冲满时让出 CPU，避免长时间阻塞命令处理
+                        let mut pos = 0;
+                        let mut spins = 0u32;
+                        while pos < samples.len() && spins < 200 {
+                            let wrote = ring.push(&samples[pos..]);
+                            if wrote == 0 {
+                                std::thread::sleep(Duration::from_millis(1));
+                                spins += 1;
+                            } else {
+                                pos += wrote;
+                            }
+                        }
+                        // 未写完的样本本轮丢弃（下一 packet 继续），保证命令响应优先。
+                        // 缓冲约 1s，正常情况下不会触发。
+                        let _ = pos;
+                    }
+                    DecodeOutcome::EndOfStream => {
+                        // 当前歌曲结束：按模式选择下一首
+                        if let Some(next_idx) = queue.on_track_finished() {
+                            decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
+                            if next_idx < queue.songs.len() {
+                                update_meta(&meta, &queue, &state);
+                            }
+                            let _ = next_idx;
+                            last_position_ms = 0;
+                        } else {
+                            state.playing.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    DecodeOutcome::Skip => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            // 暂停时降低 CPU 占用
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // ---- 3. 更新权威进度（仅播放态推进；暂停时保持 last_position_ms 不变） ----
+        if state.playing.load(Ordering::Relaxed) {
+            let sr = state.sample_rate.load(Ordering::Relaxed).max(1) as u64;
+            let ch = state.channels.load(Ordering::Relaxed).max(1) as u64;
+            let consumed = ring.consumed_samples();
+            let computed = compute_position_ms(
+                state.seek_offset_ms.load(Ordering::Relaxed),
+                consumed, ch, sr,
+            );
+            last_position_ms = computed;
+            state.position_ms.store(computed, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 打开当前歌曲；若该曲无法播放（本地文件丢失 / 云端受版权限制），
+/// 自动跳到下一首并通知 UI，最多尝试整队列一遍，避免死循环。
+fn open_with_skip(
+    queue: &mut PlayQueue,
+    ring: &PcmRingBuffer,
+    state: &PlayerStateInner,
+    meta: &std::sync::Mutex<(String, String, usize, Option<i64>)>,
+    resolver: &Option<RemoteResolver>,
+    error_cb: &Arc<std::sync::Mutex<Option<ErrorCallback>>>,
+    target_sr: u32,
+) -> Option<StreamDecoder> {
+    let total = queue.songs.len().max(1);
+    // 连续失败上限：避免整张歌单都不可播时长时间没有声音
+    const MAX_CONSECUTIVE_SKIP: usize = 8;
+    let mut attempts = 0usize;
+    loop {
+        match open_current(queue, ring, state, meta, resolver, target_sr) {
+            OpenOutcome::Opened(dec) => return Some(dec),
+            OpenOutcome::Failed(block) => {
+                attempts += 1;
+
+                // 频控 / 登录失效：继续跳只会加重风控，也容易让用户误以为"整片歌单没版权"
+                if let Some(block) = &block {
+                    if !block.reason.should_skip() {
+                        let msg = block.user_message(
+                            queue.current_song().map(|s| s.title.as_str()).unwrap_or("当前歌曲"),
+                        );
+                        eprintln!("[audio] {}", msg);
+                        state.playing.store(false, Ordering::Relaxed);
+                        if let Ok(slot) = error_cb.lock() {
+                            if let Some(cb) = slot.as_ref() {
+                                cb(msg);
+                            }
+                        }
+                        return None;
+                    }
+                }
+
+                // 可跳过的原因（版权 / 会员 / 加密格式 / 未知）：提示后切下一首
+                if let Some(song) = queue.current_song() {
+                    let msg = match &block {
+                        Some(block) => format!("{}，已自动跳过", block.user_message(&song.title)),
+                        None => format!(
+                            "「{}」无法播放（本地文件缺失或格式不支持），已自动跳过",
+                            song.title
+                        ),
+                    };
+                    eprintln!("[audio] {}", msg);
+                    if let Ok(slot) = error_cb.lock() {
+                        if let Some(cb) = slot.as_ref() {
+                            cb(msg);
+                        }
+                    }
+                }
+
+                if attempts >= MAX_CONSECUTIVE_SKIP {
+                    if let Ok(slot) = error_cb.lock() {
+                        if let Some(cb) = slot.as_ref() {
+                            cb("连续多首歌曲无法播放，已暂停播放（可查看每首的失败原因）".to_string());
+                        }
+                    }
+                    return None;
+                }
+                if attempts >= total || queue.next().is_none() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// 打开当前曲目的结果：成功返回解码器；失败时尽量带上结构化原因
+enum OpenOutcome {
+    Opened(StreamDecoder),
+    Failed(Option<PlaybackBlock>),
+}
+
+/// 打开队列当前歌曲对应的解码器并更新元数据/时长
+fn open_current(
+    queue: &mut PlayQueue,
+    ring: &PcmRingBuffer,
+    state: &PlayerStateInner,
+    meta: &std::sync::Mutex<(String, String, usize, Option<i64>)>,
+    resolver: &Option<RemoteResolver>,
+    _target_sr: u32,
+) -> OpenOutcome {
+    ring.clear();
+    // 切歌时重置 seek 偏移，确保新歌从 0 开始计进度
+    state.seek_offset_ms.store(0, Ordering::Relaxed);
+    let (path, title, artist, duration, id) = {
+        let Some(song) = queue.current_song() else {
+            return OpenOutcome::Failed(None);
+        };
+        (
+            song.local_path.clone(),
+            song.title.clone(),
+            song.artist.clone(),
+            song.duration,
+            song.id,
+        )
+    };
+
+    // 云端歌曲没有本地文件：现场解析直链并下载到缓存（阻塞解码线程是可接受的，
+    // 因为这一首本来就要等缓存完成才能播；期间 UI 会显示加载中的元数据）。
+    let path = match path {
+        Some(p) => p,
+        None => {
+            let provider = queue.current_song().and_then(|s| s.provider_id.clone());
+            let remote_id = queue.current_song().and_then(|s| s.remote_id.clone());
+            match (resolver, provider, remote_id) {
+                (Some(resolve), Some(pid), Some(rid)) => match resolve(&pid, &rid) {
+                    Ok(p) => {
+                        let p_str = p.to_string_lossy().into_owned();
+                        if let Some(song) = queue.current_song_mut() {
+                            song.local_path = Some(p_str.clone());
+                        }
+                        p_str
+                    }
+                    Err(block) => {
+                        eprintln!(
+                            "[audio] 云端歌曲缓存失败 {}（{:?}）: {}",
+                            rid, block.reason, block.detail
+                        );
+                        return OpenOutcome::Failed(Some(block));
+                    }
+                },
+                _ => return OpenOutcome::Failed(None),
+            }
+        }
+    };
+
+    match StreamDecoder::open(std::path::Path::new(&path)) {
+        Ok(dec) => {
+            // 时长异常（比如被误写成毫秒）时归一化成秒，避免进度条爆表
+            let secs = if duration > 10_000 { duration / 1000 } else { duration };
+            state.duration_ms.store(secs as u64 * 1000, Ordering::Relaxed);
+            if let Ok(mut g) = meta.lock() {
+                g.0 = title;
+                g.1 = artist;
+                g.2 = queue.songs.len();
+                g.3 = Some(id);
+            }
+            OpenOutcome::Opened(dec)
+        }
+        Err(e) => {
+            eprintln!("[audio] 打开解码器失败 {}: {}", path, e);
+            OpenOutcome::Failed(Some(PlaybackBlock::new(
+                BlockReason::Unknown,
+                "本地文件损坏或格式不支持",
+            )))
+        }
+    }
+}
+
+fn update_meta(
+    meta: &std::sync::Mutex<(String, String, usize, Option<i64>)>,
+    queue: &PlayQueue,
+    state: &PlayerStateInner,
+) {
+    if let Some(song) = queue.current_song() {
+        let secs = if song.duration > 10_000 { song.duration / 1000 } else { song.duration };
+        state.duration_ms.store(secs as u64 * 1000, Ordering::Relaxed);
+        if let Ok(mut g) = meta.lock() {
+            g.0 = song.title.clone();
+            g.1 = song.artist.clone();
+            g.2 = queue.songs.len();
+            g.3 = Some(song.id);
+        }
+    }
+}
+
+/// 线性插值重采样（交错声道），在解码线程执行
+fn resample(input: &[f32], src_rate: u32, dst_rate: u32, src_ch: usize, dst_ch: usize) -> Vec<f32> {
+    if src_rate == dst_rate && src_ch == dst_ch {
+        return input.to_vec();
+    }
+    let src_frames = if src_ch > 0 { input.len() / src_ch } else { 0 };
+    let ratio = dst_rate as f64 / src_rate as f64;
+    let dst_frames = (src_frames as f64 * ratio).round() as usize;
+    let mut out = vec![0.0f32; dst_frames * dst_ch];
+    let channels = src_ch.min(dst_ch).max(1);
+    for i in 0..dst_frames {
+        let src_pos = i as f64 / ratio;
+        let i0 = src_pos.floor() as usize;
+        let frac = src_pos - i0 as f64;
+        let i1 = (i0 + 1).min(src_frames.saturating_sub(1));
+        for ch in 0..channels {
+            let a = input.get(i0 * src_ch + ch).copied().unwrap_or(0.0) as f64;
+            let b = input.get(i1 * src_ch + ch).copied().unwrap_or(0.0) as f64;
+            out[i * dst_ch + ch] = (a + (b - a) * frac) as f32;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 暂停时音频回调必须输出静音且不消费 ring，这样进度冻结、恢复可无缝续播。
+    #[test]
+    fn paused_callback_does_not_consume_ring() {
+        let ring = Arc::new(PcmRingBuffer::new(64));
+        let state = Arc::new(PlayerStateInner {
+            playing: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(80),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(2),
+            duration_ms: AtomicU64::new(10_000),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(5_000),
+            mode: AtomicU32::new(1),
+        });
+        ring.push(&[0.5f32; 32]);
+        let before = ring.consumed_samples();
+        let mut out = vec![1.0f32; 16];
+        audio_callback_f32(&mut out, &ring, &state);
+        assert!(out.iter().all(|s| *s == 0.0), "暂停时应输出静音");
+        assert_eq!(ring.consumed_samples(), before, "暂停时不应消费缓冲（进度冻结）");
+        assert_eq!(ring.available(), 32, "暂停时缓冲应保留，供恢复后续播");
+
+        // 恢复播放后应正常消费
+        state.playing.store(true, Ordering::Relaxed);
+        audio_callback_f32(&mut out, &ring, &state);
+        assert_eq!(ring.consumed_samples(), before + 16, "恢复后应继续消费");
+    }
+
+    #[test]
+    fn seek_offset_keeps_position_after_buffer_clear() {
+        // seek 到 30s：ring.clear() 使 consumed=0，但 offset 保留 30000ms
+        assert_eq!(compute_position_ms(30_000, 0, 2, 48000), 30_000);
+        // 继续播放 1 秒（48000 帧 * 2 声道 = 96000 交错样本）后应到 31s
+        assert_eq!(compute_position_ms(30_000, 96_000, 2, 48000), 31_000);
+        // 未 seek 时行为不变
+        assert_eq!(compute_position_ms(0, 96_000, 2, 48000), 1_000);
+        // 单声道
+        assert_eq!(compute_position_ms(5_000, 48_000, 1, 48000), 6_000);
+    }
+
+    #[test]
+    fn mode_roundtrip() {
+        let s = PlayerStateInner {
+            playing: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(80),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(2),
+            duration_ms: AtomicU64::new(0),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(0),
+            mode: AtomicU32::new(1),
+        };
+        for m in [PlayMode::Sequential, PlayMode::ListLoop, PlayMode::SingleLoop, PlayMode::Shuffle] {
+            s.set_mode(m);
+            assert_eq!(s.mode(), m);
+        }
+    }
+
+    #[test]
+    fn volume_step_is_clamped() {
+        // 快捷键 ±5：两端不越界，正常值原样步进
+        assert_eq!(step_volume(80, 5), 85);
+        assert_eq!(step_volume(80, -5), 75);
+        assert_eq!(step_volume(98, 5), 100);
+        assert_eq!(step_volume(3, -5), 0);
+        assert_eq!(step_volume(0, -5), 0);
+        // 脏数据（超过 100）也要先夹住
+        assert_eq!(step_volume(120, 5), 100);
+    }
+
+    #[test]
+    fn resample_same_rate_is_copy() {
+        let data = vec![1.0f32, 2.0, 3.0, 4.0];
+        let out = resample(&data, 48000, 48000, 2, 2);
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn resample_changes_frame_count() {
+        // 100 帧 24kHz -> 48kHz 应约 200 帧
+        let data = vec![0.5f32; 100]; // 单声道
+        let out = resample(&data, 24000, 48000, 1, 1);
+        assert_eq!(out.len(), 200);
+    }
+}

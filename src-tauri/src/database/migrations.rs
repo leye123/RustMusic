@@ -1,0 +1,314 @@
+use rusqlite::{Connection, Result};
+
+/// 数据库 schema 版本。后续变更在此追加并提升版本号。
+pub const SCHEMA_VERSION: i32 = 4;
+
+/// 创建全部表与索引。使用 IF NOT EXISTS 保证幂等与版本迁移安全。
+pub fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA synchronous = NORMAL;
+
+        -- 本地/统一歌曲表
+        CREATE TABLE IF NOT EXISTS songs (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            title           TEXT NOT NULL DEFAULT '',
+            artist          TEXT NOT NULL DEFAULT '',
+            album           TEXT NOT NULL DEFAULT '',
+            duration        INTEGER NOT NULL DEFAULT 0,
+            cover_path      TEXT,
+            source_type     TEXT NOT NULL DEFAULT 'local',
+            provider_id     TEXT,
+            remote_id       TEXT,
+            local_path      TEXT,
+            file_mtime      INTEGER,
+            file_size       INTEGER,
+            created_at      INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_songs_source ON songs(source_type);
+        CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
+        CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist);
+        CREATE INDEX IF NOT EXISTS idx_songs_created ON songs(created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_songs_local_path
+            ON songs(local_path) WHERE local_path IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_songs_remote_key
+            ON songs(provider_id, remote_id)
+            WHERE provider_id IS NOT NULL AND remote_id IS NOT NULL;
+
+        -- 目录表
+        CREATE TABLE IF NOT EXISTS music_directories (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            path      TEXT NOT NULL UNIQUE,
+            enabled   INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL
+        );
+
+        -- 歌单表
+        CREATE TABLE IF NOT EXISTS playlists (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            name         TEXT NOT NULL,
+            description  TEXT NOT NULL DEFAULT '',
+            source_type  TEXT NOT NULL DEFAULT 'local',
+            provider_id  TEXT,
+            remote_id    TEXT,
+            created_at   INTEGER NOT NULL
+        );
+
+        -- 歌单-歌曲关联（含排序）
+        CREATE TABLE IF NOT EXISTS playlist_songs (
+            playlist_id INTEGER NOT NULL,
+            song_id     INTEGER NOT NULL,
+            position    INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (playlist_id, song_id),
+            FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
+            FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_playlist_songs_order
+            ON playlist_songs(playlist_id, position);
+
+        -- 收藏表
+        CREATE TABLE IF NOT EXISTS favorites (
+            song_id     INTEGER PRIMARY KEY,
+            source_type TEXT NOT NULL DEFAULT 'local',
+            created_at  INTEGER NOT NULL,
+            FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE CASCADE
+        );
+
+        -- 播放历史
+        CREATE TABLE IF NOT EXISTS recent_plays (
+            song_id    INTEGER PRIMARY KEY,
+            play_count INTEGER NOT NULL DEFAULT 1,
+            last_played INTEGER NOT NULL,
+            FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_recent_plays_time ON recent_plays(last_played);
+
+        -- 设置表
+        CREATE TABLE IF NOT EXISTS settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        -- 第三方平台相关表（Phase 6+ 使用，提前建好保证迁移稳定）
+        CREATE TABLE IF NOT EXISTS platform_accounts (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider_id         TEXT NOT NULL,
+            account_id          TEXT NOT NULL,
+            account_name        TEXT NOT NULL DEFAULT '',
+            authorization_status TEXT NOT NULL DEFAULT 'disconnected',
+            last_sync_at        INTEGER,
+            created_at          INTEGER NOT NULL,
+            UNIQUE(provider_id, account_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_tracks (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider_id  TEXT NOT NULL,
+            remote_id    TEXT NOT NULL,
+            -- 平台 MixSongID：酷狗播放地址接口必填（v3 新增）
+            album_audio_id INTEGER,
+            title        TEXT NOT NULL DEFAULT '',
+            artist       TEXT NOT NULL DEFAULT '',
+            album        TEXT NOT NULL DEFAULT '',
+            duration     INTEGER NOT NULL DEFAULT 0,
+            cover_url    TEXT,
+            external_url TEXT,
+            added_at     INTEGER,
+            synced_at    INTEGER NOT NULL,
+            is_deleted   INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(provider_id, remote_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_remote_tracks_provider ON remote_tracks(provider_id);
+
+        CREATE TABLE IF NOT EXISTS remote_playlists (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider_id  TEXT NOT NULL,
+            remote_id    TEXT NOT NULL,
+            name         TEXT NOT NULL DEFAULT '',
+            description  TEXT NOT NULL DEFAULT '',
+            cover_url    TEXT,
+            track_count  INTEGER NOT NULL DEFAULT 0,
+            -- 保留云端歌单的展示顺序（0 起）
+            position     INTEGER NOT NULL DEFAULT 0,
+            synced_at    INTEGER NOT NULL,
+            is_deleted   INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(provider_id, remote_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_playlist_tracks (
+            playlist_id INTEGER NOT NULL,
+            track_id    INTEGER NOT NULL,
+            position    INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (playlist_id, track_id),
+            FOREIGN KEY (playlist_id) REFERENCES remote_playlists(id) ON DELETE CASCADE,
+            FOREIGN KEY (track_id) REFERENCES remote_tracks(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_favorites (
+            provider_id  TEXT NOT NULL,
+            track_id     INTEGER NOT NULL,
+            created_at   INTEGER NOT NULL,
+            -- 保留云端「我喜欢」的原始顺序（0 起）
+            position     INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (provider_id, track_id),
+            FOREIGN KEY (track_id) REFERENCES remote_tracks(id) ON DELETE CASCADE
+        );
+
+        -- 云端歌曲播放历史（本地歌曲仍写 recent_plays；此处不依赖 songs 外键）
+        CREATE TABLE IF NOT EXISTS remote_recent_plays (
+            provider_id  TEXT NOT NULL,
+            remote_id    TEXT NOT NULL,
+            title        TEXT NOT NULL DEFAULT '',
+            artist       TEXT NOT NULL DEFAULT '',
+            album        TEXT NOT NULL DEFAULT '',
+            duration     INTEGER NOT NULL DEFAULT 0,
+            cover_url    TEXT,
+            played_at    INTEGER NOT NULL,
+            PRIMARY KEY (provider_id, remote_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_remote_recent_time ON remote_recent_plays(played_at DESC);
+
+        CREATE TABLE IF NOT EXISTS sync_history (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider_id  TEXT NOT NULL,
+            started_at   INTEGER NOT NULL,
+            finished_at  INTEGER,
+            status       TEXT NOT NULL,
+            added        INTEGER NOT NULL DEFAULT 0,
+            updated      INTEGER NOT NULL DEFAULT 0,
+            removed      INTEGER NOT NULL DEFAULT 0,
+            error        TEXT
+        );
+
+        -- 版本信息
+        CREATE TABLE IF NOT EXISTS schema_meta (
+            version INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO schema_meta(version) VALUES (1);
+        ",
+    )?;
+
+    // ---- v2/v3：远程表补列（老库需要补列，CREATE TABLE IF NOT EXISTS 不会改已有表） ----
+    add_column_if_missing(conn, "remote_tracks", "album_audio_id", "INTEGER")?;
+    add_column_if_missing(conn, "remote_favorites", "position", "INTEGER NOT NULL DEFAULT 0")?;
+    // 历史遗留：早期版本允许把云端歌曲「存到本地收藏」，在 favorites 里留下了 source_type='remote' 的行。
+    // 这些行在 0.6.0 之后被分类过滤隐藏，但会污染不带走过滤的旧查询，这里统一清掉。
+    // 云端收藏本身保存在 remote_favorites，不受影响；删除的只是本地收藏关系，不涉及任何歌曲/文件。
+    conn.execute(
+        "DELETE FROM favorites WHERE song_id IN (SELECT id FROM songs WHERE source_type='remote')",
+        [],
+    )?;
+
+    add_column_if_missing(conn, "remote_playlists", "position", "INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute("UPDATE schema_meta SET version = ?1", [SCHEMA_VERSION])?;
+    Ok(())
+}
+
+/// 幂等补列：列已存在时直接跳过（SQLite 无 ADD COLUMN IF NOT EXISTS）
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    // 用 PRAGMA table_info 读取列名（table 为内部常量，不接受外部输入）
+    let mut exists = false;
+    {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == column {
+                exists = true;
+                break;
+            }
+        }
+    }
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, definition),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_creates_all_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // 14 张业务表 + schema_meta = 15
+        assert_eq!(count, 15, "expected 15 tables, got {}", count);
+    }
+
+    #[test]
+    fn migrate_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap(); // 重复执行不应报错
+    }
+
+    #[test]
+    fn migrate_adds_position_columns_to_legacy_db() {
+        // 模拟 v1 老库：远程表没有 position 列
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE remote_favorites (
+                provider_id TEXT NOT NULL,
+                track_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (provider_id, track_id)
+            );
+            CREATE TABLE remote_playlists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id TEXT NOT NULL,
+                remote_id TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                cover_url TEXT,
+                track_count INTEGER NOT NULL DEFAULT 0,
+                synced_at INTEGER NOT NULL,
+                is_deleted INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(provider_id, remote_id)
+            );
+            ",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        for (table, column) in [("remote_favorites", "position"), ("remote_playlists", "position")] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({})", table))
+                .unwrap();
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect();
+            assert!(
+                names.iter().any(|n| n == column),
+                "{} 表应补上 {} 列，实际列：{:?}",
+                table,
+                column,
+                names
+            );
+        }
+        // 幂等：再跑一次不报错
+        migrate(&conn).unwrap();
+    }
+}

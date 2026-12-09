@@ -1,0 +1,732 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   RustMusic 设计系统 · Modern Minimal（Apple Music Inspired）
+   —— 颜色 / 圆角 / 动效 / 尺寸全部走 Token，组件内不再重复定义
+   ========================================================================== */
+
+:root {
+  /* 表面（带透明度：Windows 11 云母透出，同时保证文字对比度） */
+  --bg: rgba(247, 248, 250, 0.88);
+  --sidebar: rgba(240, 241, 244, 0.8);
+  --panel: rgba(255, 255, 255, 0.86);
+  --panel-2: rgba(255, 255, 255, 0.7);
+  --panel-hover: rgba(236, 238, 243, 0.92);
+  --selected: rgba(231, 233, 245, 0.95);
+  --input-bg: rgba(255, 255, 255, 0.85);
+
+  /* 文字 */
+  --text: #20232b;
+  --text-muted: #737b89;
+  --text-faint: #98a0ae;
+
+  /* 线条 */
+  --border: rgba(229, 231, 236, 0.95);
+  --border-soft: rgba(229, 231, 236, 0.6);
+
+  /* 强调色：只用于激活态 / 播放 / 进度 / 重要按钮 */
+  --accent: #5b5bd6;
+  --accent-hover: #4b4bc4;
+  --accent-soft: rgba(91, 91, 214, 0.1);
+  --accent-contrast: #ffffff;
+
+  /* 语义色 */
+  --danger: #dc2626;
+  --success: #15803d;
+
+  /* 圆角 */
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 10px;
+  --r-lg: 12px;
+  --r-xl: 14px;
+  --r-2xl: 16px;
+  --r-full: 999px;
+
+  /* 动效 */
+  --t-fast: 120ms;
+  --t-base: 150ms;
+  --t-page: 180ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+
+  /* 结构尺寸 */
+  --sidebar-w: 220px;
+  --topbar-h: 64px;
+  --player-h: 96px;
+
+  /* 迷你播放器底色（浮在任务栏上，需要最稳的读数） */
+  --mini-bg: rgba(252, 253, 255, 0.97);
+}
+
+[data-theme='dark'] {
+  --bg: rgba(16, 18, 22, 0.86);
+  --sidebar: rgba(21, 24, 30, 0.74);
+  --panel: rgba(23, 26, 33, 0.78);
+  --panel-2: rgba(28, 32, 40, 0.72);
+  --panel-hover: rgba(32, 36, 45, 0.86);
+  --selected: rgba(36, 42, 56, 0.9);
+  --input-bg: rgba(13, 15, 19, 0.6);
+
+  --text: #f2f3f7;
+  --text-muted: #9aa2b1;
+  --text-faint: #697282;
+
+  --border: rgba(41, 46, 56, 0.9);
+  --border-soft: rgba(41, 46, 56, 0.55);
+
+  --accent: #8b8cf8;
+  --accent-hover: #a1a2ff;
+  --accent-soft: rgba(139, 140, 248, 0.12);
+  --accent-contrast: #14151b;
+
+  --danger: #f87171;
+  --success: #4ade80;
+
+  --mini-bg: rgba(24, 27, 34, 0.97);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  background: transparent;
+}
+
+body {
+  font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', -apple-system, 'Segoe UI',
+    'PingFang SC', 'Helvetica Neue', sans-serif;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+}
+
+/* ---------- 滚动条 ---------- */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: var(--r-full);
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-faint);
+  background-clip: content-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ---------- 减少动态效果 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+/* ==========================================================================
+   通用原子类
+   ========================================================================== */
+
+.icon-btn {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--panel-hover);
+  color: var(--text);
+}
+.icon-btn:active:not(:disabled) {
+  background: var(--selected);
+}
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.icon-btn.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--t-base) var(--ease), border-color var(--t-base) var(--ease),
+    color var(--t-base) var(--ease), transform var(--t-fast) var(--ease);
+}
+.btn:hover:not(:disabled) {
+  background: var(--panel-hover);
+}
+.btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+  font-weight: 600;
+}
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.btn.ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+.btn.ghost:hover:not(:disabled) {
+  background: var(--panel-hover);
+  color: var(--text);
+}
+.btn.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.icon-btn.tiny {
+  width: 24px;
+  height: 24px;
+}
+.btn.sm {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.field {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+  transition: border-color var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease);
+}
+.field::placeholder {
+  color: var(--text-faint);
+}
+.field:hover {
+  border-color: var(--text-faint);
+}
+.field:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* 兼容旧页面里使用的类名（逐步收敛到 .surface / .error-banner） */
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--r-lg);
+  padding: 16px;
+}
+.muted {
+  color: var(--text-muted);
+}
+.error {
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  background: rgba(220, 38, 38, 0.1);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.surface {
+  border-radius: var(--r-lg);
+  background: var(--panel);
+}
+
+.divider {
+  height: 1px;
+  background: var(--border-soft);
+  border: none;
+  margin: 0;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--r-full);
+  background: var(--panel-hover);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.chip.accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.t-muted {
+  color: var(--text-muted);
+}
+.t-faint {
+  color: var(--text-faint);
+}
+.t-num {
+  font-variant-numeric: tabular-nums;
+}
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   页面骨架
+   ========================================================================== */
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding-bottom: 8px;
+}
+
+.page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.page-head-left {
+  min-width: 0;
+}
+
+.page-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+}
+
+.page-desc {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+.page-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.section-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+.section-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+/* ---------- 横向卡片轨道 ---------- */
+.rail {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 148px;
+  gap: 14px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  scroll-snap-type: x proximity;
+}
+.rail::-webkit-scrollbar {
+  height: 6px;
+}
+
+/* ==========================================================================
+   歌曲列表（SongList / SongRow 共用）
+   ========================================================================== */
+
+.songs {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.songs-head,
+.song-row {
+  display: grid;
+  grid-template-columns: var(
+    --cols,
+    42px minmax(160px, 2.4fr) minmax(90px, 1.2fr) minmax(90px, 1.2fr) 64px 76px
+  );
+  align-items: center;
+  gap: 14px;
+  padding: 0 12px;
+}
+
+.songs-head {
+  height: 34px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.song-row {
+  height: 62px;
+  border-radius: var(--r-md);
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: default;
+  transition: background var(--t-fast) var(--ease);
+}
+.song-row:hover {
+  background: var(--panel-hover);
+}
+.song-row.is-current {
+  background: var(--accent-soft);
+}
+.song-row.is-current .song-title {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.song-index {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: var(--text-faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.song-row:hover .song-index .idx {
+  display: none;
+}
+.song-index .play-hint {
+  display: none;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  padding: 0;
+  line-height: 1;
+}
+.song-row:hover .song-index .play-hint {
+  display: grid;
+  place-items: center;
+}
+
+.song-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.song-title {
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.song-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.song-cell {
+  font-size: 13px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.song-duration {
+  font-size: 12px;
+  color: var(--text-faint);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.song-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
+}
+.song-row:hover .song-actions,
+.song-row:focus-within .song-actions,
+.song-row.is-current .song-actions {
+  opacity: 1;
+}
+.song-actions .icon-btn {
+  width: 28px;
+  height: 28px;
+  color: var(--text-muted);
+}
+
+/* 播放中的小均衡器 */
+.equalizer {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+}
+.equalizer span {
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  animation: eq 900ms var(--ease) infinite alternate;
+}
+.equalizer span:nth-child(1) {
+  height: 5px;
+  animation-delay: 0ms;
+}
+.equalizer span:nth-child(2) {
+  height: 11px;
+  animation-delay: 140ms;
+}
+.equalizer span:nth-child(3) {
+  height: 7px;
+  animation-delay: 280ms;
+}
+.equalizer.paused span {
+  animation-play-state: paused;
+  opacity: 0.6;
+}
+@keyframes eq {
+  from {
+    transform: scaleY(0.45);
+    transform-origin: bottom;
+  }
+  to {
+    transform: scaleY(1);
+    transform-origin: bottom;
+  }
+}
+
+/* ---------- 封面 ---------- */
+.cover {
+  position: relative;
+  flex-shrink: 0;
+  overflow: hidden;
+  border-radius: var(--r-xs);
+  background: var(--panel-hover);
+  display: grid;
+  place-items: center;
+  color: var(--text-faint);
+}
+.cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* ==========================================================================
+   空状态 / 加载 / 错误
+   ========================================================================== */
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 56px 24px;
+  border-radius: var(--r-lg);
+  background: var(--panel-2);
+  color: var(--text-muted);
+  text-align: center;
+}
+.empty-state .empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.empty-state .empty-desc {
+  font-size: 12px;
+  line-height: 1.7;
+  max-width: 360px;
+}
+
+.loading-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 24px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  background: rgba(220, 38, 38, 0.1);
+  color: var(--danger);
+  font-size: 12px;
+}
+.error-banner button {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.rm-spin {
+  animation: rm-spin 1s linear infinite;
+}
+@keyframes rm-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- 右键菜单 ---------- */
+.context-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 176px;
+  padding: 6px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.36);
+  animation: menu-in var(--t-page) var(--ease);
+}
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.context-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.context-item:hover {
+  background: var(--panel-hover);
+}
+.context-item.danger {
+  color: var(--danger);
+}
+.context-sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--border-soft);
+}
+
+/* ---------- 迷你播放器窗口 ---------- */
+body.mini-window {
+  background: transparent;
+  overflow: hidden;
+}
+body.mini-window #app {
+  display: block;
+}
+
+/* ---------- 窄窗口适配 ---------- */
+@media (max-width: 1180px) {
+  .col-album {
+    display: none;
+  }
+}
+@media (max-width: 1040px) {
+  :root {
+    --sidebar-w: 196px;
+  }
+}
