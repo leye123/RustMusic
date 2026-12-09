@@ -301,7 +301,7 @@ fn pick_i64(v: &Value, keys: &[&str]) -> Option<i64> {
 }
 
 /// 在响应里找到歌曲数组：不同端点分别用 files / songs / info / list
-fn find_array<'a>(data: &'a Value) -> Option<&'a Vec<Value>> {
+fn find_array(data: &Value) -> Option<&Vec<Value>> {
     if let Some(arr) = data.as_array() {
         return Some(arr);
     }

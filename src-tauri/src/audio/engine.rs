@@ -260,7 +260,7 @@ impl AudioEngine {
                 let r = ring.clone();
                 let s = state.clone();
                 device.build_output_stream(
-                    stream_config.clone(),
+                    stream_config,
                     move |data: &mut [f32], _| {
                         audio_callback_f32(data, &r, &s);
                     },
@@ -272,7 +272,7 @@ impl AudioEngine {
                 let r = ring.clone();
                 let s = state.clone();
                 device.build_output_stream(
-                    stream_config.clone(),
+                    stream_config,
                     move |data: &mut [i16], _| {
                         let mut buf = vec![0.0f32; data.len()];
                         audio_callback_f32(&mut buf, &r, &s);
@@ -288,7 +288,7 @@ impl AudioEngine {
                 let r = ring.clone();
                 let s = state.clone();
                 device.build_output_stream(
-                    stream_config.clone(),
+                    stream_config,
                     move |data: &mut [u16], _| {
                         let mut buf = vec![0.0f32; data.len()];
                         audio_callback_f32(&mut buf, &r, &s);

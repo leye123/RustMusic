@@ -15,6 +15,7 @@ use super::metadata::{is_supported, read_metadata};
 /// 扫描进度快照，通过事件推送给前端
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct ScanProgress {
     pub scanned: u64,
     pub found: u64,
@@ -24,21 +25,6 @@ pub struct ScanProgress {
     pub current_path: String,
     pub finished: bool,
     pub cancelled: bool,
-}
-
-impl Default for ScanProgress {
-    fn default() -> Self {
-        Self {
-            scanned: 0,
-            found: 0,
-            added: 0,
-            updated: 0,
-            skipped: 0,
-            current_path: String::new(),
-            finished: false,
-            cancelled: false,
-        }
-    }
 }
 
 /// 扫描结果汇总

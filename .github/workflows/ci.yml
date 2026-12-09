@@ -49,7 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      # 不加 -D warnings：当前仍有 23 条既有 warning；clippy 默认 deny 的 lint（如 never_loop）仍会让构建失败。
+      # 不加 -D warnings：仍有 13 条需要人工判断的 warning（环形缓冲下标循环、PlayQueue::next 命名等）；
+      # clippy 默认 deny 的 lint（如 never_loop）仍会让构建失败。
       - run: cargo clippy --all-targets
         working-directory: src-tauri
       - run: cargo test

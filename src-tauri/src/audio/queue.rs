@@ -6,21 +6,17 @@ use crate::domain::song::Song;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum PlayMode {
     /// 顺序播放：播完列表停止
     Sequential,
     /// 列表循环：播完回到开头
+    #[default]
     ListLoop,
     /// 单曲循环
     SingleLoop,
     /// 随机播放
     Shuffle,
-}
-
-impl Default for PlayMode {
-    fn default() -> Self {
-        PlayMode::ListLoop
-    }
 }
 
 /// 播放队列：持有歌曲列表、当前索引与模式。
@@ -193,6 +189,12 @@ impl PlayQueue {
         } else {
             None
         }
+    }
+}
+
+impl Default for PlayQueue {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

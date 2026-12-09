@@ -48,6 +48,7 @@
 | 9 | P1 遗留项 | 云端去重保留可播放版本、歌词负缓存带 TTL、音频缓存先查缓存 + 有效性校验 + 2GB 上限 + 流式下载、关闭行为即时生效 | 5 |
 | 10 | 重活不阻塞 UI 线程 | `clear_cache` 与 `get_cover` 改 `async` + `spawn_blocking`；`RateLimiter` 休眠期间不持锁 | 2 |
 | 11 | 批量写入事务与机械清理 | 10 个批量写库函数/命令包进事务（先删后插不再留下空歌单/空收藏）；时长归一化收敛为 1 处；`read_metadata` 一次 stat | 3 |
+| 12 | clippy 机械清理 | 应用 13 处机器可修复的 warning（逐条复核语义等价），lib warning 23 → 10 | 0 |
 
 ### 2. 阶段 8 细节
 
@@ -152,10 +153,25 @@ Tauri 的同步命令跑在主线程，下面两个命令在主线程上做重 I
   收敛为 `domain::song::normalize_duration_secs` 并加边界测试；
 - P3-8：`library::metadata::read_metadata` 由两次 `std::fs::metadata` 改为一次 stat。
 
-### 6. 验证状态（如实说明）
+### 6. 阶段 12 细节（clippy 机械清理）
+
+用 `cargo clippy --fix --all-targets` 应用了 13 处机器可修复的 warning，逐条复核后确认全部语义等价：
+
+- `StreamConfig` 是 `Copy`，3 处 `.clone()` 去掉；
+- `PlayMode` / `ScanProgress` 的手写 `Default` 改为 `#[derive(Default)]`（`PlayMode` 用 `#[default]` 标在 `ListLoop` 上，默认值不变）；
+- `KugouAuth` / `CommunityAuth` / `KugouProvider` / `ProviderManager` / `PlayQueue` 补 `Default`（委托 `new()`）；
+- `find_array` 生命周期可省略；`io::Error::new(Other, ..)` 改 `io::Error::other`（MSRV 1.77.2 满足）；
+- `&[track.remote_id.clone()]` 改 `std::slice::from_ref`。
+
+lib warning 从 23 条降到 10 条（`--all-targets` 共 13 条）。剩余的需要人工判断，本轮没有动：
+环形缓冲的下标循环（核心音频路径）、`PlayQueue::next` 与 `Iterator::next` 同名（改名会影响调用方）、
+3 处复杂类型建议提取 type 别名、`&mut Vec` 改 `&mut [_]`、2 处测试里的常量断言。
+CI 里仍未启用 `-D warnings`。
+
+### 7. 验证状态（如实说明）
 
 - `cargo test`：178 项 lib + 2 项集成 + 3 项性能全部通过，0 失败（3 项 ignored 需要真实账号）；
-- `cargo clippy --all-targets`：通过（exit 0），仍有 23 条既有 warning，未启用 `-D warnings`；
+- `cargo clippy --all-targets`：通过（exit 0），仍有 10 条 lib warning（`--all-targets` 共 13 条），未启用 `-D warnings`；
 - `pnpm check`：0 error / 0 warning；`pnpm build`：通过；
 - 解码守卫的端到端测试做过回退验证：临时禁用预算 → 3 项失败；
   临时在 `Samples` 处清零累计计数 → `queue_of_only_bad_songs_stops_instead_of_looping_forever` 失败
@@ -171,7 +187,7 @@ Tauri 的同步命令跑在主线程，下面两个命令在主线程上做重 I
 - **未验证**：GUI 交互（开发环境无法启动窗口）；`.github/workflows/ci.yml` 没有在真实 Actions 环境跑过
   （仓库当前没有远程）；前端改动只经过 `pnpm check` + `pnpm build`，没有自动化测试与人工点击测试。
 
-### 7. 待决与遗留
+### 8. 待决与遗留
 
 **需要用户决策**
 
@@ -204,7 +220,7 @@ Tauri 的同步命令跑在主线程，下面两个命令在主线程上做重 I
 - 前端没有测试框架（未引入 vitest，遵守「不引入不必要依赖」），`formatDuration` 等纯函数无测试；
 - 项目基线不是 rustfmt 干净的（`cargo fmt --check` 约 395 处差异），本轮没有做全项目格式化，
   新增代码保持 fmt 干净；
-- `cargo clippy` 仍有 23 条既有 warning，未启用 `-D warnings`；
+- `cargo clippy` 仍有 10 条 lib warning（`--all-targets` 13 条），未启用 `-D warnings`；
 - 酷狗登录与音频 ID 解析仍走明文 HTTP（证书与主机名不匹配，改 https 会导致功能失效），
   已用白名单 + 护栏测试约束。
 

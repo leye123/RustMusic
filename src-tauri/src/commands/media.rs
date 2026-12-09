@@ -178,7 +178,7 @@ pub async fn get_current_cover(state: State<'_, AppState>) -> Result<Option<Stri
     // 历史数据可能没有封面：按 hash 向封面接口补一次，并写回数据库
     if cover_url.is_none() {
         let auth = state.providers.kugou_community_auth();
-        if let Ok(map) = auth.fetch_covers(&[track.remote_id.clone()]).await {
+        if let Ok(map) = auth.fetch_covers(std::slice::from_ref(&track.remote_id)).await {
             if let Some(url) = map.get(&track.remote_id) {
                 if let Ok(conn) = state.db.conn.lock() {
                     let _ = sync_repo::set_remote_cover(&conn, "kugou", &track.remote_id, url);

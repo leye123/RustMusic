@@ -41,7 +41,7 @@ pub fn save_pointer(base: &Path, target: &Path) -> std::io::Result<()> {
         "updated_at": crate::domain::song::now_secs(),
     });
     let text = serde_json::to_string_pretty(&value)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     // 先写临时文件再改名，避免断电留下半截指针
     let tmp = base.join(format!("{}.tmp", POINTER_FILE));
     std::fs::write(&tmp, text)?;

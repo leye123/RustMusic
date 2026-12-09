@@ -89,6 +89,12 @@ impl KugouProvider {
     }
 }
 
+impl Default for KugouProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[async_trait]
 impl MusicProvider for KugouProvider {
     fn provider_id(&self) -> &'static str {

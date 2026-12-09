@@ -85,6 +85,12 @@ impl KugouAuth {
     }
 }
 
+impl Default for KugouAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

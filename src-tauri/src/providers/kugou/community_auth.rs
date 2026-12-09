@@ -1377,6 +1377,12 @@ impl CommunityAuth {
     }
 }
 
+impl Default for CommunityAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
