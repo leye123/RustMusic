@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Play, Heart, Cloud, ListMusic, Library, ArrowRight, Sparkles } from '@lucide/svelte';
+  import { Play, Heart, ListMusic, ArrowRight, Sparkles } from '@lucide/svelte';
   import MediaTile from '../components/music/MediaTile.svelte';
   import { playerApi } from '../services/player';
   import { manageApi } from '../services/manage';
@@ -83,16 +83,6 @@
 </script>
 
 <div class="page">
-  <div class="page-head">
-    <div class="page-head-left">
-      <h2 class="page-title">首页</h2>
-      <p class="page-desc">最近听过什么、刚添加了什么，都在这里。</p>
-    </div>
-    <div class="page-actions">
-      <button class="btn" onclick={() => onnavigate('local')}><Library size={15} /> 本地音乐</button>
-      <button class="btn" onclick={() => onnavigate('kugou')}><Cloud size={15} /> 酷狗音乐</button>
-    </div>
-  </div>
 
   <!-- 快捷入口 -->
   <section class="quick">
@@ -205,32 +195,34 @@
 <style>
   .quick {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
   }
   .quick-card {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 14px;
+    gap: 14px;
+    padding: 16px;
     border: 1px solid var(--border-soft);
-    border-radius: var(--r-lg);
-    background: var(--panel-2);
+    border-radius: var(--r-xl);
+    background: linear-gradient(180deg, var(--panel-2) 0%, var(--panel) 100%);
     color: var(--text);
     text-align: left;
     cursor: pointer;
-    transition: background var(--t-base) var(--ease), border-color var(--t-base) var(--ease);
+    transition: transform var(--t-base) var(--ease), border-color var(--t-base) var(--ease),
+      box-shadow var(--t-base) var(--ease);
   }
   .quick-card:hover {
-    background: var(--panel-hover);
-    border-color: var(--border);
+    transform: translateY(-2px);
+    border-color: var(--accent);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.16);
   }
   .quick-icon {
     display: grid;
     place-items: center;
-    width: 34px;
-    height: 34px;
-    border-radius: var(--r-md);
+    width: 40px;
+    height: 40px;
+    border-radius: var(--r-lg);
     background: var(--accent-soft);
     color: var(--accent);
     flex-shrink: 0;
@@ -238,19 +230,24 @@
   .quick-text {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
     min-width: 0;
   }
   .quick-title {
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
   }
   .quick-sub {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-muted);
   }
   .quick-arrow {
     margin-left: auto;
     color: var(--text-faint);
+    transition: transform var(--t-base) var(--ease), color var(--t-base) var(--ease);
+  }
+  .quick-card:hover .quick-arrow {
+    color: var(--accent);
+    transform: translateX(3px);
   }
 </style>

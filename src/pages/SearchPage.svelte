@@ -156,17 +156,12 @@
 </script>
 
 <div class="page">
-  <div class="page-head">
-    <div class="page-head-left">
-      <h2 class="page-title">搜索结果</h2>
-      <p class="page-desc">
-        {#if query.trim()}
-          “{query.trim()}” · 本地 {localTotal} 首 · 酷狗 {cloudTracks.length} 首
-        {:else}
-          在顶部搜索框输入歌曲、歌手或专辑
-        {/if}
-      </p>
-    </div>
+  <div class="page-info">
+    {#if query.trim()}
+      “{query.trim()}” · 本地 {localTotal} 首 · 酷狗 {cloudTracks.length} 首
+    {:else}
+      在顶部搜索框输入歌曲、歌手或专辑
+    {/if}
   </div>
 
   {#if !query.trim()}

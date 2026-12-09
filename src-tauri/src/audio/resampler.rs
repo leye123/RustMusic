@@ -261,7 +261,11 @@ impl Resampler {
         if n_frames == 0 {
             return 0.0;
         }
-        let f = if f as usize >= n_frames { n_frames - 1 } else { f as usize };
+        let f = if f as usize >= n_frames {
+            n_frames - 1
+        } else {
+            f as usize
+        };
         self.buf[f * self.src_ch + c] as f64
     }
 
@@ -329,8 +333,7 @@ impl Resampler {
                         for (c, v) in vals.iter_mut().enumerate() {
                             let mut acc = 0.0f64;
                             for t in 0..FIR_TAPS {
-                                let coef =
-                                    (1.0 - w) * row0[t] as f64 + w * row1[t] as f64;
+                                let coef = (1.0 - w) * row0[t] as f64 + w * row1[t] as f64;
                                 acc += self.buf[off + t * src_ch + c] as f64 * coef;
                             }
                             *v = acc;
@@ -353,8 +356,7 @@ impl Resampler {
                                 if f >= n_frames {
                                     continue;
                                 }
-                                let coef =
-                                    (1.0 - w) * row0[t] as f64 + w * row1[t] as f64;
+                                let coef = (1.0 - w) * row0[t] as f64 + w * row1[t] as f64;
                                 acc += self.buf[f * src_ch + c] as f64 * coef;
                             }
                             *v = acc;
@@ -435,7 +437,11 @@ mod tests {
                         cnt += 1;
                     }
                 }
-                out[i * dst_ch + dch] = if cnt > 0 { (acc / cnt as f64) as f32 } else { 0.0 };
+                out[i * dst_ch + dch] = if cnt > 0 {
+                    (acc / cnt as f64) as f32
+                } else {
+                    0.0
+                };
             }
         }
         out
@@ -597,7 +603,11 @@ mod tests {
                 "{}->{} 总帧数必须精确等于 round(源帧数*比率)",
                 src, dst
             );
-            assert_eq!(r.out_frames_emitted() as usize, total, "内部计数应与实际产出一致");
+            assert_eq!(
+                r.out_frames_emitted() as usize,
+                total,
+                "内部计数应与实际产出一致"
+            );
 
             // 旧实现必须可观测到漂移（方向取决于 packet 尺寸：1152 帧 @44.1k 为正，
             // @48k 为负），否则这条测试没有意义
@@ -607,10 +617,7 @@ mod tests {
             assert_ne!(
                 legacy as u128, ideal,
                 "{}->{} 旧实现应产生漂移（实际 {} vs 理想 {}）",
-                src,
-                dst,
-                legacy,
-                ideal
+                src, dst, legacy, ideal
             );
         }
     }
@@ -748,7 +755,11 @@ mod tests {
         r.flush(&mut second);
 
         let split = dropped.len();
-        assert_eq!(full.len(), split + second.len(), "总帧数不应因丢弃输出而改变");
+        assert_eq!(
+            full.len(),
+            split + second.len(),
+            "总帧数不应因丢弃输出而改变"
+        );
         assert_eq!(
             &full[split..],
             &second[..],
@@ -856,9 +867,7 @@ mod tests {
         let ideal = (2 * input.len() as u128 * dst as u128 + src as u128) / (2 * src as u128);
         assert_eq!(out.len() as u128, ideal, "输出帧数必须符合累计目标");
 
-        let alias_db = 20.0 * tone_amplitude(&out, 18000.0, dst as f64)
-            .max(1e-12)
-            .log10();
+        let alias_db = 20.0 * tone_amplitude(&out, 18000.0, dst as f64).max(1e-12).log10();
         assert!(
             alias_db < -40.0,
             "30kHz 的混叠分量应低于 -40 dB，实际 {:.1} dB",
@@ -867,9 +876,10 @@ mod tests {
 
         // 对照：旧的无状态线性插值几乎没有抗混叠
         let legacy = reference_resample_stateless(&input, src, dst, 1, 1);
-        let legacy_db = 20.0 * tone_amplitude(&legacy, 18000.0, dst as f64)
-            .max(1e-12)
-            .log10();
+        let legacy_db = 20.0
+            * tone_amplitude(&legacy, 18000.0, dst as f64)
+                .max(1e-12)
+                .log10();
         assert!(
             legacy_db > -10.0,
             "对照：旧实现应几乎没有抗混叠（实际 {:.1} dB）",
@@ -893,12 +903,8 @@ mod tests {
         let ideal = (2 * input.len() as u128 * dst as u128 + src as u128) / (2 * src as u128);
         assert_eq!(out.len() as u128, ideal, "输出帧数必须符合累计目标");
 
-        let tone_db = 20.0 * tone_amplitude(&out, 3000.0, dst as f64)
-            .max(1e-12)
-            .log10();
-        let image_db = 20.0 * tone_amplitude(&out, 5000.0, dst as f64)
-            .max(1e-12)
-            .log10();
+        let tone_db = 20.0 * tone_amplitude(&out, 3000.0, dst as f64).max(1e-12).log10();
+        let image_db = 20.0 * tone_amplitude(&out, 5000.0, dst as f64).max(1e-12).log10();
         assert!(
             (tone_db - 0.0).abs() < 0.5,
             "通带不应衰减，实际 {:.2} dB",

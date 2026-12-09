@@ -150,7 +150,7 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    height: 44px;
+    height: 40px;
     padding: 0 12px;
     border: none;
     border-radius: var(--r-md);

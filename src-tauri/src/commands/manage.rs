@@ -285,10 +285,13 @@ pub fn favorite_remote_ids(
 #[tauri::command]
 pub fn remove_favorites_batch(state: State<'_, AppState>, song_ids: Vec<i64>) -> Result<usize, String> {
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    // 批量取消必须原子：中途失败整体回滚，不留「只取消了一半」的状态
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut n = 0;
     for id in song_ids {
         n += playlist_repo::remove_favorite(&conn, id).map_err(|e| e.to_string())?;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(n)
 }
 

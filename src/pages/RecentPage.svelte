@@ -116,7 +116,6 @@
 <div class="page">
   <div class="page-head">
     <div class="page-head-left">
-      <h2 class="page-title">{kind === 'played' ? '最近播放' : '最近添加'}</h2>
       <p class="page-desc">
         {#if kind === 'played'}
           共 {songs.length} 首 · 播放满 5 秒才会记入历史
