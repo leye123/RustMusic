@@ -7,7 +7,7 @@
 //! - 图标由内置的 32x32 PNG 现场转成 HICON，不依赖网络/外部资源；
 //! - 资源管理器重启会重新发送 `TaskbarButtonCreated`，此时重建实例与按钮。
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager};
@@ -56,6 +56,13 @@ unsafe impl Sync for TaskbarState {}
 
 static STATE: Mutex<Option<TaskbarState>> = Mutex::new(None);
 static APP: Mutex<Option<AppHandle>> = Mutex::new(None);
+
+/// 本次 `init` 是否真正持有了 COM 引用（决定 shutdown 要不要配对 CoUninitialize）。
+///
+/// CoInitializeEx 返回 S_OK / S_FALSE 时都必须配对一次 CoUninitialize；
+/// 但返回 RPC_E_CHANGED_MODE（线程已按另一种模式初始化）时**绝不能**调用，
+/// 否则会错误地减掉别人（WebView2 / Tauri 自身）的引用计数。
+static COM_OWNED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 fn taskbar_created_msg() -> u32 {
@@ -81,8 +88,10 @@ pub fn init(app: &AppHandle) {
     };
 
     unsafe {
-        // UI 线程通常是 STA；重复初始化返回 S_FALSE 或 RPC_E_CHANGED_MODE，均可忽略
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // UI 线程通常是 STA；重复初始化返回 S_FALSE（仍需配对释放）或
+        // RPC_E_CHANGED_MODE（不能配对释放）。必须按返回值区分，不能一律忽略。
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        COM_OWNED.store(hr.is_ok(), Ordering::Relaxed);
         if !SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0).as_bool() {
             eprintln!("[taskbar] 子类化窗口失败，任务栏按钮可能不可用");
         }
@@ -295,8 +304,11 @@ pub fn shutdown() {
         }
     }
     unsafe {
-        // 与 init 中的 CoInitializeEx 成对
-        CoUninitialize();
+        // 只有本次 init 真正持有 COM 引用时才配对释放；
+        // RPC_E_CHANGED_MODE 时调用会破坏别人的引用计数。
+        if COM_OWNED.swap(false, Ordering::Relaxed) {
+            CoUninitialize();
+        }
     }
 }
 

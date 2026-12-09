@@ -296,6 +296,32 @@
   let queue = $state<Song[]>([]);
   let queueLoading = $state(false);
 
+  // 虚拟滚动：「播放全部」会把整库（可达 10000 首）塞进队列，
+  // 全量渲染会让面板卡死。固定行高 + 只渲染可见窗口。
+  const QUEUE_ROW_H = 40;
+  const QUEUE_OVERSCAN = 6;
+  let queueListEl: HTMLDivElement | null = $state(null);
+  let queueScrollTop = $state(0);
+  let queueViewportH = $state(480);
+
+  function onQueueScroll() {
+    if (!queueListEl) return;
+    queueScrollTop = queueListEl.scrollTop;
+    queueViewportH = queueListEl.clientHeight || 480;
+  }
+
+  const visibleQueue = $derived.by(() => {
+    if (queue.length === 0) return [] as { song: Song; i: number }[];
+    const first = Math.max(0, Math.floor(queueScrollTop / QUEUE_ROW_H) - QUEUE_OVERSCAN);
+    const last = Math.min(
+      queue.length,
+      Math.ceil((queueScrollTop + queueViewportH) / QUEUE_ROW_H) + QUEUE_OVERSCAN,
+    );
+    const out: { song: Song; i: number }[] = [];
+    for (let i = first; i < last; i++) out.push({ song: queue[i], i });
+    return out;
+  });
+
   async function refreshQueue() {
     queueLoading = true;
     try {
@@ -386,14 +412,20 @@
           <X size={15} />
         </button>
       </div>
-      <div class="queue-list" role="list">
+      <div class="queue-list" role="list" bind:this={queueListEl} onscroll={onQueueScroll}>
         {#if queueLoading && queue.length === 0}
           <div class="queue-empty"><Loader2 size={15} class="rm-spin" /> 加载中…</div>
         {:else if queue.length === 0}
           <div class="queue-empty">队列为空，先播放一首歌吧</div>
         {:else}
-          {#each queue as song, i (song.id + '-' + i)}
-            <div class="queue-item" class:active={song.id === ps.currentSongId} role="listitem">
+          <div class="queue-virtual" style="height:{queue.length * QUEUE_ROW_H}px">
+          {#each visibleQueue as { song, i } (song.id + '-' + i)}
+            <div
+              class="queue-item"
+              class:active={song.id === ps.currentSongId}
+              role="listitem"
+              style="top:{i * QUEUE_ROW_H}px"
+            >
               <button
                 class="q-play"
                 onclick={() => playQueueIndex(i)}
@@ -428,6 +460,7 @@
               </span>
             </div>
           {/each}
+          </div>
         {/if}
       </div>
     </div>
@@ -852,12 +885,19 @@
     font-size: 12px;
     color: var(--text-muted);
   }
+  .queue-virtual {
+    position: relative;
+  }
   .queue-item {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 40px;
     display: grid;
     grid-template-columns: minmax(0, 1fr) 56px;
     align-items: center;
     gap: 8px;
-    padding: 7px 8px;
+    padding: 0 8px;
     border-radius: var(--r-sm);
     font-size: 12px;
   }
