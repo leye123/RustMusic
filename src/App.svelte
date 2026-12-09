@@ -7,6 +7,7 @@
   import Sidebar from './components/layout/Sidebar.svelte';
   import TopBar from './components/layout/TopBar.svelte';
   import PlayerBar from './components/PlayerBar.svelte';
+  import SideQueue from './components/SideQueue.svelte';
   import LyricsPanel from './components/LyricsPanel.svelte';
 
   import Home from './pages/Home.svelte';
@@ -58,6 +59,8 @@
   let showNowPlaying = $state(false);
   let theme = $state<Theme>('dark');
   let sidebarCollapsed = $state(false);
+  /// 右侧常驻播放队列（参考图的主界面结构），默认开启，可关闭并持久化
+  let showSideQueue = $state(true);
   let appInfo = $state<AppInfo | null>(null);
 
   // 播放错误提示（如云端歌曲因版权限制被自动跳过）
@@ -98,6 +101,16 @@
     localStorage.setItem('rustmusic-sidebar-collapsed', sidebarCollapsed ? '1' : '0');
   }
 
+  function closeSideQueue() {
+    showSideQueue = false;
+    localStorage.setItem('rustmusic-side-queue', '0');
+  }
+
+  function toggleSideQueue() {
+    showSideQueue = !showSideQueue;
+    localStorage.setItem('rustmusic-side-queue', showSideQueue ? '1' : '0');
+  }
+
   // 主内容区的大面积氛围背景：跟随当前歌曲的专辑配色。
   // 没有在播歌曲时退回品牌紫的极淡氛围，避免整片死黑。
   const ambience = $derived(visualStore.backdrop ? visualStore.current : null);
@@ -114,6 +127,7 @@
     }
     document.documentElement.dataset.theme = theme;
     sidebarCollapsed = localStorage.getItem('rustmusic-sidebar-collapsed') === '1';
+    showSideQueue = localStorage.getItem('rustmusic-side-queue') !== '0';
 
     invoke<AppInfo>('get_app_info')
       .then((info) => (appInfo = info))
@@ -172,6 +186,8 @@
         onsearch={runSearch}
         {theme}
         ontoggleTheme={toggleTheme}
+        sideQueueOpen={showSideQueue}
+        ontoggleSideQueue={toggleSideQueue}
       />
 
       <div class="page-scroll" class:is-now-playing={showNowPlaying}>
@@ -205,6 +221,8 @@
         {/if}
       </div>
     </main>
+
+    <SideQueue open={showSideQueue} onclose={closeSideQueue} />
   </div>
 
   {#if playerError}

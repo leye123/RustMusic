@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Search, X, Sun, Moon } from '@lucide/svelte';
+  import { Search, X, Sun, Moon, ListMusic } from '@lucide/svelte';
 
   interface Props {
     title: string;
@@ -9,6 +9,9 @@
     theme?: 'light' | 'dark';
     ontoggleTheme?: () => void;
     showSearch?: boolean;
+    /// 右侧播放队列面板是否展开
+    sideQueueOpen?: boolean;
+    ontoggleSideQueue?: () => void;
   }
 
   let {
@@ -19,6 +22,8 @@
     theme = 'dark',
     ontoggleTheme,
     showSearch = true,
+    sideQueueOpen = false,
+    ontoggleSideQueue,
   }: Props = $props();
 
   let inputEl: HTMLInputElement | null = $state(null);
@@ -58,6 +63,18 @@
           </button>
         {/if}
       </form>
+    {/if}
+
+    {#if ontoggleSideQueue}
+      <button
+        class="icon-btn"
+        class:is-active={sideQueueOpen}
+        onclick={ontoggleSideQueue}
+        title={sideQueueOpen ? '收起播放队列' : '展开播放队列'}
+        aria-label={sideQueueOpen ? '收起播放队列' : '展开播放队列'}
+      >
+        <ListMusic size={17} />
+      </button>
     {/if}
 
     {#if ontoggleTheme}
