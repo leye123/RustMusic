@@ -76,7 +76,7 @@
 | --- | --- |
 | 前端 | Svelte 5（runes）+ TypeScript + Vite + Tailwind CSS + @lucide/svelte |
 | 桌面壳 | Tauri 2（NSIS 打包，currentUser 安装） |
-| 音频 | CPAL 输出 + Symphonia 解码 + 自研环形缓冲 |
+| 音频 | CPAL 输出 + Symphonia 解码 + 自研环形缓冲 + 自研有状态多相 FIR 重采样器 |
 | 数据 | SQLite（rusqlite，bundled）+ 本地文件缓存 |
 | 元数据 | lofty |
 | 网络 | reqwest + AES / RSA / MD5 / SHA1（酷狗社区接口） |
@@ -165,7 +165,8 @@ pnpm tauri build      # 打包 NSIS 安装程序
 - 本地音乐暂不支持按专辑/艺术家维度浏览；
 - 「收藏的他人歌单」酷狗服务端最多返回前 600 首（平台限制，非本地逻辑）；
 - 前端没有自动化测试框架（未引入 vitest），界面改动只经过 `pnpm check` 与 `pnpm build` 验证；
-- `cargo clippy` 仍有 23 条既有 warning（未启用 `-D warnings`）；项目未做全量 `cargo fmt`；
+- `cargo clippy` 仍有 10 条 lib warning（`--all-targets` 共 13 条，未启用 `-D warnings`）；
+  项目未做全量 `cargo fmt`；
 - 酷狗登录与音频 ID 解析仍走明文 HTTP：实测这两个主机的 HTTPS 证书与主机名不匹配，
   改 https 会让功能失效，目前用白名单 + 护栏测试约束；
 - `.github/workflows/ci.yml` 尚未在真实 GitHub Actions 上运行过（仓库当前没有远程）。

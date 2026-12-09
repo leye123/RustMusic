@@ -79,6 +79,35 @@ fn perf_ring_buffer_throughput() {
 }
 
 #[test]
+fn perf_resampler_throughput() {
+    // 重采样器吞吐：44.1kHz -> 48kHz 立体声（最常见的场景），多相 FIR 64 抽头。
+    // 阈值 20x 实时（现有环形缓冲阈值是 10x，重采样器在解码线程上跑，不在音频回调里）。
+    use rustmusic_lib::audio::resampler::Resampler;
+    let src = 44100u32;
+    let dst = 48000u32;
+    let mut r = Resampler::new(src, dst, 2, 2);
+    let pkt = vec![0.25f32; 1152 * 2];
+    let mut out = Vec::new();
+    let iterations = 300;
+    let start = Instant::now();
+    let mut total = 0usize;
+    for _ in 0..iterations {
+        out.clear();
+        r.process(&pkt, src, 2, &mut out);
+        total += out.len();
+    }
+    let elapsed = start.elapsed();
+    let per_sec = total as f64 / elapsed.as_secs_f64();
+    println!("[PERF] 重采样 44.1k->48k 立体声: {} 样本, 耗时 {:?}", total, elapsed);
+    println!(
+        "[PERF] 吞吐: {:.0} 样本/秒 ({:.1}x 实时@48kHz)",
+        per_sec,
+        per_sec / 48000.0
+    );
+    assert!(per_sec > 48000.0 * 20.0, "重采样吞吐应至少 20x 实时");
+}
+
+#[test]
 fn perf_scan_1000_files_fingerprint() {
     let db = Arc::new(test_db("scan"));
     let tmp = std::env::temp_dir().join(format!("rustmusic_perf_scan_{}", std::process::id()));
