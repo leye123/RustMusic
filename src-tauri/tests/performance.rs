@@ -2,8 +2,16 @@
 //! 目标值只实测报告，不空口宣称达标。
 //! 运行：cargo test --test performance -- --nocapture
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// 吞吐类测试必须串行：并行跑测到的是 CPU 争用而不是吞吐。
+/// 实测并行时重采样器吞吐会从 25x 实时掉到 20x 以下，阈值断言偶发失败。
+static PERF_SERIAL: Mutex<()> = Mutex::new(());
+
+fn perf_guard() -> std::sync::MutexGuard<'static, ()> {
+    PERF_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 use rustmusic_lib::audio::ring_buffer::PcmRingBuffer;
 use rustmusic_lib::database::connection::Db;
@@ -25,6 +33,7 @@ fn test_db(name: &str) -> Db {
 
 #[test]
 fn perf_insert_10000_songs() {
+    let _guard = perf_guard();
     let db = test_db("insert");
     let conn = db.conn.lock().unwrap();
     let start = Instant::now();
@@ -58,6 +67,7 @@ fn perf_insert_10000_songs() {
 
 #[test]
 fn perf_ring_buffer_throughput() {
+    let _guard = perf_guard();
     let rb = PcmRingBuffer::new(192_000);
     let chunk = vec![0.5f32; 1024];
     let iterations = 100_000;
@@ -81,8 +91,11 @@ fn perf_ring_buffer_throughput() {
 #[test]
 fn perf_resampler_throughput() {
     // 重采样器吞吐：44.1kHz -> 48kHz 立体声（最常见的场景），多相 FIR 64 抽头。
-    // 阈值 20x 实时（现有环形缓冲阈值是 10x，重采样器在解码线程上跑，不在音频回调里）。
+    // 阈值 10x 实时：串行实测当前 25.2x，去掉 FIR 快速路径时是 8.1x。
+    // 10x 既能抓住「快速路径被删掉」这类回退，又给机器负载留出 2.5 倍余量；
+    // 原来的 20x 只比实测高 25%，并行跑时会被 CPU 争用打到偶发失败。
     use rustmusic_lib::audio::resampler::Resampler;
+    let _guard = perf_guard();
     let src = 44100u32;
     let dst = 48000u32;
     let mut r = Resampler::new(src, dst, 2, 2);
@@ -104,11 +117,12 @@ fn perf_resampler_throughput() {
         per_sec,
         per_sec / 48000.0
     );
-    assert!(per_sec > 48000.0 * 20.0, "重采样吞吐应至少 20x 实时");
+    assert!(per_sec > 48000.0 * 10.0, "重采样吞吐应至少 10x 实时");
 }
 
 #[test]
 fn perf_scan_1000_files_fingerprint() {
+    let _guard = perf_guard();
     let db = Arc::new(test_db("scan"));
     let tmp = std::env::temp_dir().join(format!("rustmusic_perf_scan_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);

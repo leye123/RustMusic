@@ -656,6 +656,15 @@ fn control_loop(
                     state.position_ms.store(0, Ordering::Relaxed);
                     state.duration_ms.store(0, Ordering::Relaxed);
                     last_position_ms = 0;
+                    // 必须丢弃播放源：Stop 已经把进度与时长清零，
+                    // 解码器若留着，下一次 Play 命中 `source.is_some()` 分支
+                    // 只会把 playing 置 true——音频从歌曲中间继续，
+                    // 而进度从 0 开始、时长一直停在 0。
+                    // 与「顺序模式播完」的分支同理：丢弃后 Play 会重新打开当前曲。
+                    source = None;
+                    // 显式停止后的重新播放是一次全新尝试，不继承之前的失败历史
+                    consecutive_skips = 0;
+                    decode_failures = 0;
                 }
                 PlayerCommand::ReplaceQueue { songs, keep_current } => {
                     let current_id = if keep_current {
@@ -1263,6 +1272,36 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    /// 写一个「位置可辨识」的测试 WAV：第 i 帧的幅度是 i / 总帧数。
+    /// 用来断言重开解码器后音频确实从文件开头开始，而不是接着上次的位置继续。
+    fn write_test_wav_ramp(path: &std::path::Path, seconds: u32, sample_rate: u32) {
+        let bits = 16u16;
+        let channels = 1u16;
+        let total = sample_rate * seconds;
+        let data_len = total * (bits / 8) as u32 * channels as u32;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(
+            &(sample_rate * channels as u32 * (bits / 8) as u32).to_le_bytes(),
+        );
+        bytes.extend_from_slice(&(channels * (bits / 8)).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..total {
+            let v = (i as f64 / total as f64 * 32_000.0) as i16;
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
     fn song_for(path: &std::path::Path) -> Song {
         Song::new_local(
             "测试".into(),
@@ -1643,6 +1682,121 @@ mod tests {
         assert!(
             !h.state.playing.load(Ordering::Relaxed),
             "清空队列后应停止播放"
+        );
+
+        h.send(PlayerCommand::Shutdown);
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn stop_then_play_reopens_the_stream() {
+        // 回归：Stop 旧实现只停播、清缓冲、清零进度与时长，不丢弃解码器。
+        // 之后 Play 命中 `source.is_some()` 分支只把 playing 置 true：
+        // 音频从歌曲中间继续，而进度从 0 开始、时长一直停在 0。
+        let wav = std::env::temp_dir().join("rustmusic_engine_stop_play.wav");
+        write_test_wav_at(&wav, 1, 44100);
+        let h = spawn_loop();
+
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![song_for(&wav)],
+            start_index: 0,
+        });
+        h.send(PlayerCommand::Play);
+        assert!(
+            wait_until(
+                || {
+                    h.state.playing.load(Ordering::Relaxed)
+                        && h.state.duration_ms.load(Ordering::Relaxed) > 0
+                },
+                5_000,
+            ),
+            "PlayQueue + Play 之后应开始播放并写入时长"
+        );
+
+        h.send(PlayerCommand::Stop);
+        assert!(
+            wait_until(
+                || {
+                    !h.state.playing.load(Ordering::Relaxed)
+                        && h.state.position_ms.load(Ordering::Relaxed) == 0
+                        && h.state.duration_ms.load(Ordering::Relaxed) == 0
+                },
+                5_000,
+            ),
+            "Stop 后应停播且进度/时长归零"
+        );
+
+        h.send(PlayerCommand::Play);
+        assert!(
+            wait_until(|| h.state.playing.load(Ordering::Relaxed), 5_000),
+            "Stop 后再点播放应重新开始"
+        );
+        assert_eq!(
+            h.state.duration_ms.load(Ordering::Relaxed),
+            1_000,
+            "只有重新打开解码器才会恢复时长；旧实现会一直停在 0"
+        );
+
+        h.send(PlayerCommand::Shutdown);
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn stop_then_play_restarts_audio_from_the_beginning() {
+        // 行为级回归：先用 Seek 把解码器确定性地挪到 5 秒处，再 Stop、Play。
+        // 修复后 Play 会重开解码器，音频从文件开头开始（斜坡幅度接近 0）；
+        // 旧实现会从 5 秒处继续（幅度约 0.5）。用 Seek 而不是靠计时，
+        // 因此「停止时解码器停在哪里」是确定的，测试不会偶发通过。
+        let wav = std::env::temp_dir().join("rustmusic_engine_stop_restart.wav");
+        write_test_wav_ramp(&wav, 10, 44100);
+
+        // 缓冲要能装下整首歌的输出（10s @48kHz 立体声 = 960000 样本）：
+        // 没有消费者时缓冲一满，push_bounded 每包会空转 200ms，测试会被拖成几十秒。
+        let (h, ring) = spawn_loop_with_ring(1_000_000);
+
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![song_for(&wav)],
+            start_index: 0,
+        });
+        h.send(PlayerCommand::Play);
+        assert!(
+            wait_until(|| h.state.playing.load(Ordering::Relaxed), 5_000),
+            "应先开始播放"
+        );
+
+        h.send(PlayerCommand::Seek(5.0));
+        assert!(
+            wait_until(
+                || h.state.position_ms.load(Ordering::Relaxed) == 5_000,
+                10_000,
+            ),
+            "Seek 应把进度发布为 5000ms"
+        );
+
+        h.send(PlayerCommand::Stop);
+        assert!(
+            wait_until(|| !h.state.playing.load(Ordering::Relaxed), 5_000),
+            "Stop 后应停播"
+        );
+
+        h.send(PlayerCommand::Play);
+        assert!(
+            wait_until(|| h.state.playing.load(Ordering::Relaxed), 5_000),
+            "Stop 后再点播放应重新开始"
+        );
+
+        assert!(
+            wait_until(|| ring.available() >= 4_096, 10_000),
+            "重播后应有输出进入环形缓冲"
+        );
+        let mut head = vec![0.0f32; 4_096];
+        let n = ring.pop_into(&mut head);
+        assert!(n >= 2_048, "应能读出重播开头的一段输出，实际只读到 {}", n);
+        let mean = head[..n].iter().sum::<f32>() / n as f32;
+        assert!(
+            mean < 0.05,
+            "Stop 后重播必须从文件开头开始，实际开头平均幅度 {} 说明音频从中段继续",
+            mean
         );
 
         h.send(PlayerCommand::Shutdown);
