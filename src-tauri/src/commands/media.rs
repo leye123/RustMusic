@@ -114,7 +114,7 @@ pub async fn get_current_lyrics(state: State<'_, AppState>) -> Result<Lyrics, St
 /// 获取封面缓存路径（自动提取+缩放+缓存）。
 /// 返回 None 表示无内嵌封面，前端应使用默认封面。
 #[tauri::command]
-pub fn get_cover(state: State<'_, AppState>, song_id: i64) -> Result<Option<String>, String> {
+pub async fn get_cover(state: State<'_, AppState>, song_id: i64) -> Result<Option<String>, String> {
     let path: Option<String> = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
         // 单行查询。旧实现加载整库（最多 10000 行）再线性查找，
@@ -124,13 +124,19 @@ pub fn get_cover(state: State<'_, AppState>, song_id: i64) -> Result<Option<Stri
             .into_iter()
             .find_map(|s| s.local_path)
     };
-    match path {
-        Some(p) => Ok(state
-            .cover_cache
+    let Some(p) = path else {
+        return Ok(None);
+    };
+    // 提取 + 解码 + 缩放 + 写盘都是重活。同步命令跑在主线程，
+    // 列表页并发补齐封面时窗口会直接卡顿；挪到阻塞线程池。
+    let cache = state.cover_cache.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        cache
             .get_or_extract(song_id, Path::new(&p))
-            .map(|p| p.to_string_lossy().to_string())),
-        None => Ok(None),
-    }
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("提取封面失败：{}", e))
 }
 
 /// 当前播放歌曲的封面（本地从文件提取，云端下载并缓存）。

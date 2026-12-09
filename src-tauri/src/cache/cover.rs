@@ -7,6 +7,9 @@ use image::imageops::FilterType;
 use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
 
+/// 字段只有目录与三个上限，克隆成本可忽略；
+/// 供命令层把提取工作整体挪到阻塞线程池（`get_cover` 不再占用 UI 线程）。
+#[derive(Clone)]
 pub struct CoverCache {
     dir: PathBuf,
     /// 最大缓存文件数

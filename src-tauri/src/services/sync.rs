@@ -61,17 +61,58 @@ impl RateLimiter {
         }
     }
 
-    /// 节流：若距上次调用不足间隔则休眠补齐
+    /// 节流：若距上次调用不足间隔则休眠补齐。
+    ///
+    /// 休眠期间不持锁：旧实现拿着 `last` 的锁 sleep，任何并发调用都会被一起卡住。
+    /// 这里先在锁内把"下一次允许的时刻"占位（并发调用因此会各自排到更后面），
+    /// 释放锁之后再休眠。
     pub fn wait(&self) {
-        let mut guard = self.last.lock().unwrap();
         let now = std::time::Instant::now();
-        if let Some(last) = *guard {
-            let elapsed = now.duration_since(last);
-            if elapsed < self.min_interval {
-                std::thread::sleep(self.min_interval - elapsed);
-            }
+        let sleep_for = {
+            let mut guard = self.last.lock().unwrap();
+            let wait = guard
+                .map(|last| self.min_interval.saturating_sub(now.duration_since(last)))
+                .unwrap_or(Duration::ZERO);
+            *guard = Some(now + wait);
+            wait
+        };
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
         }
-        *guard = Some(std::time::Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod rate_limiter_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_enforces_min_interval() {
+        let limiter = RateLimiter::new(20); // 50ms 间隔
+        let start = std::time::Instant::now();
+        limiter.wait();
+        limiter.wait();
+        assert!(
+            start.elapsed() >= Duration::from_millis(50),
+            "两次调用之间应至少间隔 min_interval，实际 {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn rate_limiter_does_not_hold_lock_while_sleeping() {
+        // 回归：旧实现拿着锁 sleep，别的调用会被一起卡住。
+        let limiter = std::sync::Arc::new(RateLimiter::new(2)); // 500ms 间隔
+        // 先调用一次：否则首次调用不会休眠，测不到"休眠期间是否持锁"
+        limiter.wait();
+        let child = limiter.clone();
+        let handle = std::thread::spawn(move || child.wait());
+        // 等子线程进入 sleep
+        std::thread::sleep(Duration::from_millis(50));
+        // 旧实现这里要等 500ms 才拿得到锁
+        let got_lock = limiter.last.try_lock().is_ok();
+        handle.join().unwrap();
+        assert!(got_lock, "节流器休眠期间不应持有锁");
     }
 }
 

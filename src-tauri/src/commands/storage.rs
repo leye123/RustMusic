@@ -211,7 +211,7 @@ fn migrate_blocking(db: &Db, current: &Path, target: &Path) -> Result<(), String
 ///
 /// kind: covers / remote_audio / remote_covers / remote_lyrics / all
 #[tauri::command]
-pub fn clear_cache(app: AppHandle, kind: String) -> Result<u64, String> {
+pub async fn clear_cache(app: AppHandle, kind: String) -> Result<u64, String> {
     let base = app
         .path()
         .app_data_dir()
@@ -227,12 +227,18 @@ pub fn clear_cache(app: AppHandle, kind: String) -> Result<u64, String> {
         other => return Err(format!("未知的缓存类型：{}", other)),
     };
 
-    let mut freed = 0u64;
-    for name in targets {
-        let dir = data_dir.join(name);
-        freed += clear_dir(&dir);
-    }
-    Ok(freed)
+    // 删除 GB 级缓存是纯磁盘 I/O：同步命令跑在主线程，窗口会直接卡死；
+    // 放到阻塞线程池里做，UI 保持响应。
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut freed = 0u64;
+        for name in targets {
+            let dir = data_dir.join(name);
+            freed += clear_dir(&dir);
+        }
+        freed
+    })
+    .await
+    .map_err(|e| format!("清理缓存失败：{}", e))
 }
 
 /// 删除目录下的文件（保留目录本身）。占用中的文件删不掉就跳过。
