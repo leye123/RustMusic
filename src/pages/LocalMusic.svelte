@@ -58,9 +58,35 @@
     }
   }
 
-  /** 后台补齐当前页的封面缩略图（内嵌封面 / 同目录图片），最多 4 个并发 */
+  /**
+   * 后台补齐当前页的封面。
+   *
+   * 云端歌曲必须走 remoteCoverPaths（按 remote_id 取已缓存的云端封面）：
+   * getCover 只能从本地音频文件提取内嵌封面，对没有本地文件的云端歌曲恒返回空，
+   * 之前这里只调 getCover，导致本地音乐页里的云端歌曲全部显示占位图标。
+   */
   async function hydrateCovers(list: Song[]) {
-    const targets = list.filter((s) => !s.coverPath);
+    const remoteIds = Array.from(
+      new Set(
+        list
+          .filter((s) => !s.coverPath && s.sourceType === 'remote' && s.remoteId)
+          .map((s) => s.remoteId as string),
+      ),
+    );
+    if (remoteIds.length > 0) {
+      const map = await mediaApi
+        .remoteCoverPaths(remoteIds, true)
+        .catch(() => ({}) as Record<string, string>);
+      if (map && Object.keys(map).length > 0) {
+        songs = songs.map((s) => {
+          const path = s.remoteId ? map[s.remoteId] : undefined;
+          return path && !s.coverPath ? { ...s, coverPath: path } : s;
+        });
+      }
+    }
+
+    // 本地歌曲：从音频文件提取内嵌封面，最多 4 个并发
+    const targets = list.filter((s) => !s.coverPath && s.sourceType === 'local');
     if (targets.length === 0) return;
     let cursor = 0;
     const workers = Array.from({ length: 4 }, async () => {
