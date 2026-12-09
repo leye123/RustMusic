@@ -467,8 +467,13 @@
     height: min(680px, 100%);
     border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 22px;
-    background: rgba(15, 17, 22, 0.72);
-    backdrop-filter: blur(36px) saturate(1.1);
+    /*
+     * 这里**刻意不用 backdrop-filter**：卡片内部有每帧重绘的波形 canvas，
+     * 而 backdrop-filter 会让浏览器在内部内容变化时重新采集并模糊背后画面，
+     * 结果是整个播放页持续闪烁（实测反馈）。改用较实的半透明底 + 边框，
+     * 视觉上几乎无差别，但没有每帧重新合成的成本。
+     */
+    background: rgba(15, 17, 22, 0.94);
     box-shadow: 0 40px 100px rgba(0, 0, 0, 0.55);
     overflow: hidden;
   }

@@ -1268,6 +1268,66 @@ mod tests {
     }
 
     #[test]
+    fn audio_callback_writes_output_level_while_playing() {
+        // 回归：波形「随音乐跳动」依赖回调写入 RMS 电平。
+        // 没有这个写入，前端读到的永远是 0，柱子会一直是同样高度。
+        let ring = Arc::new(PcmRingBuffer::new(64));
+        let state = Arc::new(PlayerStateInner {
+            playing: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(100),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(1),
+            duration_ms: AtomicU64::new(0),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(0),
+            mode: AtomicU32::new(1),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0),
+            current_path: std::sync::Mutex::new(None),
+        });
+        ring.push(&[0.5f32; 32]);
+        let mut out = vec![0.0f32; 16];
+        audio_callback_f32(&mut out, &ring, &state);
+        let level = f32::from_bits(state.level.load(Ordering::Relaxed));
+        assert!(
+            (level - 0.5).abs() < 0.05,
+            "满幅 0.5 的方波电平应约为 0.5，实际 {}",
+            level
+        );
+    }
+
+    #[test]
+    fn paused_callback_zeroes_level() {
+        // 暂停时波形必须静止，否则前端会看到「没在播却还在跳」
+        let ring = Arc::new(PcmRingBuffer::new(64));
+        let state = Arc::new(PlayerStateInner {
+            playing: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(100),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(1),
+            duration_ms: AtomicU64::new(0),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(0),
+            mode: AtomicU32::new(1),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0.7f32.to_bits()),
+            current_path: std::sync::Mutex::new(None),
+        });
+        ring.push(&[0.5f32; 32]);
+        let mut out = vec![0.0f32; 16];
+        audio_callback_f32(&mut out, &ring, &state);
+        assert_eq!(
+            f32::from_bits(state.level.load(Ordering::Relaxed)),
+            0.0,
+            "暂停时必须把电平写回 0"
+        );
+    }
+
+    #[test]
     fn mode_roundtrip() {
         let s = PlayerStateInner {
             playing: AtomicBool::new(false),

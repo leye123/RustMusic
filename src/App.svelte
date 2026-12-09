@@ -280,7 +280,10 @@
       radial-gradient(46% 42% at 24% 18%, var(--amb-1, #6d6cf5) 0%, transparent 68%),
       radial-gradient(50% 46% at 78% 26%, var(--amb-2, #3a3f6b) 0%, transparent 66%),
       radial-gradient(60% 50% at 50% 96%, var(--amb-bg, #1a1e26) 0%, transparent 72%);
-    filter: blur(72px) saturate(1.15);
+    /*
+     * 刻意不加 filter: blur()：径向渐变本身已经是平滑过渡，模糊几乎看不出差别，
+     * 却要对一个超出容器 40% 的面积做实时模糊——纯开销。
+     */
     transition: background 800ms var(--ease), opacity 800ms var(--ease);
   }
   /* 没有在播歌曲时更淡，避免抢内容 */

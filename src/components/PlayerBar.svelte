@@ -722,12 +722,19 @@
     padding: 0 22px;
     background: var(--sidebar);
     border-top: 1px solid var(--border);
-    overflow: hidden;
+    /* 建立层叠上下文：向上展开的音量浮层/队列弹窗要压住内容区 */
+    z-index: 30;
+    /*
+     * 这里**不能**写 overflow: hidden：音量和队列都是向上展开的浮层，
+     * 一旦裁剪就会整个被砍掉（实测：调音量的面板被播放界面挡住）。
+     * 氛围层用 inset:0 定位，本来就不会溢出，不需要裁剪兜底。
+     */
   }
   /* 氛围层压在内容下面，内容用 z-index 抬起 */
   .ambience {
     position: absolute;
     inset: 0;
+    border-radius: 0;
     opacity: 0.62;
     transition: background 600ms var(--ease);
     pointer-events: none;
