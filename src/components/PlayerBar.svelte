@@ -10,6 +10,7 @@
   import { manageApi } from '../services/manage';
   import PlaylistPicker from './music/PlaylistPicker.svelte';
   import { playerStore } from '../stores/player.svelte';
+  import { visualStore } from '../stores/visual.svelte';
   import { formatDuration, type PlayMode, type Song } from '../types/music';
 
   interface Props {
@@ -390,11 +391,27 @@
     void ps.queueLen;
     if (showQueue) void refreshQueue();
   });
+
+  // 专辑氛围：底部播放器也要有（需求：播放详情页和底部播放器附近使用动态氛围背景）。
+  // 这样即使不打开播放详情页，也能直接看到切换歌曲带来的色彩变化。
+  $effect(() => {
+    void visualStore.load(ps.currentSongId ?? null);
+  });
+
+  const ambience = $derived(visualStore.current);
 </script>
 
 <svelte:window onkeydown={onWindowKey} />
 
 <footer class="player-bar">
+  <!-- 氛围层：颜色跟随当前专辑封面，纯装饰、不参与交互 -->
+  {#if ambience && visualStore.backdrop}
+    <div
+      class="ambience"
+      aria-hidden="true"
+      style="background: linear-gradient(90deg, {ambience.background} 0%, {ambience.secondary} 55%, {ambience.background} 100%)"
+    ></div>
+  {/if}
   {#if showQueue}
     <div class="queue-panel" role="dialog" aria-label="播放队列">
       <div class="queue-head">
@@ -647,6 +664,21 @@
     padding: 0 22px;
     background: var(--sidebar);
     border-top: 1px solid var(--border);
+    overflow: hidden;
+  }
+  /* 氛围层压在内容下面，内容用 z-index 抬起 */
+  .ambience {
+    position: absolute;
+    inset: 0;
+    opacity: 0.5;
+    transition: background 600ms var(--ease);
+    pointer-events: none;
+  }
+  .track,
+  .center,
+  .aux {
+    position: relative;
+    z-index: 1;
   }
 
   /* ---------- 左 ---------- */

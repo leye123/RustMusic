@@ -1,6 +1,7 @@
 //! 视觉体验命令：专辑氛围（配色 + 预处理模糊封面）。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use tauri::State;
@@ -15,6 +16,42 @@ fn cache() -> &'static Mutex<HashMap<String, AlbumVisual>> {
     VISUAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 解析歌曲的封面文件路径。
+///
+/// 优先用 `songs.cover_path`（本地歌曲、或已物化并写过封面的云端歌曲）。
+/// 云端歌曲该列一直是 NULL，权威来源是 `remote_tracks.cover_url` 加上
+/// 按 `md5(url)` 命名的缓存文件；少了这条回退，云端歌曲永远只能拿到兜底
+/// 配色，动态氛围背景看起来和没有一样。
+///
+/// 抽成独立函数是为了能被单测直接覆盖，不必启动 Tauri。
+fn resolve_cover_path(
+    conn: &rusqlite::Connection,
+    cover_dir: &Path,
+    song_id: i64,
+) -> Option<String> {
+    let song = crate::database::repositories::song_repo::get_by_ids(conn, &[song_id])
+        .ok()?
+        .into_iter()
+        .next()?;
+
+    if let Some(p) = song.cover_path {
+        return Some(p);
+    }
+
+    let rid = song.remote_id?;
+    let provider = song.provider_id.unwrap_or_else(|| "kugou".to_string());
+    let track = crate::database::repositories::sync_repo::find_remote_track(conn, &provider, &rid)
+        .ok()
+        .flatten()?;
+    let url = track.cover_url.filter(|u| !u.trim().is_empty())?;
+    let path = crate::providers::kugou::playback::cover_cache_path(cover_dir, &url);
+    if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
 /// 当前歌曲的专辑氛围：配色 + 预处理好的模糊封面。
 ///
 /// 提取配色与生成模糊图都是纯 CPU 计算，放在阻塞线程池里跑，不占 UI 主线程；
@@ -22,12 +59,10 @@ fn cache() -> &'static Mutex<HashMap<String, AlbumVisual>> {
 /// 封面缺失时返回兜底配色，前端不需要区分「没有封面」和「处理失败」。
 #[tauri::command]
 pub async fn get_album_visual(state: State<'_, AppState>, song_id: i64) -> Result<AlbumVisual, String> {
+    let cover_dir = state.data_dir.join("remote_covers");
     let cover = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        crate::database::repositories::song_repo::get_by_ids(&conn, &[song_id])
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find_map(|s| s.cover_path)
+        resolve_cover_path(&conn, &cover_dir, song_id)
     };
 
     let Some(path) = cover else {
@@ -41,9 +76,10 @@ pub async fn get_album_visual(state: State<'_, AppState>, song_id: i64) -> Resul
     }
 
     let p = path.clone();
-    let built = tauri::async_runtime::spawn_blocking(move || palette::build(std::path::Path::new(&p)))
-        .await
-        .map_err(|e| format!("处理封面失败：{}", e))?;
+    let built =
+        tauri::async_runtime::spawn_blocking(move || palette::build(std::path::Path::new(&p)))
+            .await
+            .map_err(|e| format!("处理封面失败：{}", e))?;
 
     let visual = built.unwrap_or_else(|e| {
         eprintln!("[visual] 封面处理失败（{}）：{}", path, e);
@@ -54,4 +90,94 @@ pub async fn get_album_visual(state: State<'_, AppState>, song_id: i64) -> Resul
         guard.insert(path, visual.clone());
     }
     Ok(visual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::RemoteTrack;
+
+    fn remote_track(remote_id: &str, cover_url: Option<&str>) -> RemoteTrack {
+        RemoteTrack {
+            id: 0,
+            provider_id: "kugou".into(),
+            remote_id: remote_id.into(),
+            album_audio_id: None,
+            title: "测试歌曲".into(),
+            artist: "测试歌手".into(),
+            album: "测试专辑".into(),
+            duration: 200,
+            cover_url: cover_url.map(|s| s.to_string()),
+            external_url: None,
+            added_at: None,
+            synced_at: 0,
+        }
+    }
+
+    /// 回归：云端歌曲的 songs.cover_path 为 NULL，必须能通过
+    /// remote_id → remote_tracks.cover_url → md5(url) 缓存文件解析到封面。
+    /// 少了这条回退，动态氛围背景只会显示兜底色，用户看不到任何变化。
+    #[test]
+    fn cloud_song_cover_resolves_through_remote_cache() {
+        let db = crate::database::connection::Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("rm_visual_cover_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let url = "http://example.invalid/cover/test.jpg";
+        crate::database::repositories::sync_repo::upsert_remote_tracks(
+            &conn,
+            &[remote_track("RID1", Some(url))],
+        )
+        .unwrap();
+
+        let song_id = crate::database::repositories::song_repo::upsert_remote_song(
+            &conn, "kugou", "RID1", "测试歌曲", "测试歌手", "测试专辑", 200,
+        )
+        .unwrap();
+
+        // 缓存文件还没落盘：应返回 None（而不是瞎猜一个不存在的路径）
+        assert!(
+            resolve_cover_path(&conn, &dir, song_id).is_none(),
+            "缓存文件不存在时不应返回路径"
+        );
+
+        let expected = crate::providers::kugou::playback::cover_cache_path(&dir, url);
+        std::fs::write(&expected, b"fake-jpeg").unwrap();
+
+        let got = resolve_cover_path(&conn, &dir, song_id);
+        assert_eq!(
+            got.as_deref(),
+            Some(expected.to_string_lossy().as_ref()),
+            "云端歌曲必须能通过 remote_id 解析到缓存的封面文件"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// songs.cover_path 有值时直接用它，不走云端回退。
+    #[test]
+    fn local_song_cover_uses_cover_path_column() {
+        let db = crate::database::connection::Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let song = crate::domain::song::Song::new_local(
+            "本地".into(),
+            "歌手".into(),
+            "专辑".into(),
+            100,
+            "C:/music/a.flac".into(),
+            0,
+            0,
+        );
+        let id = crate::database::repositories::song_repo::upsert_local(&conn, &song).unwrap();
+        crate::database::repositories::song_repo::set_cover_path(&conn, id, "C:/covers/a.jpg")
+            .unwrap();
+
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            resolve_cover_path(&conn, &dir, id).as_deref(),
+            Some("C:/covers/a.jpg")
+        );
+    }
 }
