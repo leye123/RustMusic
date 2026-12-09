@@ -38,6 +38,8 @@ fn row_to_remote_track(r: &Row<'_>) -> rusqlite::Result<RemoteTrack> {
 
 /// 批量 upsert 远程歌曲（按 provider_id + remote_id 去重）。返回 (新增数, 更新数)
 pub fn upsert_remote_tracks(conn: &Connection, tracks: &[RemoteTrack]) -> rusqlite::Result<(u32, u32)> {
+    // 批量写入必须原子：中途失败整体回滚，不留"只同步了一半"的状态
+    let tx = conn.unchecked_transaction()?;
     let mut added = 0;
     let mut updated = 0;
     for t in tracks {
@@ -63,6 +65,7 @@ pub fn upsert_remote_tracks(conn: &Connection, tracks: &[RemoteTrack]) -> rusqli
         )?;
         if exists { updated += 1 } else { added += 1 }
     }
+    tx.commit()?;
     Ok((added, updated))
 }
 
@@ -89,6 +92,8 @@ pub fn list_remote_tracks(conn: &Connection, provider_id: &str) -> rusqlite::Res
 // ===== remote_playlists =====
 
 pub fn upsert_remote_playlists(conn: &Connection, lists: &[RemotePlaylist]) -> rusqlite::Result<(u32, u32)> {
+    // 批量写入必须原子：中途失败整体回滚，不留"只同步了一半"的歌单列表
+    let tx = conn.unchecked_transaction()?;
     let mut added = 0;
     let mut updated = 0;
     for p in lists {
@@ -109,6 +114,7 @@ pub fn upsert_remote_playlists(conn: &Connection, lists: &[RemotePlaylist]) -> r
         )?;
         if exists { updated += 1 } else { added += 1 }
     }
+    tx.commit()?;
     Ok((added, updated))
 }
 
@@ -182,6 +188,8 @@ pub fn list_playlist_tracks(
 /// 这里只补齐库里缺失的字段，已有值一律保留，也不刷新 `synced_at`
 /// （否则搜索来的曲目会伪装成"刚同步过"，骗过 `mark_tracks_deleted`）。
 pub fn upsert_search_results(conn: &Connection, tracks: &[RemoteTrack]) -> rusqlite::Result<u32> {
+    // 批量写入必须原子：搜索结果要么全部落库，要么一条都不写
+    let tx = conn.unchecked_transaction()?;
     let mut written = 0u32;
     for t in tracks {
         let n = conn.execute(
@@ -200,6 +208,7 @@ pub fn upsert_search_results(conn: &Connection, tracks: &[RemoteTrack]) -> rusql
         )?;
         written += n as u32;
     }
+    tx.commit()?;
     Ok(written)
 }
 
@@ -283,6 +292,8 @@ pub fn set_playlist_tracks(
     track_remote_ids: &[String],
     provider_id: &str,
 ) -> rusqlite::Result<()> {
+    // 先删后插必须原子：旧实现中途失败会把歌单映射清空，界面上整张歌单的歌曲直接消失
+    let tx = conn.unchecked_transaction()?;
     conn.execute("DELETE FROM remote_playlist_tracks WHERE playlist_id=?1", params![playlist_id])?;
     for (pos, rid) in track_remote_ids.iter().enumerate() {
         let track_id: Option<i64> = conn.query_row(
@@ -296,12 +307,15 @@ pub fn set_playlist_tracks(
             )?;
         }
     }
+    tx.commit()?;
     Ok(())
 }
 
 // ===== remote_favorites =====
 
 pub fn set_remote_favorites(conn: &Connection, provider_id: &str, track_remote_ids: &[String]) -> rusqlite::Result<()> {
+    // 先删后插必须原子：旧实现中途失败会把「我喜欢」清空，只能靠重新同步恢复
+    let tx = conn.unchecked_transaction()?;
     conn.execute("DELETE FROM remote_favorites WHERE provider_id=?1", params![provider_id])?;
     // 顺序按云端「我喜欢」列表的返回顺序落库，界面不再按同步时间乱序
     for (pos, rid) in track_remote_ids.iter().enumerate() {
@@ -316,6 +330,7 @@ pub fn set_remote_favorites(conn: &Connection, provider_id: &str, track_remote_i
             )?;
         }
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -497,6 +512,32 @@ mod tests {
             duration: 100, cover_url: None, external_url: None, added_at: Some(1),
             synced_at: now_secs(),
         }
+    }
+
+    #[test]
+    fn set_remote_favorites_rolls_back_when_insert_fails() {
+        // 回归：先删后插必须原子。旧实现逐条写入，中途失败会把「我喜欢」清空，
+        // 界面上收藏直接消失，只能靠重新同步恢复。
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        upsert_remote_tracks(&conn, &[track("1"), track("2")]).unwrap();
+        set_remote_favorites(&conn, "kugou", &["1".to_string(), "2".to_string()]).unwrap();
+        assert_eq!(list_remote_favorites(&conn, "kugou").unwrap().len(), 2);
+
+        // 注入失败：第 2 条（position >= 1）插入时中止
+        conn.execute_batch(
+            "CREATE TRIGGER inject_fail BEFORE INSERT ON remote_favorites
+             WHEN NEW.position >= 1
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        let r = set_remote_favorites(&conn, "kugou", &["1".to_string(), "2".to_string()]);
+        assert!(r.is_err(), "注入的失败应让整批写入失败");
+        assert_eq!(
+            list_remote_favorites(&conn, "kugou").unwrap().len(),
+            2,
+            "失败时 DELETE 也必须回滚，否则原有收藏会变成空列表"
+        );
     }
 
     #[test]

@@ -114,6 +114,8 @@ pub fn add_favorites_batch(
     song_ids: Vec<i64>,
 ) -> Result<BatchFavoriteResult, String> {
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    // 批量收藏必须原子：中途失败整体回滚，不留"只收藏了一半"的状态
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut out = BatchFavoriteResult::default();
     for id in song_ids {
         // 歌曲不存在（已被删除/扫库清理）时跳过，避免外键错误
@@ -133,6 +135,7 @@ pub fn add_favorites_batch(
         playlist_repo::add_favorite(&conn, id, source).map_err(|e| e.to_string())?;
         out.added += 1;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -198,6 +201,8 @@ pub fn favorite_remote_songs(
 ) -> Result<RemoteFavoriteResult, String> {
     let provider = provider_id.unwrap_or_else(|| "kugou".to_string());
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    // 批量物化 + 收藏必须原子：中途失败整体回滚
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut out = RemoteFavoriteResult::default();
     let map = sync_repo::find_remote_tracks(&conn, &provider, &remote_ids)
         .map_err(|e| e.to_string())?;
@@ -229,6 +234,7 @@ pub fn favorite_remote_songs(
             out.added += 1;
         }
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(out)
 }
 

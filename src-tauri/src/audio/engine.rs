@@ -560,12 +560,8 @@ fn control_loop(
                     state.position_ms.store(0, Ordering::Relaxed);
                     last_position_ms = 0;
                     if let Some(song) = queue.current_song() {
-                        let secs = if song.duration > 10_000 {
-                            song.duration / 1000
-                        } else {
-                            song.duration
-                        };
-                        state.duration_ms.store(secs as u64 * 1000, Ordering::Relaxed);
+                        let secs = crate::domain::song::normalize_duration_secs(song.duration as u64);
+                        state.duration_ms.store(secs * 1000, Ordering::Relaxed);
                         if let Ok(mut g) = meta.lock() {
                             g.0 = song.title.clone();
                             g.1 = song.artist.clone();
@@ -1030,8 +1026,8 @@ fn open_current(
     match StreamDecoder::open(std::path::Path::new(&path)) {
         Ok(dec) => {
             // 时长异常（比如被误写成毫秒）时归一化成秒，避免进度条爆表
-            let secs = if duration > 10_000 { duration / 1000 } else { duration };
-            state.duration_ms.store(secs as u64 * 1000, Ordering::Relaxed);
+            let secs = crate::domain::song::normalize_duration_secs(duration as u64);
+            state.duration_ms.store(secs * 1000, Ordering::Relaxed);
             if let Ok(mut g) = meta.lock() {
                 g.0 = title;
                 g.1 = artist;
@@ -1056,8 +1052,8 @@ fn update_meta(
     state: &PlayerStateInner,
 ) {
     if let Some(song) = queue.current_song() {
-        let secs = if song.duration > 10_000 { song.duration / 1000 } else { song.duration };
-        state.duration_ms.store(secs as u64 * 1000, Ordering::Relaxed);
+        let secs = crate::domain::song::normalize_duration_secs(song.duration as u64);
+        state.duration_ms.store(secs * 1000, Ordering::Relaxed);
         if let Ok(mut g) = meta.lock() {
             g.0 = song.title.clone();
             g.1 = song.artist.clone();

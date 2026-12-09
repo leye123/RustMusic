@@ -47,6 +47,7 @@
 | 8 | 解码守卫、封面缓存、CI | 见第 2 节 | 8 |
 | 9 | P1 遗留项 | 云端去重保留可播放版本、歌词负缓存带 TTL、音频缓存先查缓存 + 有效性校验 + 2GB 上限 + 流式下载、关闭行为即时生效 | 5 |
 | 10 | 重活不阻塞 UI 线程 | `clear_cache` 与 `get_cover` 改 `async` + `spawn_blocking`；`RateLimiter` 休眠期间不持锁 | 2 |
+| 11 | 批量写入事务与机械清理 | 10 个批量写库函数/命令包进事务（先删后插不再留下空歌单/空收藏）；时长归一化收敛为 1 处；`read_metadata` 一次 stat | 3 |
 
 ### 2. 阶段 8 细节
 
@@ -124,9 +125,36 @@ Tauri 的同步命令跑在主线程，下面两个命令在主线程上做重 I
 现在先在锁内占位「下一次允许的时刻」，释放锁之后再休眠。
 新增 2 个测试：最小间隔仍然生效、休眠期间不持锁。
 
-### 5. 验证状态（如实说明）
+### 5. 阶段 11 细节（批量写入事务与机械清理）
 
-- `cargo test`：175 项 lib + 2 项集成 + 3 项性能全部通过，0 失败（3 项 ignored 需要真实账号）；
+**批量写库全部包进事务**（此前项目里没有任何事务）
+
+| 位置 | 函数 | 失败时的旧后果 |
+| --- | --- | --- |
+| `sync_repo` | `set_playlist_tracks` | 先删后插，中途失败整张歌单的歌曲映射被清空 |
+| `sync_repo` | `set_remote_favorites` | 先删后插，中途失败「我喜欢」变成空列表 |
+| `sync_repo` | `upsert_remote_tracks` / `upsert_search_results` / `upsert_remote_playlists` | 只同步了一半 |
+| `playlist_repo` | `add_songs` / `remove_songs` | 歌单只加了一半 / 只删了一半 |
+| `playlist_repo` | `move_song` | 重写 position 中途失败，留下重复或跳号 |
+| `commands/manage.rs` | `add_favorites_batch` / `favorite_remote_songs` | 只收藏了一半 |
+
+实现用 `conn.unchecked_transaction()` + 显式 `commit()`：函数签名不变（仍接收 `&Connection`），
+中途任何 `?` 提前返回都会让事务在 Drop 时回滚。
+`add_remote_to_playlist` 故意不额外包事务——它调用的 `add_songs` 已经是事务，嵌套 `BEGIN` 会直接报错。
+
+新增 2 个回滚测试（用 SQLite 触发器在第 2 条插入时 `RAISE(ABORT)` 注入失败），
+断言失败后原有数据完好：
+`set_remote_favorites_rolls_back_when_insert_fails`、`add_songs_rolls_back_when_insert_fails`。
+
+**机械清理**
+
+- P3-6：时长归一化启发式（大于 10 000 视为毫秒）原先在 4 处重复实现，
+  收敛为 `domain::song::normalize_duration_secs` 并加边界测试；
+- P3-8：`library::metadata::read_metadata` 由两次 `std::fs::metadata` 改为一次 stat。
+
+### 6. 验证状态（如实说明）
+
+- `cargo test`：178 项 lib + 2 项集成 + 3 项性能全部通过，0 失败（3 项 ignored 需要真实账号）；
 - `cargo clippy --all-targets`：通过（exit 0），仍有 23 条既有 warning，未启用 `-D warnings`；
 - `pnpm check`：0 error / 0 warning；`pnpm build`：通过；
 - 解码守卫的端到端测试做过回退验证：临时禁用预算 → 3 项失败；
@@ -136,12 +164,14 @@ Tauri 的同步命令跑在主线程，下面两个命令在主线程上做重 I
   把缓存有效性判断改成「文件存在即有效」→ 2 项失败；恢复后全部通过；
 - 阶段 10 的限流器测试做过回退验证：换回持锁 sleep 的旧实现后
   `rate_limiter_does_not_hold_lock_while_sleeping` 失败；恢复后通过；
+- 阶段 11 的事务测试做过回退验证：去掉 `set_remote_favorites` 的事务后，
+  `set_remote_favorites_rolls_back_when_insert_fails` 以「失败时 DELETE 也必须回滚」失败；恢复后通过；
 - 环形缓冲吞吐实测 33,333,624 样本/秒 ≈ 694.5x 实时@48kHz（debug 构建，阈值 10x）。
   **改动前没有基线数据，因此只报告「仍在阈值内」，不声称性能提升**；
 - **未验证**：GUI 交互（开发环境无法启动窗口）；`.github/workflows/ci.yml` 没有在真实 Actions 环境跑过
   （仓库当前没有远程）；前端改动只经过 `pnpm check` + `pnpm build`，没有自动化测试与人工点击测试。
 
-### 6. 待决与遗留
+### 7. 待决与遗留
 
 **需要用户决策**
 
@@ -160,9 +190,11 @@ Tauri 的同步命令跑在主线程，下面两个命令在主线程上做重 I
 - P2-2 `play_song` / `play_all` 把整库塞进队列，队列面板无虚拟滚动；
 - P2-5 Seek 从 0 线性解码丢弃（阶段 8 只加了死循环预算，没有改性能）；
 - P2-6 重采样按 packet 独立、边界不连续：改成有状态重采样器属于核心音频架构改动，需要先出方案；
-- P2-9 批量操作无事务；P2-10 同步仍无整体超时（限流器持锁 sleep 已修）；
+- P2-10 同步仍无整体超时（限流器持锁 sleep 已修）；
   P2-12 `play_remote_song` / `play_remote_ids` 这两个 async 命令仍调用阻塞的 `send_audio_sync`——
   改成非阻塞会破坏「返回状态与已应用操作一致」的契约，需要先确认前端依赖后再动；
+- P3-7 `SUPPORTED_EXTENSIONS` 含 `ape`，但 symphonia 不支持 APE 解码：APE 文件会被扫描进库、
+  标签可读，但播放必然失败。从支持列表移除属于「删除功能」，需要批准；当前保持原样；
 - P2-15 `{#key currentPage}` 导致整页重挂载、P2-17 任务栏 `CoUninitialize` 可能不配对；
 - P3-2 / P3-3 / P3-4 / P3-5 / P3-6 / P3-7 / P3-8 / P3-12 / P3-15 代码质量与死代码项；
 - P0-3 的「硬编码密钥」属于逆向协议本身，不破坏兼容性的前提下无法修改。

@@ -380,7 +380,7 @@ fn map_track(v: &Value, provider_id: &str) -> Option<RemoteTrack> {
         .or_else(|| pick_i64(v, &["timelength", "Timelength"]).map(|ms| ms / 1000))
         .unwrap_or(0)
         .max(0);
-    let duration = if duration > 10_000 { duration / 1000 } else { duration } as u32;
+    let duration = crate::domain::song::normalize_duration_secs(duration as u64) as u32;
     // 封面：云端列表用小写字段，搜索接口用 PascalCase（Image/AlbumImage），
     // 且 URL 里带 {size} 占位符需要替换成具体尺寸。
     let cover = pick_str(

@@ -19,6 +19,18 @@ impl std::fmt::Display for SourceType {
     }
 }
 
+/// 把「可能是毫秒也可能是秒」的时长归一化成秒。
+///
+/// 历史数据与不同接口里两种口径混存（云端接口给毫秒、本地扫描给秒），
+/// 统一用启发式：大于 10 000 视为毫秒。这个判断原先在 4 处重复实现。
+pub fn normalize_duration_secs(raw: u64) -> u64 {
+    if raw > 10_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
 /// 统一歌曲领域模型。
 /// 注意：provider_id / remote_id 仅对远程歌曲有意义；
 /// 本地歌曲的 local_path 一定存在（真实文件路径）。
@@ -92,6 +104,15 @@ pub fn now_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duration_normalization_handles_seconds_and_milliseconds() {
+        use super::normalize_duration_secs;
+        assert_eq!(normalize_duration_secs(0), 0);
+        assert_eq!(normalize_duration_secs(269), 269, "秒保持不变");
+        assert_eq!(normalize_duration_secs(10_000), 10_000, "边界值视为秒");
+        assert_eq!(normalize_duration_secs(10_001), 10, "大于 10 000 视为毫秒");
+        assert_eq!(normalize_duration_secs(269_000), 269);
+    }
     use super::*;
 
     #[test]

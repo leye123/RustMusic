@@ -27,13 +27,18 @@ pub fn read_metadata(path: &Path) -> Result<Song, String> {
         .unwrap_or("未知歌曲")
         .to_string();
 
-    let mtime = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+    // 一次 stat 取齐 mtime 与 size（旧实现调用了两次 metadata，扫描时每个文件多一次系统调用）
+    let (mtime, size) = match std::fs::metadata(path) {
+        Ok(m) => (
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            m.len() as i64,
+        ),
+        Err(_) => (0, 0),
+    };
 
     // 用 Lofty 从路径探测并读取标签
     let tagged = Probe::open(path)

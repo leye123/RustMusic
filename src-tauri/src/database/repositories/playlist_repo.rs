@@ -73,6 +73,8 @@ pub fn list_playlists(conn: &Connection) -> rusqlite::Result<Vec<Playlist>> {
 
 /// 添加歌曲到歌单（去重，放到末尾）
 pub fn add_songs(conn: &Connection, playlist_id: i64, song_ids: &[i64]) -> rusqlite::Result<usize> {
+    // 批量入歌单必须原子：中途失败整体回滚，不留"只加了一半"的歌单
+    let tx = conn.unchecked_transaction()?;
     let mut count = 0;
     for &sid in song_ids {
         let pos: i64 = conn.query_row(
@@ -85,11 +87,14 @@ pub fn add_songs(conn: &Connection, playlist_id: i64, song_ids: &[i64]) -> rusql
         )?;
         count += changed;
     }
+    tx.commit()?;
     Ok(count)
 }
 
 /// 从歌单移除歌曲
 pub fn remove_songs(conn: &Connection, playlist_id: i64, song_ids: &[i64]) -> rusqlite::Result<usize> {
+    // 批量移除必须原子：中途失败整体回滚
+    let tx = conn.unchecked_transaction()?;
     let mut count = 0;
     for &sid in song_ids {
         count += conn.execute(
@@ -97,11 +102,14 @@ pub fn remove_songs(conn: &Connection, playlist_id: i64, song_ids: &[i64]) -> ru
             params![playlist_id, sid],
         )?;
     }
+    tx.commit()?;
     Ok(count)
 }
 
 /// 调整歌曲在歌单中的位置：移除后插入到目标位置，并重写全部 position 保证唯一连续
 pub fn move_song(conn: &Connection, playlist_id: i64, song_id: i64, new_position: i32) -> rusqlite::Result<()> {
+    // 重写全部 position 必须原子：中途失败会留下重复或跳号的 position
+    let tx = conn.unchecked_transaction()?;
     let mut ids: Vec<i64> = conn.prepare(
         "SELECT song_id FROM playlist_songs WHERE playlist_id = ?1 ORDER BY position ASC",
     )?
@@ -120,6 +128,7 @@ pub fn move_song(conn: &Connection, playlist_id: i64, song_id: i64, new_position
             )?;
         }
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -214,6 +223,29 @@ mod tests {
         assert_eq!(playlist_songs(&conn, pid).unwrap().len(), 1);
         delete_playlist(&conn, pid).unwrap();
         assert!(list_playlists(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn add_songs_rolls_back_when_insert_fails() {
+        // 回归：批量入歌单必须原子。旧实现逐条写入，中途失败会留下"只加了一半"的歌单。
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let s1 = add_song(&conn, "C:/a.mp3");
+        let s2 = add_song(&conn, "C:/b.mp3");
+        let pid = create_playlist(&conn, "我的歌单").unwrap();
+        // 注入失败：第 2 条（position >= 1）插入时中止
+        conn.execute_batch(
+            "CREATE TRIGGER inject_fail BEFORE INSERT ON playlist_songs
+             WHEN NEW.position >= 1
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        let r = add_songs(&conn, pid, &[s1, s2]);
+        assert!(r.is_err(), "注入的失败应让整批写入失败");
+        assert!(
+            playlist_songs(&conn, pid).unwrap().is_empty(),
+            "中途失败必须整体回滚，不能留下只加了一半的歌单"
+        );
     }
 
     #[test]
