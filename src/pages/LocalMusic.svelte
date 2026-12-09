@@ -230,6 +230,11 @@
 </script>
 
 <div class="local-music">
+  <!-- 顶部统计：顶栏已显示页面标题，这里只放动态数字 -->
+  <div class="page-info">
+    当前列表共 {total} 首 · {directories.length} 个音乐目录
+  </div>
+
   {#if errorMsg}
     <div class="error-banner">
       <span>{errorMsg}</span>

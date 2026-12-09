@@ -5,6 +5,7 @@
   import LoginPanel from '../components/LoginPanel.svelte';
   import SongList from '../components/music/SongList.svelte';
   import { playerApi } from '../services/player';
+  import { manageApi } from '../services/manage';
   import type { Song } from '../types/music';
   import { providerApi, type ProviderSummary, type AuthorizationStatus, type SyncReport, type RemoteTrack, type RemotePlaylist } from '../services/provider';
   import { CAPABILITY_LABELS, STATUS_LABELS, type CapabilityStatus } from '../types/provider';
@@ -289,6 +290,16 @@
         onplay={(song) => {
           const t = searchResults.find((r) => r.remoteId === song.remoteId);
           if (t) playResult(t);
+        }}
+        onfavorite={async (song) => {
+          // 搜索结果是云端曲目：收藏会把它物化进本地 songs 表再写 favorites，
+          // 不改动酷狗云端的「我喜欢」。
+          try {
+            const res = await manageApi.favoriteSongs([song]);
+            syncInfo = res.added > 0 ? `已收藏：${song.title}` : `已在收藏中：${song.title}`;
+          } catch (e) {
+            actionError = `收藏失败：${String(e)}`;
+          }
         }}
       />
     {/if}
