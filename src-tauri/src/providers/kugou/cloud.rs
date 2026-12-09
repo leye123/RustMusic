@@ -20,9 +20,9 @@ use crate::domain::{RemotePlaylist, RemoteTrack};
 use super::community_auth::CommunityAuth;
 use super::super::errors::{ProviderError, Result};
 
-const GATEWAY_HOST: &str = "https://gateway.kugou.com";
+pub(crate) const GATEWAY_HOST: &str = "https://gateway.kugou.com";
 /// 批量封面接口（一次最多 50 个 hash）
-const IMAGE_HOST: &str = "https://expendablekmr.kugou.com";
+pub(crate) const IMAGE_HOST: &str = "https://expendablekmr.kugou.com";
 const COVER_BATCH: usize = 50;
 const CLOUD_ROUTER: &str = "cloudlist.service.kugou.com";
 /// 歌单列表单页条数：酷狗实测支持到 100，用满可减少请求次数

@@ -21,9 +21,9 @@ use super::crypto;
 use super::super::errors::{ProviderError, Result};
 
 // 与 kugou_api Dart 源码一致：各登录端点使用不同的基础地址（严格对齐源码）。
-const LOGIN_HOST: &str = "http://login.user.kugou.com"; // sendCaptcha / refreshToken
-const LOGIN_SERVICE_HOST: &str = "https://loginserviceretry.kugou.com"; // byCaptcha (kLoginBaseUrl)
-const GATEWAY_HOST: &str = "https://gateway.kugou.com"; // byPassword (x-router 路由)
+pub(crate) const LOGIN_HOST: &str = "http://login.user.kugou.com"; // sendCaptcha / refreshToken
+pub(crate) const LOGIN_SERVICE_HOST: &str = "https://loginserviceretry.kugou.com"; // byCaptcha (kLoginBaseUrl)
+pub(crate) const GATEWAY_HOST: &str = "https://gateway.kugou.com"; // byPassword (x-router 路由)
 const DEFAULT_USER_AGENT: &str = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi";
 
 /// 一个已构建好的酷狗签名请求（query + headers），供各登录方法复用。

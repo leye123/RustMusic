@@ -39,14 +39,12 @@ impl KugouClient {
         &self.config
     }
 
-    /// 校验 URL 必须为 HTTPS（凭据与数据安全要求）
+    /// 校验 URL 的传输安全（凭据与数据安全要求）。
+    ///
+    /// 实际策略统一在 [`super::ensure_transport_security`]：
+    /// 除两个证书不可用的酷狗主机外，一律要求 HTTPS。
     pub fn validate_secure_url(url: &str) -> Result<()> {
-        if !url.starts_with("https://") {
-            return Err(ProviderError::Other(
-                "出于安全要求，仅允许 HTTPS 请求".into(),
-            ));
-        }
-        Ok(())
+        super::ensure_transport_security(url)
     }
 
     /// 检查响应体大小是否超过限额

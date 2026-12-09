@@ -22,7 +22,7 @@ use super::super::errors::{ProviderError, Result};
 use crate::domain::playback::looks_like_vip;
 use crate::domain::{BlockReason, PlaybackBlock};
 
-const GATEWAY_HOST: &str = "https://gateway.kugou.com";
+pub(crate) const GATEWAY_HOST: &str = "https://gateway.kugou.com";
 /// 标准音质优先（体积小、加载快），失败再尝试更高音质
 const URL_ROUTER: &str = "trackercdn.kugou.com";
 const PRIV_URL_ROUTER: &str = "tracker.kugou.com";
