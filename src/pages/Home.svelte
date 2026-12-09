@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import { Play, Heart, ListMusic, ArrowRight, Sparkles } from '@lucide/svelte';
   import MediaTile from '../components/music/MediaTile.svelte';
+  import CoverImage from '../components/music/CoverImage.svelte';
+  import { formatDuration } from '../types/music';
   import { playerApi } from '../services/player';
   import { manageApi } from '../services/manage';
   import { mediaApi } from '../services/media';
@@ -83,6 +85,19 @@
 </script>
 
 <div class="page">
+  <!-- 欢迎区域 -->
+  <section class="hero">
+    <div class="hero-text">
+      <h2 class="hero-title">欢迎回来</h2>
+      <p class="hero-sub">
+        {#if loading}
+          正在读取音乐库…
+        {:else}
+          最近播放 {recent.length} 首 · 最近添加 {added.length} 首 · 本地收藏 {favorites.length} 首
+        {/if}
+      </p>
+    </div>
+  </section>
 
   <!-- 快捷入口 -->
   <section class="quick">
@@ -159,33 +174,14 @@
         <button class="btn primary" onclick={() => onnavigate('local')}>去添加音乐目录</button>
       </div>
     {:else}
-      <div class="rail">
+      <div class="compact">
         {#each added as song (song.sourceType + '-' + (song.remoteId ?? song.id))}
-          <MediaTile {song} onplay={play} />
-        {/each}
-      </div>
-    {/if}
-  </section>
-
-  <!-- 我的收藏 -->
-  <section>
-    <div class="section-head">
-      <span class="section-title">我的收藏</span>
-      <div class="section-actions">
-        <button class="btn ghost sm" onclick={() => onnavigate('favorites')}>查看全部</button>
-      </div>
-    </div>
-    {#if loading}
-      <div class="loading-state">加载中…</div>
-    {:else if favorites.length === 0}
-      <div class="empty-state">
-        <span class="empty-title">还没有收藏</span>
-        <span class="empty-desc">在歌曲上右键或点收藏按钮，就会出现在这里。</span>
-      </div>
-    {:else}
-      <div class="rail">
-        {#each favorites as song (song.sourceType + '-' + (song.remoteId ?? song.id))}
-          <MediaTile {song} onplay={play} />
+          <button class="compact-row" onclick={() => play(song)} type="button">
+            <CoverImage path={song.coverPath} url={song.coverUrl} size={40} radius="var(--r-sm)" />
+            <span class="compact-title truncate">{song.title}</span>
+            <span class="compact-artist truncate">{song.artist || '未知艺术家'}</span>
+            <span class="compact-time t-num">{formatDuration(song.duration)}</span>
+          </button>
         {/each}
       </div>
     {/if}
@@ -249,5 +245,65 @@
   .quick-card:hover .quick-arrow {
     color: var(--accent);
     transform: translateX(3px);
+  }
+
+  .hero {
+    padding: var(--sp-5) var(--sp-6);
+    border-radius: var(--r-xl);
+    border: 1px solid var(--border-soft);
+    background: linear-gradient(135deg, var(--accent-soft), transparent 72%);
+  }
+  .hero-title {
+    margin: 0;
+    font-size: var(--fs-display);
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+  }
+  .hero-sub {
+    margin: var(--sp-2) 0 0;
+    font-size: var(--fs-caption);
+    color: var(--text-muted);
+  }
+
+  .compact {
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--r-lg);
+    border: 1px solid var(--border-soft);
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .compact-row {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 2fr) minmax(0, 1.2fr) 56px;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-2) var(--sp-3);
+    border: none;
+    border-bottom: 1px solid var(--border-soft);
+    background: transparent;
+    color: var(--text);
+    font-size: var(--fs-body);
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease);
+  }
+  .compact-row:last-child {
+    border-bottom: none;
+  }
+  .compact-row:hover {
+    background: var(--panel-hover);
+  }
+  .compact-title {
+    font-weight: 550;
+  }
+  .compact-artist,
+  .compact-time {
+    color: var(--text-muted);
+    font-size: var(--fs-caption);
+  }
+  .compact-time {
+    text-align: right;
   }
 </style>

@@ -6,14 +6,15 @@
    ========================================================================== */
 
 :root {
-  /* 表面（带透明度：Windows 11 云母透出，同时保证文字对比度） */
-  --bg: rgba(247, 248, 250, 0.88);
-  --sidebar: rgba(240, 241, 244, 0.8);
-  --panel: rgba(255, 255, 255, 0.86);
-  --panel-2: rgba(255, 255, 255, 0.7);
-  --panel-hover: rgba(236, 238, 243, 0.92);
-  --selected: rgba(231, 233, 245, 0.95);
-  --input-bg: rgba(255, 255, 255, 0.85);
+  /* 表面：全部不透明。窗口已关闭 transparent + 云母，
+     半透明背景会直接穿透到桌面，这里必须给实色。 */
+  --bg: #f6f7f9;
+  --sidebar: #eef0f3;
+  --panel: #ffffff;
+  --panel-2: #ffffff;
+  --panel-hover: #f1f3f6;
+  --selected: #e8eaf2;
+  --input-bg: #ffffff;
 
   /* 文字 */
   --text: #20232b;
@@ -21,8 +22,8 @@
   --text-faint: #98a0ae;
 
   /* 线条 */
-  --border: rgba(229, 231, 236, 0.95);
-  --border-soft: rgba(229, 231, 236, 0.6);
+  --border: #e2e5ea;
+  --border-soft: #eceef2;
 
   /* 强调色：只用于激活态 / 播放 / 进度 / 重要按钮 */
   --accent: #5b5bd6;
@@ -45,44 +46,66 @@
 
   /* 动效 */
   --t-fast: 120ms;
-  --t-base: 150ms;
-  --t-page: 180ms;
+  --t-base: 160ms;
+  --t-page: 200ms;
   --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
 
+  /* 间距 */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* 阴影：只用于浮层（菜单 / 面板 / 提示），卡片本身不加 */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.18);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.26);
+  --shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.36);
+
+  /* 字体层级 */
+  --fs-display: 26px;
+  --fs-title: 20px;
+  --fs-heading: 15px;
+  --fs-body: 13px;
+  --fs-caption: 12px;
+  --fs-micro: 11px;
+
   /* 结构尺寸 */
-  --sidebar-w: 220px;
-  --topbar-h: 64px;
-  --player-h: 96px;
+  --sidebar-w: 210px;
+  --topbar-h: 68px;
+  --player-h: 92px;
 
   /* 迷你播放器底色（浮在任务栏上，需要最稳的读数） */
-  --mini-bg: rgba(252, 253, 255, 0.97);
+  --mini-bg: #ffffff;
 }
 
 [data-theme='dark'] {
-  --bg: rgba(16, 18, 22, 0.86);
-  --sidebar: rgba(21, 24, 30, 0.74);
-  --panel: rgba(23, 26, 33, 0.78);
-  --panel-2: rgba(28, 32, 40, 0.72);
-  --panel-hover: rgba(32, 36, 45, 0.86);
-  --selected: rgba(36, 42, 56, 0.9);
-  --input-bg: rgba(13, 15, 19, 0.6);
+  --bg: #0f1115;
+  --sidebar: #14171d;
+  --panel: #1a1e26;
+  --panel-2: #1a1e26;
+  --panel-hover: #20252f;
+  --selected: #252a36;
+  --input-bg: #161a21;
 
-  --text: #f2f3f7;
-  --text-muted: #9aa2b1;
-  --text-faint: #697282;
+  --text: #eef0f5;
+  --text-muted: #a7afbd;
+  --text-faint: #6f7887;
 
-  --border: rgba(41, 46, 56, 0.9);
-  --border-soft: rgba(41, 46, 56, 0.55);
+  --border: #262b36;
+  --border-soft: #1f242e;
 
-  --accent: #8b8cf8;
-  --accent-hover: #a1a2ff;
-  --accent-soft: rgba(139, 140, 248, 0.12);
-  --accent-contrast: #14151b;
+  --accent: #6d6cf5;
+  --accent-hover: #8180ff;
+  --accent-soft: rgba(109, 108, 245, 0.14);
+  --accent-contrast: #ffffff;
 
   --danger: #f87171;
   --success: #4ade80;
 
-  --mini-bg: rgba(24, 27, 34, 0.97);
+  --mini-bg: #14171d;
 }
 
 * {
@@ -94,7 +117,7 @@ body,
 #app {
   height: 100%;
   margin: 0;
-  background: transparent;
+  background: var(--bg);
 }
 
 body {

@@ -111,6 +111,35 @@ impl StreamDecoder {
         }
     }
 
+    /// 跳转到指定时间（秒）。
+    ///
+    /// 用 Symphonia 的容器级 seek，而不是从文件头线性解码丢弃：后者在长歌曲上要
+    /// 解码几分钟音频（debug 实测约 25x 实时），是进度条松手后界面冻结的主要来源。
+    ///
+    /// seek 之后解码器内部状态失效，必须 `reset()`；`frames_decoded` 同步到目标位置，
+    /// 让进度计算继续以它为基准。
+    pub fn seek_to(&mut self, seconds: f64) -> Result<u64, String> {
+        use symphonia::core::formats::{SeekMode, SeekTo};
+        use symphonia::core::units::Time;
+
+        let target = seconds.max(0.0);
+        let time = Time::try_from_secs_f64(target)
+            .ok_or_else(|| format!("seek 目标时间无效: {}", target))?;
+        self.format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(self.track_id),
+                },
+            )
+            .map_err(|e| format!("seek 失败: {}", e))?;
+        self.decoder.reset();
+        let frames = (target * self.sample_rate.max(1) as f64) as u64;
+        self.frames_decoded = frames;
+        Ok(frames)
+    }
+
     /// 当前已解码时长（秒）
     pub fn decoded_seconds(&self) -> f64 {
         self.frames_decoded as f64 / self.sample_rate.max(1) as f64
@@ -168,6 +197,98 @@ mod tests {
             skips >= 1_000,
             "截断文件应产生大量连续 Skip（引擎预算就是为这种情况准备的），实际 {} 次",
             skips
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 写一个「位置可辨识」的 WAV：第 i 帧的幅度是 i / 总帧数。
+    fn write_ramp_wav(path: &Path, seconds: u32, sample_rate: u32) {
+        let total = sample_rate * seconds;
+        let data_len = total * 2;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVE");
+        b.extend_from_slice(b"fmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&sample_rate.to_le_bytes());
+        b.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..total {
+            let v = (i as f64 / total as f64 * 32_000.0) as i16;
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn seek_to_jumps_instead_of_decoding_from_the_start() {
+        // 回归：旧实现 seek 是「重新打开解码器 + 从文件头线性解码丢弃」，
+        // 长歌曲上要解码几分钟音频，进度条松手后界面直接冻结。
+        // 现在必须走容器级 seek：frames_decoded 直接落到目标位置，
+        // 并且后续解码拿到的样本确实来自目标位置（斜坡幅度约 0.5）。
+        let path = std::env::temp_dir().join("rustmusic_decoder_seek.wav");
+        write_ramp_wav(&path, 4, 8000);
+        let mut dec = StreamDecoder::open(&path).unwrap();
+
+        let frames = dec.seek_to(2.0).unwrap();
+        assert_eq!(frames, 16_000, "seek 到 2 秒应直接把帧计数落到 16000");
+
+        match dec.decode_next() {
+            DecodeOutcome::Samples(s) => {
+                assert!(!s.is_empty(), "seek 后应能继续解码");
+                let mean = s.iter().sum::<f32>() / s.len() as f32;
+                assert!(
+                    (0.45..0.56).contains(&mean),
+                    "seek 到 2 秒后应解码到中段样本（幅度约 0.5），实际均值 {}",
+                    mean
+                );
+            }
+            DecodeOutcome::EndOfStream => panic!("seek 到中段不应直接到达流末尾"),
+            DecodeOutcome::Skip => panic!("seek 后第一个 packet 不应解码失败"),
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn container_seek_is_far_faster_than_decoding_from_the_start() {
+        // 性能实测：容器级 seek vs 旧实现的「从头线性解码丢弃」。
+        // 这是进度条松手后界面冻结的量化依据。
+        let path = std::env::temp_dir().join("rustmusic_seek_perf.wav");
+        write_ramp_wav(&path, 60, 8000);
+
+        let mut fast = StreamDecoder::open(&path).unwrap();
+        let t0 = std::time::Instant::now();
+        fast.seek_to(50.0).unwrap();
+        let seek_elapsed = t0.elapsed();
+
+        let mut slow = StreamDecoder::open(&path).unwrap();
+        let t1 = std::time::Instant::now();
+        let target_frames = 50u64 * 8000;
+        let mut skip = 0u64;
+        while skip < target_frames {
+            match slow.decode_next() {
+                DecodeOutcome::Samples(s) => skip += (s.len() / slow.channels.max(1)) as u64,
+                DecodeOutcome::EndOfStream => break,
+                DecodeOutcome::Skip => {}
+            }
+        }
+        let linear_elapsed = t1.elapsed();
+
+        println!(
+            "[PERF] seek 到 50s：容器级 {:?}，线性解码 {:?}（加速 {:.1}x）",
+            seek_elapsed,
+            linear_elapsed,
+            linear_elapsed.as_secs_f64() / seek_elapsed.as_secs_f64().max(1e-9)
+        );
+        assert!(
+            seek_elapsed < linear_elapsed,
+            "容器级 seek 应快于线性解码丢弃"
         );
         std::fs::remove_file(&path).ok();
     }

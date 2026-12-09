@@ -88,8 +88,16 @@ pub fn previous(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerStat
 }
 
 #[tauri::command]
-pub fn seek(app: AppHandle, state: State<'_, AppState>, seconds: f64) -> Result<PlayerState, String> {
-    state.send_audio_sync(PlayerCommand::Seek(seconds))?;
+pub async fn seek(app: AppHandle, state: State<'_, AppState>, seconds: f64) -> Result<PlayerState, String> {
+    // seek 要等控制线程真正跳到位才回 ack；放在阻塞线程池里，不占主线程。
+    // 旧实现是同步命令 + 线性解码丢弃，松手后整个界面会冻结到 seek 完成。
+    let app_for_audio = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_audio.state::<AppState>();
+        st.send_audio_sync(PlayerCommand::Seek(seconds))
+    })
+    .await
+    .map_err(|e| format!("seek 下发失败：{}", e))??;
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)

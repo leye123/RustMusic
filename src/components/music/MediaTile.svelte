@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { Play, Music2 } from '@lucide/svelte';
+  import { Play } from '@lucide/svelte';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { mediaApi } from '../../services/media';
+  import CoverImage from './CoverImage.svelte';
   import type { Song } from '../../types/music';
 
   interface Props {
@@ -12,13 +13,6 @@
   let { song, onplay, caption = '' }: Props = $props();
 
   let fetched = $state<string | null>(null);
-  /// 记录加载失败的地址：同一地址不再重试，地址变化时自动恢复
-  let failedSrc = $state<string | null>(null);
-
-  // 优先级：后端补全的本地封面路径 > 云端直链 > 按需请求的本地封面
-  const src = $derived(
-    song.coverPath ? convertFileSrc(song.coverPath) : (song.coverUrl ?? fetched),
-  );
 
   $effect(() => {
     // 已有封面地址时不发请求；本地歌曲没有直链，按需取封面缓存（后端带缓存）
@@ -42,17 +36,7 @@
 
 <button class="tile" onclick={() => onplay?.(song)} title={song.title} type="button">
   <div class="art">
-    {#if src && failedSrc !== src}
-      <img
-        src={src}
-        alt=""
-        loading="lazy"
-        decoding="async"
-        onerror={() => (failedSrc = src)}
-      />
-    {:else}
-      <Music2 size={26} strokeWidth={1.4} />
-    {/if}
+    <CoverImage path={song.coverPath} url={song.coverUrl ?? fetched} size={0} radius="var(--r-lg)" />
     <span class="play-overlay"><Play size={16} fill="currentColor" /></span>
   </div>
   <div class="text">
@@ -73,26 +57,15 @@
     cursor: pointer;
     min-width: 0;
   }
+  /* 尺寸、背景与图片填充统一交给 CoverImage（size=0 填充父容器并锁定 1:1） */
   .art {
     position: relative;
-    width: 100%;
-    aspect-ratio: 1;
     border-radius: var(--r-lg);
     overflow: hidden;
-    display: grid;
-    place-items: center;
-    background: var(--panel-hover);
-    color: var(--text-faint);
     transition: transform var(--t-base) var(--ease);
   }
   .tile:hover .art {
     transform: translateY(-2px);
-  }
-  .art img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
   }
   .play-overlay {
     position: absolute;

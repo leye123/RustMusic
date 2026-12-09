@@ -13,17 +13,28 @@
   let { path = null, url = null, size = 42, radius = 'var(--r-xs)', alt = '' }: Props = $props();
 
   let failed = $state(false);
-  // 本地封面缓存文件走资源协议，云端封面直接用 CDN 直链
-  const src = $derived(url || (path ? convertFileSrc(path) : null));
+  // 本地封面缓存优先（不依赖网络、已校验），云端 CDN 直链兜底
+  const src = $derived(path ? convertFileSrc(path) : (url ?? null));
 </script>
 
 <div
   class="cover"
-  style="width:{size}px;height:{size}px;border-radius:{radius}"
+  class:fill={size <= 0}
+  style={size > 0
+    ? `width:${size}px;height:${size}px;border-radius:${radius}`
+    : `border-radius:${radius}`}
 >
   {#if src && !failed}
     <img {src} {alt} loading="lazy" decoding="async" onerror={() => (failed = true)} />
   {:else}
-    <Music2 size={Math.round(size * 0.32)} strokeWidth={1.6} />
+    <Music2 size={Math.round((size > 0 ? size : 120) * 0.32)} strokeWidth={1.6} />
   {/if}
 </div>
+
+<style>
+  /* size <= 0 时填充父容器并锁定 1:1，避免各页面各写一套封面尺寸 */
+  .cover.fill {
+    width: 100%;
+    aspect-ratio: 1;
+  }
+</style>

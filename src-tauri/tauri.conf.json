@@ -20,13 +20,7 @@
         "resizable": true,
         "fullscreen": false,
         "center": true,
-        "transparent": true,
-        "windowEffects": {
-          "effects": [
-            "mica"
-          ],
-          "state": "followsWindowActiveState"
-        }
+        "transparent": false
       }
     ],
     "security": {

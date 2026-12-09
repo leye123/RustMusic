@@ -48,7 +48,14 @@
   let hoverSec = $state<number | null>(null);
   let hoverX = $state(0);
 
-  const positionSec = $derived(dragging ? dragSec : ps.positionMs / 1000);
+  // 松手后到后端真正跳到位之间，后端 250ms 事件推来的仍是旧位置；
+  // 没有这层预览保持，进度条会在 seek 完成前「回弹」。
+  let seekSeq = 0;
+  let pendingSeek = $state<number | null>(null);
+
+  const positionSec = $derived(
+    dragging ? dragSec : (pendingSeek ?? ps.positionMs / 1000),
+  );
   const progressPct = $derived(
     durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0,
   );
@@ -74,14 +81,28 @@
     if (dragging) dragSec = ratio * durationSec;
   }
 
+  /// 提交最终目标时间：只发一次 IPC；序号丢弃过期响应，失败时恢复真实播放位置
+  function commitSeek(target: number) {
+    const seq = ++seekSeq;
+    pendingSeek = target;
+    playerApi
+      .seek(target)
+      .then((s) => {
+        if (seq !== seekSeq) return;
+        pendingSeek = null;
+        playerStore.update(s);
+      })
+      .catch((err) => {
+        if (seq !== seekSeq) return;
+        pendingSeek = null;
+        console.error(err);
+      });
+  }
+
   function onBarUp(e: PointerEvent) {
     if (!dragging) return;
     dragging = false;
-    const target = ratioAt(e.clientX) * durationSec;
-    playerApi
-      .seek(target)
-      .then((s) => playerStore.update(s))
-      .catch(console.error);
+    commitSeek(ratioAt(e.clientX) * durationSec);
   }
 
   function onBarLeave() {
@@ -93,11 +114,9 @@
     const step = e.shiftKey ? 10 : 5;
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
-      const next = Math.min(
-        durationSec,
-        Math.max(0, positionSec + (e.key === 'ArrowRight' ? step : -step)),
+      commitSeek(
+        Math.min(durationSec, Math.max(0, positionSec + (e.key === 'ArrowRight' ? step : -step))),
       );
-      playerApi.seek(next).then((s) => playerStore.update(s)).catch(console.error);
     }
   }
 
@@ -511,7 +530,9 @@
             <div class="bar-hover" style="left:{hoverX}px"></div>
           {/if}
         </div>
-        {#if hoverSec !== null && !dragging}
+        {#if dragging}
+          <div class="bar-tip" style="left:{progressPct}%">{formatDuration(dragSec)}</div>
+        {:else if hoverSec !== null}
           <div class="bar-tip" style="left:{hoverX}px">{formatDuration(hoverSec)}</div>
         {/if}
       </div>
@@ -587,7 +608,7 @@
     flex-shrink: 0;
     height: var(--player-h);
     display: grid;
-    grid-template-columns: minmax(0, 3fr) minmax(0, 4fr) minmax(0, 3fr);
+    grid-template-columns: minmax(0, 28fr) minmax(0, 44fr) minmax(0, 28fr);
     align-items: center;
     gap: 20px;
     padding: 0 22px;

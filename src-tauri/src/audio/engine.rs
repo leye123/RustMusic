@@ -766,9 +766,28 @@ fn control_loop(
                     }
                 }
                 PlayerCommand::Seek(sec) => {
+                    let target_sec = sec.max(0.0);
+                    let offset_ms = (target_sec * 1000.0) as u64;
+                    // 快速路径：在现有播放源上做容器级 seek，不重开解码器、不线性解码丢弃。
+                    // 旧实现对长歌曲要解码几分钟音频，是「松手后界面冻结」的主要来源。
+                    let mut seeked = false;
+                    if let Some(src) = source.as_mut() {
+                        if src.decoder.seek_to(target_sec).is_ok() {
+                            // 位置变了：重采样器的相位与历史全部失效（reset 保留目标格式配置）
+                            src.resampler.reset();
+                            state.seek_offset_ms.store(offset_ms, Ordering::Relaxed);
+                            ring.clear();
+                            consecutive_skips = 0;
+                            decode_failures = 0;
+                            last_position_ms = offset_ms;
+                            state.position_ms.store(offset_ms, Ordering::Relaxed);
+                            seeked = true;
+                        }
+                    }
+                    // 回退路径：容器不支持 seek（或当前没有播放源）时重新打开解码器并线性解码丢弃
+                    if !seeked {
                     if let Some(path) = queue.current_song().and_then(|s| s.local_path.clone()) {
                         if let Ok(mut dec) = StreamDecoder::open(std::path::Path::new(&path)) {
-                            let target_sec = sec.max(0.0);
                             let target_frames = (target_sec * dec.sample_rate as f64) as u64;
                             let mut skip = 0u64;
                             let mut seek_skips = 0u32;
@@ -788,7 +807,6 @@ fn control_loop(
                             }
                             dec.frames_decoded = skip;
                             // 先设置偏移再清缓冲；二者都完成后统一更新权威 position_ms
-                            let offset_ms = (target_sec * 1000.0) as u64;
                             state.seek_offset_ms.store(offset_ms, Ordering::Relaxed);
                             ring.clear();
                             // 换了新解码器：计数从头开始（Seek 自身的丢弃循环已有 seek_skips 预算）
@@ -809,6 +827,7 @@ fn control_loop(
                             last_position_ms = offset_ms;
                             state.position_ms.store(offset_ms, Ordering::Relaxed);
                         }
+                    }
                     }
                 }
                 PlayerCommand::SetVolume(v) => {
