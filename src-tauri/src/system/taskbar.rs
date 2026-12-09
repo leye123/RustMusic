@@ -101,19 +101,23 @@ pub fn init(app: &AppHandle) {
     // 少数情况下消息早于子类化到达，这里再做一次一次性补偿（不是轮询）。
     if !rebuild(hwnd) {
         eprintln!("[taskbar] 任务栏暂不可用，等待 TaskbarButtonCreated 后重试");
+        // 窗口刚创建时任务栏按钮常常还没就绪：原先只隔 1.5 秒重试一次就放弃，
+        // 之后只能等资源管理器重启才有的 TaskbarButtonCreated。改成间隔递增重试。
         let retry_app = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            let app_for_ui = retry_app.clone();
-            let _ = retry_app.run_on_main_thread(move || {
-                if let Some(window) = app_for_ui.get_webview_window("main") {
-                    if let Ok(hwnd) = window.hwnd() {
-                        if rebuild(hwnd) {
-                            refresh_from_controller();
+            for delay_ms in [1500u64, 3000, 6000] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                let app_for_ui = retry_app.clone();
+                let _ = retry_app.run_on_main_thread(move || {
+                    if let Some(window) = app_for_ui.get_webview_window("main") {
+                        if let Ok(hwnd) = window.hwnd() {
+                            if rebuild(hwnd) {
+                                refresh_from_controller();
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
         });
     }
 }
@@ -169,13 +173,20 @@ fn rebuild(hwnd: HWND) -> bool {
             has_queue,
             added: false,
         };
-        let added = add_buttons(&state).is_ok();
+        // 失败原因必须留痕：原先用 .is_ok() 吞掉 HRESULT，只剩一句
+        // 「任务栏可能尚未就绪」，无从判断是窗口未显示、句柄无效还是任务栏真没就绪。
+        let added = match add_buttons(&state) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("[taskbar] ThumbBarAddButtons 失败: {}", e);
+                false
+            }
+        };
         state.added = added;
         if let Ok(mut slot) = STATE.lock() {
             *slot = Some(state);
         }
         if !added {
-            eprintln!("[taskbar] ThumbBarAddButtons 失败（任务栏可能尚未就绪）");
             return false;
         }
         true
