@@ -28,6 +28,81 @@
 
 ---
 
+## 优化轮次（基线 0.6.3 之后，尚未发布版本号）
+
+以「代码审查 → 分阶段修复」推进：全部改动叠在 0.6.3 之上，**没有新增依赖、
+没有数据库结构变更、没有删除任何已有功能**，每个阶段单独提交。
+
+### 1. 分阶段产出
+
+| 阶段 | 主题 | 关键改动 | 新增测试 |
+| --- | --- | --- | --- |
+| 1 | P0 数据安全 | 扫描清理只针对本次真正遍历过的根目录（`scanner.rs` 的 `scanned_roots` / `failed_dirs`）；删除 `migrations.rs` 中每次启动无条件删除云端歌曲本地收藏的语句；`list_local_paths_in_dirs` 改为分隔符边界 + `ESCAPE` | 6 |
+| 2 | P0 音频核心 | `ring_buffer.rs` 的 `pop_into` 改 `compare_exchange`、`clear()` 单步且不再把序号重置为 0；`resample` 修正单声道→立体声映射；`rebuild_shuffle` 改用 `SliceRandom` 的 Fisher-Yates（旧实现是固定排列，n ≤ 6 时等于没洗牌） | 7 |
+| 3 | P1 播放状态 | `queue_clear` 改发 `ReplaceQueue { songs: [], keep_current: false }`；`on_track_finished()` 返回 `None` 时丢弃 decoder（否则顺序播完点播放没反应）；新增 `stream_error_handler`，只有致命错误才停止播放（cpal 0.18 把欠载也走错误回调） | 2 |
+| 4 | P1 传输安全 | 实测 10 个酷狗主机：`login.user.kugou.com` 与 `kmr.service.kugou.com` 的 HTTPS 证书与主机名不匹配（`SEC_E_WRONG_PRINCIPAL`），其余 8 个有效；新增 `providers/kugou/mod.rs` 的 `PLAINTEXT_ALLOWED_HOSTS` + `ensure_transport_security(url)`，`client.rs::validate_secure_url` 委托给它 | 4 |
+| 5 | P2 性能 | `get_cover` 改单行查询；`PlayerState` 加 `PartialEq` + 状态事件差异检测（无变化不再 `run_on_main_thread`）；扫描进度 100ms 节流；队列恢复与云端入队改批量（`find_remote_tracks`、`get_by_ids` 按 500 分块并保留重复 id）；提取 `row_to_remote_track` 消除 6 处重复列映射 | 3 |
+| 6 | P1/P2 云端一致性 | 新增 `sync_repo::upsert_search_results`：只补齐缺失字段（`COALESCE`），不覆盖已有值、不刷新 `synced_at`，命中时撤销失效标记；`find_remote_track(s)` 不再过滤 `is_deleted`（该标记表示「已不在你的云端库中」，不是平台下架） | 2 |
+| 7 | 前端 UI/UX 与可访问性 | `index.html` 首屏前注入主题脚本，消除深色用户浅色闪烁；`SongList` 补全表格语义与 `aria-rowcount` / `aria-rowindex`；队列面板、收藏分组头、歌单条目、歌词行全部改为原生按钮（消除嵌套交互元素、补空格键）；进度条 `aria-valuetext`；静音按钮 `aria-label` 随状态变化；`KugouPage` 去掉指向不存在文档的链接 | 0（无前端测试框架） |
+| 8 | 解码守卫、封面缓存、CI | 见第 2 节 | 8 |
+
+### 2. 阶段 8 细节
+
+**解码「无进展」守卫（音频引擎核心）**
+
+实测缺陷：截断的 WAV 会让 `decode_next()` 先产出 4 次 `Samples`（共 3989 样本），
+之后纯 `Skip` 且永不返回 `EndOfStream`（5000 次调用中 4996 次 Skip）。
+旧实现里控制线程的 Skip 分支不休眠、直接回到循环顶部，后果是控制线程 100% 占满一个核、
+播放状态永远停在「播放中」、界面卡死且没有任何提示；
+Seek 的丢弃循环里更会永久占住控制线程，播放与所有命令全部失去响应。
+
+处理（`audio/engine.rs`）：
+
+- `MAX_CONSECUTIVE_DECODE_SKIPS = 10_000`：单首曲目的连续 Skip 预算，耗尽即判定解码失败；
+- `MAX_TOTAL_DECODE_FAILURES = 16`：累计失败上限按队列长度取（每首只试一次），但封顶 16——
+  实测截断文件每次 Skip 约 0.14ms（debug 构建），500 首全坏的队列会空转十几分钟，
+  界面一直停在「播放中」，等于换了一种形式的卡死；
+- 累计失败计数**不能**在 `Samples` 分支清零：坏歌重开时仍会先产出几个样本，清零就永远不触发；
+  只在 `EndOfStream`（曲目正常播完）或换解码器 / 换队列时清零；
+- 预算耗尽后通过 `error_cb` 通知 UI 并自动跳到下一首；连续失败达上限则停止播放；
+- Seek 的丢弃循环单独加 `seek_skips` 预算，超限 `break`。
+
+**封面缓存限额**（`cache/cover.rs::enforce_limits`）：旧实现统计总容量时没有过滤扩展名，
+缓存目录里的杂散文件会挤掉真正的封面；每删一个文件就重新 `read_dir` 是 O(n²)。
+改为只统计 / 删除 `.jpg`，一次遍历收集后按 mtime 淘汰。
+
+**CI**：新增 `.github/workflows/ci.yml`（Windows runner，与目标平台一致），
+依次执行 `pnpm check`、`pnpm build`、`cargo clippy --all-targets`、`cargo test`。
+后端任务会先构建前端——`tauri.conf.json` 的 `frontendDist` 是 `../dist`，
+`generate_context!` 在编译期嵌入该目录，缺少前端产物时 `cargo test` 会直接编译失败。
+
+### 3. 验证状态（如实说明）
+
+- `cargo test`：168 项 lib + 2 项集成 + 3 项性能全部通过，0 失败（3 项 ignored 需要真实账号）；
+- `cargo clippy --all-targets`：通过（exit 0），仍有 23 条既有 warning，未启用 `-D warnings`；
+- `pnpm check`：0 error / 0 warning；`pnpm build`：通过；
+- 解码守卫的端到端测试做过回退验证：临时禁用预算 → 3 项失败；
+  临时在 `Samples` 处清零累计计数 → `queue_of_only_bad_songs_stops_instead_of_looping_forever` 失败
+  （30 秒内不会停止）；恢复后全部通过；
+- 环形缓冲吞吐实测 33,333,624 样本/秒 ≈ 694.5x 实时@48kHz（debug 构建，阈值 10x）。
+  **改动前没有基线数据，因此只报告「仍在阈值内」，不声称性能提升**；
+- **未验证**：GUI 交互（开发环境无法启动窗口）；`.github/workflows/ci.yml` 没有在真实 Actions 环境跑过
+  （仓库当前没有远程）；前端改动只经过 `pnpm check` + `pnpm build`，没有自动化测试与人工点击测试。
+
+### 4. 待决与遗留
+
+- `tauri.conf.json` 的 `csp` 仍为 `null`：错误的 CSP 会让整个窗口空白，而当前环境无法启动 GUI 验证，
+  需要在真机确认后再启用；
+- `providers/kugou/community_auth.rs` 的社区登录默认值为 `AtomicBool::new(true)`，
+  与设置页文案「需显式启用」矛盾；改默认值会影响已登录用户，待决策；
+- 前端没有测试框架（未引入 vitest，遵守「不引入不必要依赖」），`formatDuration` 等纯函数无测试；
+- 项目基线不是 rustfmt 干净的（`cargo fmt --check` 约 395 处差异），本轮没有做全项目格式化，
+  新增代码保持 fmt 干净；
+- 酷狗登录与音频 ID 解析仍走明文 HTTP（证书与主机名不匹配，改 https 会导致功能失效），
+  已用白名单 + 护栏测试约束。
+
+---
+
 ## 2. 0.2.0：Windows 系统级迷你播放器
 
 ### 2.1 需求落地对照

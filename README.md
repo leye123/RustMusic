@@ -116,6 +116,10 @@ pnpm tauri build      # 打包 NSIS 安装程序
 
 产物：`src-tauri/target/release/bundle/nsis/RustMusic_0.6.3_x64-setup.exe`。
 
+持续集成：`.github/workflows/ci.yml` 在 Windows runner 上依次执行 `pnpm check`、`pnpm build`、
+`cargo clippy --all-targets` 与 `cargo test`（后端任务会先构建前端，因为 `generate_context!`
+在编译期嵌入 `../dist`）。该工作流尚未在真实 GitHub Actions 上运行过——仓库当前没有远程。
+
 ---
 
 ## 使用要点
@@ -159,7 +163,12 @@ pnpm tauri build      # 打包 NSIS 安装程序
   当前开发环境无法启动 GUI，因此未做人工点击测试；
 - 未实现 macOS / Linux 的系统媒体控制（Windows 专属代码已隔离，不影响其他平台编译）；
 - 本地音乐暂不支持按专辑/艺术家维度浏览；
-- 「收藏的他人歌单」酷狗服务端最多返回前 600 首（平台限制，非本地逻辑）。
+- 「收藏的他人歌单」酷狗服务端最多返回前 600 首（平台限制，非本地逻辑）；
+- 前端没有自动化测试框架（未引入 vitest），界面改动只经过 `pnpm check` 与 `pnpm build` 验证；
+- `cargo clippy` 仍有 23 条既有 warning（未启用 `-D warnings`）；项目未做全量 `cargo fmt`；
+- 酷狗登录与音频 ID 解析仍走明文 HTTP：实测这两个主机的 HTTPS 证书与主机名不匹配，
+  改 https 会让功能失效，目前用白名单 + 护栏测试约束；
+- `.github/workflows/ci.yml` 尚未在真实 GitHub Actions 上运行过（仓库当前没有远程）。
 
 ## 版本记录
 

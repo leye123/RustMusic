@@ -475,6 +475,35 @@ fn step_volume(current: u32, delta: i32) -> u32 {
     }
 }
 
+/// 连续解码跳过的预算。
+///
+/// `decode_next()` 在损坏文件上可能一直返回 `Skip`（`next_packet()` 反复报错且不前进），
+/// 而控制循环的 Skip 分支不休眠、直接回到顶部，不设上限就会 100% 占满一个核、
+/// 界面表现为"卡住不动"且没有任何提示；Seek 的丢弃循环里死循环更严重——
+/// 会永久占住控制线程，播放和所有命令全部失去响应。
+///
+/// 正常文件里的 Skip（其他轨道的 packet、偶发解码错误）远达不到这个数量。
+const MAX_CONSECUTIVE_DECODE_SKIPS: u32 = 10_000;
+
+/// 连续跳过是否已超出预算（抽成函数，便于单测阈值接线）
+fn decode_skip_budget_exhausted(consecutive: u32) -> bool {
+    consecutive >= MAX_CONSECUTIVE_DECODE_SKIPS
+}
+
+/// 累计"解码预算耗尽"的上限。
+///
+/// 播放模式是列表循环/单曲循环时 `on_track_finished()` 会回到同一首歌，
+/// 只靠连续 Skip 预算会在同一首坏歌上无限耗尽预算，所以必须再有一层累计上限。
+/// 上限按队列长度取（每首试一次），但封顶 `MAX_TOTAL_DECODE_FAILURES`：
+/// 实测截断文件上每次 Skip 约 0.14ms（debug 构建），一次预算约 1.4s，
+/// 500 首全坏的队列会空转十几分钟、界面一直停在"播放中"，等于换了一种形式的卡死。
+const MAX_TOTAL_DECODE_FAILURES: u32 = 16;
+
+/// 累计失败上限：队列长度，但不超过 `MAX_TOTAL_DECODE_FAILURES`，且至少为 1
+fn decode_failure_limit(queue_len: usize) -> u32 {
+    queue_len.clamp(1, MAX_TOTAL_DECODE_FAILURES as usize) as u32
+}
+
 /// 解码控制线程主循环（常驻，切歌只替换 decoder，不新建线程）
 fn control_loop(
     rx: Receiver<CommandEnvelope>,
@@ -490,6 +519,12 @@ fn control_loop(
     let mut target_ch = state.channels.load(Ordering::Relaxed) as usize;
     // 上一次写入的权威进度；暂停时不重算，故进度自然冻结
     let mut last_position_ms = 0u64;
+    // 连续 Skip 计数：解码出样本或到达流末尾即清零
+    let mut consecutive_skips = 0u32;
+    // 累计"解码预算耗尽"次数（连续坏歌计数）。
+    // 不能在解码出样本时清零：坏歌重开时仍会先产出几个样本，清零就永远不触发。
+    // 只有曲目正常播完（EndOfStream）或换解码器/换队列时才清零。
+    let mut decode_failures = 0u32;
 
     loop {
         // ---- 1. 排空所有待处理命令（保证暂停/切歌命令不被解码阻塞） ----
@@ -516,6 +551,9 @@ fn control_loop(
                 PlayerCommand::RestoreQueue { songs, start_index } => {
                     let start = start_index.min(songs.len().saturating_sub(1));
                     queue.set_songs(songs, Some(start));
+                    // 换了队列且解码器被丢弃：两个计数都必须从头开始
+                    consecutive_skips = 0;
+                    decode_failures = 0;
                     decoder = None;
                     ring.clear();
                     state.playing.store(false, Ordering::Relaxed);
@@ -537,6 +575,9 @@ fn control_loop(
                     }
                 }
                 PlayerCommand::PlayQueue { songs, start_index } => {
+                    // 换了队列且解码器重开：两个计数都必须从头开始
+                    consecutive_skips = 0;
+                    decode_failures = 0;
                     queue.set_songs(songs, Some(start_index));
                     decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
                     target_sr = state.sample_rate.load(Ordering::Relaxed);
@@ -582,6 +623,10 @@ fn control_loop(
                     let was_empty = queue.songs.is_empty();
                     let was_playing = state.playing.load(Ordering::Relaxed);
                     queue.set_songs(songs, Some(0));
+                    // 队列被整体替换：累计失败历史不再适用。
+                    // consecutive_skips 要到真正重开解码器时才清零——
+                    // 当前曲保留时解码器仍在跑，清零等于白送一次预算。
+                    decode_failures = 0;
 
                     let mut reopen = false;
                     if let Some(cid) = current_id {
@@ -601,6 +646,7 @@ fn control_loop(
                         g.2 = queue.songs.len();
                     }
                     if reopen && !queue.songs.is_empty() {
+                        consecutive_skips = 0;
                         decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
                         if decoder.is_some() {
                             state.playing.store(true, Ordering::Relaxed);
@@ -630,6 +676,9 @@ fn control_loop(
                 }
                 PlayerCommand::PlayIndex(idx) => {
                     if queue.select(idx).is_some() {
+                        // 用户显式选曲：换解码器，计数从头开始
+                        consecutive_skips = 0;
+                        decode_failures = 0;
                         decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
                         state.playing.store(true, Ordering::Relaxed);
                         last_position_ms = 0;
@@ -638,6 +687,8 @@ fn control_loop(
                 }
                 PlayerCommand::Next => {
                     if queue.next().is_some() {
+                        consecutive_skips = 0;
+                        decode_failures = 0;
                         decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
                         state.playing.store(true, Ordering::Relaxed);
                         last_position_ms = 0;
@@ -646,6 +697,8 @@ fn control_loop(
                 }
                 PlayerCommand::Previous => {
                     if queue.previous().is_some() {
+                        consecutive_skips = 0;
+                        decode_failures = 0;
                         decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
                         state.playing.store(true, Ordering::Relaxed);
                         last_position_ms = 0;
@@ -658,12 +711,19 @@ fn control_loop(
                             let target_sec = sec.max(0.0);
                             let target_frames = (target_sec * dec.sample_rate as f64) as u64;
                             let mut skip = 0u64;
+                            let mut seek_skips = 0u32;
                             // 解码丢弃到目标位置（本地文件，功能正确）
                             while skip < target_frames {
                                 match dec.decode_next() {
                                     DecodeOutcome::Samples(s) => skip += (s.len() / dec.channels.max(1)) as u64,
                                     DecodeOutcome::EndOfStream => break,
-                                    DecodeOutcome::Skip => {}
+                                    DecodeOutcome::Skip => {
+                                        // 这里死循环会永久占住控制线程，播放与所有命令全部卡死
+                                        seek_skips = seek_skips.saturating_add(1);
+                                        if decode_skip_budget_exhausted(seek_skips) {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             dec.frames_decoded = skip;
@@ -671,6 +731,9 @@ fn control_loop(
                             let offset_ms = (target_sec * 1000.0) as u64;
                             state.seek_offset_ms.store(offset_ms, Ordering::Relaxed);
                             ring.clear();
+                            // 换了新解码器：计数从头开始（Seek 自身的丢弃循环已有 seek_skips 预算）
+                            consecutive_skips = 0;
+                            decode_failures = 0;
                             decoder = Some(dec);
                             // 立即发布目标位置，外部单次读取即可拿到正确值（无回滚）
                             last_position_ms = offset_ms;
@@ -709,6 +772,9 @@ fn control_loop(
             if let Some(dec) = decoder.as_mut() {
                 match dec.decode_next() {
                     DecodeOutcome::Samples(mut samples) => {
+                        // 只清零"连续 Skip"：累计失败计数不能在这里清零，
+                        // 否则重开同一首坏歌时它产出的几个样本会把计数归零，守卫永远不触发。
+                        consecutive_skips = 0;
                         // 重采样到设备采样率（在解码线程完成，回调端不做）
                         if dec.sample_rate != target_sr || dec.channels != target_ch {
                             samples = resample(&samples, dec.sample_rate, target_sr, dec.channels, target_ch);
@@ -730,6 +796,10 @@ fn control_loop(
                         let _ = pos;
                     }
                     DecodeOutcome::EndOfStream => {
+                        consecutive_skips = 0;
+                        // 有曲目正常播完：累计失败计数从头开始，
+                        // 这样"坏歌夹在好歌之间"的列表循环可以一直跳过坏歌继续播。
+                        decode_failures = 0;
                         // 当前歌曲结束：按模式选择下一首
                         if let Some(next_idx) = queue.on_track_finished() {
                             decoder = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr);
@@ -749,7 +819,59 @@ fn control_loop(
                             last_position_ms = 0;
                         }
                     }
-                    DecodeOutcome::Skip => {}
+                    DecodeOutcome::Skip => {
+                        // 必须有预算：损坏文件上 next_packet() 会一直报错且不前进，
+                        // 旧实现这里什么都不做就回到循环顶部，控制线程 100% 占满一个核，
+                        // 界面表现为"卡住不动"且没有任何提示。
+                        consecutive_skips = consecutive_skips.saturating_add(1);
+                        if decode_skip_budget_exhausted(consecutive_skips) {
+                            consecutive_skips = 0;
+                            let title = queue
+                                .current_song()
+                                .map(|s| s.title.clone())
+                                .unwrap_or_else(|| "当前歌曲".to_string());
+                            // 每首歌只试一次：连续失败数（含本次）达到上限就停，
+                            // 否则会在坏歌之间无限循环。
+                            let limit = decode_failure_limit(queue.songs.len());
+                            let give_up = decode_failures + 1 >= limit;
+                            let msg = if give_up {
+                                format!(
+                                    "「{}」解码失败：已连续 {} 次解码失败，停止播放",
+                                    title,
+                                    decode_failures + 1
+                                )
+                            } else {
+                                format!("「{}」解码失败，已自动跳过", title)
+                            };
+                            eprintln!("[audio] {}", msg);
+                            if let Ok(slot) = error_cb.lock() {
+                                if let Some(cb) = slot.as_ref() {
+                                    cb(msg);
+                                }
+                            }
+                            let next = if give_up {
+                                None
+                            } else {
+                                decode_failures += 1;
+                                queue.on_track_finished()
+                            };
+                            if let Some(next_idx) = next {
+                                decoder = open_with_skip(
+                                    &mut queue, &ring, &state, &meta, &resolver, &error_cb, target_sr,
+                                );
+                                if next_idx < queue.songs.len() {
+                                    update_meta(&meta, &queue, &state);
+                                }
+                                last_position_ms = 0;
+                            } else {
+                                decoder = None;
+                                state.playing.store(false, Ordering::Relaxed);
+                                state.seek_offset_ms.store(0, Ordering::Relaxed);
+                                state.position_ms.store(0, Ordering::Relaxed);
+                                last_position_ms = 0;
+                            }
+                        }
+                    }
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1201,6 +1323,174 @@ mod tests {
             control_loop(rx, ring, loop_state, loop_meta, None, error_cb);
         });
         LoopHarness { tx, state, meta }
+    }
+
+    /// 带错误收集的 harness：用于验证"解码失败时必须通知 UI"
+    fn spawn_loop_with_errors() -> (LoopHarness, Arc<std::sync::Mutex<Vec<String>>>) {
+        let ring = Arc::new(PcmRingBuffer::new(1024));
+        let state = Arc::new(PlayerStateInner {
+            playing: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(80),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(2),
+            duration_ms: AtomicU64::new(0),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(0),
+            mode: AtomicU32::new(1),
+        });
+        let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
+        let errors: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = errors.clone();
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(Some(Box::new(move |msg: String| {
+                if let Ok(mut g) = sink.lock() {
+                    g.push(msg);
+                }
+            }))));
+        let (tx, rx) = mpsc::channel::<CommandEnvelope>();
+        let loop_state = state.clone();
+        let loop_meta = meta.clone();
+        std::thread::spawn(move || {
+            control_loop(rx, ring, loop_state, loop_meta, None, error_cb);
+        });
+        (LoopHarness { tx, state, meta }, errors)
+    }
+
+    #[test]
+    fn truncated_file_is_skipped_instead_of_spinning_forever() {
+        // 回归：截断的本地文件会让 decode_next() 持续返回 Skip。
+        // 没有预算时控制线程 100% 占满一个核、播放状态永远停在"播放中"，
+        // 界面表现为卡死且没有任何提示。这里验证预算耗尽后能停下来并通知 UI。
+        let path = std::env::temp_dir().join("rustmusic_engine_truncated.wav");
+        write_test_wav(&path, 1);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+
+        let (h, errors) = spawn_loop_with_errors();
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![song_for(&path)],
+            start_index: 0,
+        });
+        h.send(PlayerCommand::Play);
+
+        // playing 初始就是 false：必须先等它变 true，否则 wait_until(!playing) 会立刻返回
+        let started = wait_until(|| h.state.playing.load(Ordering::Relaxed), 5_000);
+        assert!(started, "播放应先开始");
+
+        let stopped = wait_until(|| !h.state.playing.load(Ordering::Relaxed), 20_000);
+        assert!(stopped, "预算耗尽后必须停止播放，而不是无限空转");
+
+        let msgs = errors.lock().unwrap().clone();
+        assert!(
+            msgs.iter().any(|m| m.contains("解码失败")),
+            "应通过 error_cb 通知 UI，实际收到: {:?}",
+            msgs
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bad_song_between_good_songs_is_skipped_not_fatal() {
+        // 回归：队列里夹着坏歌时必须跳过它继续播，而不是整队放弃。
+        // 这条同时守住两个边界：累计失败计数不能因为坏歌重开时产出的几个样本而清零，
+        // 以及好歌正常播完（EndOfStream）必须把计数清零——否则坏歌只能被跳过有限次。
+        let bad = std::env::temp_dir().join("rustmusic_engine_queue_bad.wav");
+        let good = std::env::temp_dir().join("rustmusic_engine_queue_good.wav");
+        write_test_wav(&bad, 1);
+        write_test_wav(&good, 1);
+        let bytes = std::fs::read(&bad).unwrap();
+        std::fs::write(&bad, &bytes[..bytes.len() / 2]).unwrap();
+
+        let bad_song = song_for(&bad);
+        let mut good_song = song_for(&good);
+        good_song.title = "好歌".into();
+
+        let (h, errors) = spawn_loop_with_errors();
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![bad_song, good_song],
+            start_index: 0,
+        });
+
+        let reached_good = wait_until(
+            || h.meta.lock().map(|g| g.0 == "好歌").unwrap_or(false),
+            20_000,
+        );
+        assert!(reached_good, "坏歌应被跳过并继续播放下一首");
+        assert!(
+            h.state.playing.load(Ordering::Relaxed),
+            "跳过坏歌后应继续播放，而不是停止"
+        );
+        let msgs = errors.lock().unwrap().clone();
+        assert!(
+            msgs.iter().any(|m| m.contains("解码失败")),
+            "应通知 UI 跳过了坏歌，实际收到: {:?}",
+            msgs
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("停止播放")),
+            "队列里还有好歌时不能整队放弃，实际收到: {:?}",
+            msgs
+        );
+        std::fs::remove_file(&bad).ok();
+        std::fs::remove_file(&good).ok();
+    }
+
+    #[test]
+    fn queue_of_only_bad_songs_stops_instead_of_looping_forever() {
+        // 回归：整张队列都解不开时必须停下来。
+        // 累计失败计数不能在"解码出样本"时清零：每首坏歌重开时仍会先产出几个样本，
+        // 一旦清零，两首全坏的队列会在这两首之间无限循环，界面永远停在"播放中"。
+        // （单首队列测不出这条：limit 为 1 时无论计数如何都会在首次耗尽时放弃。）
+        let bad_a = std::env::temp_dir().join("rustmusic_engine_allbad_a.wav");
+        let bad_b = std::env::temp_dir().join("rustmusic_engine_allbad_b.wav");
+        for p in [&bad_a, &bad_b] {
+            write_test_wav(p, 1);
+            let bytes = std::fs::read(p).unwrap();
+            std::fs::write(p, &bytes[..bytes.len() / 2]).unwrap();
+        }
+
+        let (h, errors) = spawn_loop_with_errors();
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![song_for(&bad_a), song_for(&bad_b)],
+            start_index: 0,
+        });
+
+        let started = wait_until(|| h.state.playing.load(Ordering::Relaxed), 5_000);
+        assert!(started, "播放应先开始");
+        let stopped = wait_until(|| !h.state.playing.load(Ordering::Relaxed), 30_000);
+        assert!(stopped, "全坏队列必须停止播放，而不是在坏歌之间无限循环");
+
+        let msgs = errors.lock().unwrap().clone();
+        assert!(
+            msgs.iter().any(|m| m.contains("停止播放")),
+            "应通知 UI 已停止播放，实际收到: {:?}",
+            msgs
+        );
+        std::fs::remove_file(&bad_a).ok();
+        std::fs::remove_file(&bad_b).ok();
+    }
+
+    #[test]
+    fn decode_failure_limit_is_bounded_for_large_queues() {
+        // 回归：累计失败上限必须封顶，否则大队列全坏时会空转十几分钟，
+        // 界面一直停在"播放中"，等于换了一种形式的卡死。
+        assert_eq!(decode_failure_limit(0), 1);
+        assert_eq!(decode_failure_limit(1), 1);
+        assert_eq!(decode_failure_limit(3), 3);
+        assert_eq!(decode_failure_limit(16), MAX_TOTAL_DECODE_FAILURES);
+        assert_eq!(decode_failure_limit(500), MAX_TOTAL_DECODE_FAILURES);
+        assert_eq!(decode_failure_limit(usize::MAX), MAX_TOTAL_DECODE_FAILURES);
+    }
+
+    #[test]
+    fn decode_skip_budget_threshold_is_wired() {
+        assert!(!decode_skip_budget_exhausted(0));
+        assert!(!decode_skip_budget_exhausted(MAX_CONSECUTIVE_DECODE_SKIPS - 1));
+        assert!(decode_skip_budget_exhausted(MAX_CONSECUTIVE_DECODE_SKIPS));
+        assert!(decode_skip_budget_exhausted(MAX_CONSECUTIVE_DECODE_SKIPS + 1));
+        assert!(decode_skip_budget_exhausted(u32::MAX));
     }
 
     #[test]

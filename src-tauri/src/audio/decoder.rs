@@ -81,13 +81,14 @@ impl StreamDecoder {
 
     /// 解码下一个 packet
     pub fn decode_next(&mut self) -> DecodeOutcome {
-        let packet = loop {
-            match self.format.next_packet() {
-                Ok(Some(p)) => break p,
-                Ok(None) => return DecodeOutcome::EndOfStream,
-                Err(SymError::ResetRequired) => return DecodeOutcome::Skip,
-                Err(_) => return DecodeOutcome::Skip,
-            }
+        // 这里原本套了个 loop，但每个分支要么 break 要么 return，永远进不了第二轮
+        // （clippy::never_loop，默认 deny，会让 cargo clippy 直接编译失败）。
+        // 行为与单次调用完全一致，所以直接去掉；ResetRequired 与其它读取错误
+        // 本来就都返回 Skip，合并成一个分支。
+        let packet = match self.format.next_packet() {
+            Ok(Some(p)) => p,
+            Ok(None) => return DecodeOutcome::EndOfStream,
+            Err(_) => return DecodeOutcome::Skip,
         };
 
         if packet.track_id != self.track_id {
@@ -142,6 +143,33 @@ mod tests {
         b.extend_from_slice(&data_len.to_le_bytes());
         b.extend(std::iter::repeat(0u8).take(data_len as usize));
         std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn truncated_wav_produces_a_long_run_of_skips() {
+        // 实测：头部声明的数据长度大于实际文件时，next_packet() 反复报错且不前进，
+        // decode_next() 会持续返回 Skip（5000 次调用里到不了流末尾）。
+        // 这正是引擎必须给连续 Skip 设预算的原因：没有预算时控制线程 100% 占满一个核，
+        // Seek 的丢弃循环里更会永久占住控制线程。引擎侧的端到端回归见
+        // audio::engine::tests::truncated_file_is_skipped_instead_of_spinning_forever。
+        let path = std::env::temp_dir().join("rustmusic_decoder_truncated.wav");
+        write_test_wav(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+
+        let mut dec = StreamDecoder::open(&path).unwrap();
+        let mut skips = 0usize;
+        for _ in 0..5_000 {
+            if let DecodeOutcome::Skip = dec.decode_next() {
+                skips += 1;
+            }
+        }
+        assert!(
+            skips >= 1_000,
+            "截断文件应产生大量连续 Skip（引擎预算就是为这种情况准备的），实际 {} 次",
+            skips
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

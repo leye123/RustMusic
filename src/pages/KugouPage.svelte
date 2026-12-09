@@ -321,7 +321,7 @@
       <p class="muted">加载中…</p>
     {/if}
     <p class="doc-link">
-      完整调查报告见项目文档 <code>docs/KUGOU_API_FEASIBILITY.md</code>
+      以上状态由后端实时返回（<code>providers/kugou/mod.rs</code> 的能力声明），不是前端写死的。
     </p>
   </section>
 
