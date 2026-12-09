@@ -53,6 +53,7 @@
 | 14 | P2-6 重采样器 Step 1：有状态化 | `resample` 从逐 packet 纯函数改为有状态（新模块 `audio/resampler.rs`）；帧数改用累计目标 `round(源帧数*比率)`，比率用 gcd 化成互质整数比、round 用 u128 整数运算，漂移恒为 0；解码器与重采样器绑成 `PlaybackSource` 同生同灭 | 15 |
 | 15 | P2-6 重采样器 Step 2：多相 FIR | 64 抽头 × 128 相位、Kaiser β=8、每相位直流归一化；降采样截止频率按目标奈奎斯特收窄；流末尾 flush 补齐欠着的帧；抽头全在已到达区间时走紧凑点积快速路径（8.1x → 25.1x 实时） | 7 |
 | 16 | Stop 后重播一致性 + 性能测试测量有效性 | `Stop` 丢弃播放源并复位失败计数，修复「Stop 后再 Play：音频从歌曲中间继续、进度从 0 起算、时长停在 0」；`tests/performance.rs` 四个吞吐测试改串行（并行测的是 CPU 争用），重采样阈值 20x → 10x | 2 |
+| 17 | P2-12：async 命令不再阻塞 tokio 工作线程 | `play_remote_song` / `play_remote_ids` 的阻塞发送（等控制线程 ack，最坏 10 秒）挪进 `spawn_blocking`；契约不变（仍等 ack 才返回）；已核实前端 6 处调用均丢弃返回值 | 0（Tauri 命令需 AppHandle/State，无法单测） |
 
 ### 2. 阶段 8 细节
 
@@ -301,10 +302,43 @@ Next / Previous / Seek / EndOfStream / Skip 预算耗尽）。在这些位置各
 10x 仍能抓住「FIR 快速路径被删掉」这类回退（实测 8.1x），同时给机器负载留出 2.5 倍余量。
 代价是性能测试总耗时从约 4.4s 变成约 9s。
 
-### 11. 验证状态（如实说明）
+### 11. 阶段 17 细节（P2-12：async 命令不再阻塞 tokio 工作线程）
+
+**问题**
+
+`play_remote_song` 与 `play_remote_ids` 是 `async` 命令（跑在 tokio 工作线程上），
+却直接调用阻塞的 `send_audio_sync`：它要等控制线程回 ack，最坏等到 `recv_timeout(10s)`。
+控制线程对「切歌类」命令是**先回 ack 再做耗时工作**（`engine.rs` 的 `heavy` 分支），
+所以通常很快；但引擎正在解析 / 下载云端歌曲时，命令要等控制线程回到「排空命令」那一步，
+这段时间 async 工作线程被白白占住，同一个运行时上的其它异步任务
+（例如 `play_remote_ids` 里那个 6 秒预缓存 `timeout`）跟着一起被拖住。
+
+**改法：挪到阻塞线程池，而不是改成非阻塞**
+
+原计划是改成非阻塞发送，但那会削弱「返回状态与已应用操作一致」的契约。
+改成 `tauri::async_runtime::spawn_blocking` 之后：等待仍然发生、ack 仍然要等、
+返回值语义完全不变，只是等待发生在阻塞线程池里，不占 tokio 工作线程。
+`set_queue` 一并挪进去，保持「先写队列再发命令」的顺序。
+
+**前端依赖已核实**
+
+`services/player.ts` 的 `playRemote` / `playRemoteIds` 在 6 处调用点
+（Home、KugouPage、Favorites、SearchPage、RecentPage）全部 `await` 之后丢弃返回值，
+没有任何一处在用返回的 `PlayerState`。本次没有改成非阻塞，契约保持原样。
+
+**顺带发现（未处理）**
+
+同步命令（`play_all` / `play_song` / `play` / `pause` / `stop` / `next` / `previous` /
+`seek` / `play_playlist` / `play_local_ids` / `play_index`）同样调用 `send_audio_sync`，
+而 Tauri 同步命令跑在主线程：引擎正在解析云端歌曲时，这些命令会卡住 UI 线程直到 ack。
+这是「返回状态与已应用操作一致」契约的另一面，改动需要单独评估，本轮未动。
+
+### 12. 验证状态（如实说明）
 
 - `cargo test`：196 项 lib + 2 项集成 + 4 项性能全部通过，0 失败（3 项 ignored 需要真实账号）；
 - `cargo clippy --all-targets`：通过（exit 0），仍有 10 条 lib warning（`--all-targets` 共 13 条），未启用 `-D warnings`；
+- 阶段 17 只做了编译、全量测试与 clippy 验证：Tauri 命令需要 `AppHandle` 与 `State`，
+  无法在单测里构造，因此**没有自动化测试覆盖**；GUI 在本环境无法启动，行为未经真机验证；
 - `pnpm check`：0 error / 0 warning；`pnpm build`：通过；
 - 解码守卫的端到端测试做过回退验证：临时禁用预算 → 3 项失败；
   临时在 `Samples` 处清零累计计数 → `queue_of_only_bad_songs_stops_instead_of_looping_forever` 失败
@@ -332,7 +366,7 @@ Next / Previous / Seek / EndOfStream / Skip 预算耗尽）。在这些位置各
 - **未验证**：GUI 交互（开发环境无法启动窗口）；`.github/workflows/ci.yml` 没有在真实 Actions 环境跑过
   （仓库当前没有远程）；前端改动只经过 `pnpm check` + `pnpm build`，没有自动化测试与人工点击测试。
 
-### 12. 待决与遗留
+### 13. 待决与遗留
 
 **需要用户决策**
 
@@ -351,8 +385,9 @@ Next / Previous / Seek / EndOfStream / Skip 预算耗尽）。在这些位置各
 - P2-2 `play_song` / `play_all` 把整库塞进队列，队列面板无虚拟滚动；
 - P2-5 Seek 从 0 线性解码丢弃（阶段 8 只加了死循环预算，没有改性能）；
 - ~~P2-6 重采样按 packet 独立、边界不连续~~：已按「先出方案再实施」完成（阶段 14/15）；
-- P2-12 `play_remote_song` / `play_remote_ids` 这两个 async 命令仍调用阻塞的 `send_audio_sync`——
-  改成非阻塞会破坏「返回状态与已应用操作一致」的契约，需要先确认前端依赖后再动；
+- ~~P2-12 `play_remote_song` / `play_remote_ids` 这两个 async 命令仍调用阻塞的 `send_audio_sync`~~：
+  已在阶段 17 修复（阻塞发送挪进 `spawn_blocking`，契约不变，未改成非阻塞）；
+- 同步命令在主线程调用 `send_audio_sync`：引擎解析云端歌曲时会卡 UI 线程（阶段 17 顺带发现，未处理）；
 - P3-7 `SUPPORTED_EXTENSIONS` 含 `ape`，但 symphonia 不支持 APE 解码：APE 文件会被扫描进库、
   标签可读，但播放必然失败。从支持列表移除属于「删除功能」，需要批准；当前保持原样；
 - P2-15 `{#key currentPage}` 导致整页重挂载、P2-17 任务栏 `CoUninitialize` 可能不配对；

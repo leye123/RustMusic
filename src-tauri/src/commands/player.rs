@@ -1,6 +1,6 @@
 //! 播放控制命令：把前端操作转发给音频引擎，并持久化播放历史。
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::audio::{PlayMode, PlayerCommand, PlayerState};
 use crate::database::repositories::{song_repo, sync_repo};
@@ -218,12 +218,21 @@ pub async fn play_remote_song(
         file_size: std::fs::metadata(&file).ok().map(|m| m.len() as i64),
         created_at: crate::domain::song::now_secs(),
     };
-    state.set_queue(vec![song.clone()]);
-    state.send_audio_sync(PlayerCommand::PlayQueue {
-        songs: vec![song],
-        start_index: 0,
-    })?;
-    state.send_audio_sync(PlayerCommand::Play)?;
+    // set_queue 与两条阻塞发送都挪到阻塞线程池：send_audio_sync 要等控制线程回 ack
+    // （最坏 recv_timeout 10 秒），直接在 async 命令里调用会占住 tokio 工作线程。
+    // 契约不变：仍然等 ack 之后才返回，只是等待发生在阻塞线程池里。
+    let app_for_audio = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_audio.state::<AppState>();
+        st.set_queue(vec![song.clone()]);
+        st.send_audio_sync(PlayerCommand::PlayQueue {
+            songs: vec![song],
+            start_index: 0,
+        })?;
+        st.send_audio_sync(PlayerCommand::Play)
+    })
+    .await
+    .map_err(|e| format!("下发播放命令失败：{}", e))??;
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)
@@ -372,8 +381,15 @@ pub async fn play_remote_ids(
         )
         .await;
     }
-    state.set_queue(songs.clone());
-    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
+    // 阻塞发送挪到阻塞线程池（理由同 play_remote_song）；契约不变。
+    let app_for_audio = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_audio.state::<AppState>();
+        st.set_queue(songs.clone());
+        st.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })
+    })
+    .await
+    .map_err(|e| format!("下发播放命令失败：{}", e))??;
     // 云端歌曲可能还在解析/缓存：Play 用非阻塞发送，避免调用方等待超时
     state.send_audio(PlayerCommand::Play)?;
     let ps = state.player_state();
