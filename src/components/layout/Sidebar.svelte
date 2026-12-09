@@ -2,7 +2,7 @@
   import type { Component } from 'svelte';
   import {
     House, Library, History, Clock3, Heart, ListMusic, Cloud, Settings as SettingsIcon,
-    Music2,
+    Music2, ChevronLeft, ChevronRight,
   } from '@lucide/svelte';
 
   interface NavItem {
@@ -19,8 +19,16 @@
     current: string;
     onnavigate: (id: string) => void;
     version?: string;
+    collapsed?: boolean;
+    ontoggle?: () => void;
   }
-  let { current, onnavigate, version = '' }: Props = $props();
+  let {
+    current,
+    onnavigate,
+    version = '',
+    collapsed = false,
+    ontoggle,
+  }: Props = $props();
 
   const groups: Group[] = [
     { title: '发现', items: [{ id: 'home', label: '首页', icon: House }] },
@@ -46,7 +54,7 @@
   }
 </script>
 
-<aside class="sidebar">
+<aside class="sidebar" class:collapsed>
   <div class="brand">
     <div class="logo"><Music2 size={17} strokeWidth={2.1} /></div>
     <div class="brand-text">
@@ -65,9 +73,10 @@
             class:active={isActive(item.id)}
             onclick={() => onnavigate(item.id)}
             aria-current={isActive(item.id) ? 'page' : undefined}
+            title={collapsed ? item.label : undefined}
           >
             <item.icon size={19} strokeWidth={1.8} />
-            <span>{item.label}</span>
+            <span class="nav-label">{item.label}</span>
           </button>
         {/each}
       </div>
@@ -77,6 +86,14 @@
   <div class="foot">
     <span class="foot-dot"></span>
     <span class="foot-text">{version ? `v${version}` : 'Rust 核心'}</span>
+    <button
+      class="collapse-btn"
+      onclick={() => ontoggle?.()}
+      title={collapsed ? '展开导航栏' : '折叠导航栏'}
+      aria-label={collapsed ? '展开导航栏' : '折叠导航栏'}
+    >
+      {#if collapsed}<ChevronRight size={16} />{:else}<ChevronLeft size={16} />{/if}
+    </button>
   </div>
 </aside>
 
@@ -89,6 +106,48 @@
     background: var(--sidebar);
     border-right: 1px solid var(--border-soft);
     padding: 0 10px;
+    transition: width var(--t-base) var(--ease);
+  }
+  .sidebar.collapsed {
+    width: 64px;
+  }
+  .sidebar.collapsed .brand-text,
+  .sidebar.collapsed .nav-label,
+  .sidebar.collapsed .foot-text,
+  .sidebar.collapsed .foot-dot,
+  .sidebar.collapsed .nav-group-title {
+    display: none;
+  }
+  .sidebar.collapsed .nav-group + .nav-group {
+    margin-top: 10px;
+  }
+  .sidebar.collapsed .brand,
+  .sidebar.collapsed .nav-item,
+  .sidebar.collapsed .foot {
+    justify-content: center;
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .collapse-btn {
+    margin-left: auto;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    border: none;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .collapse-btn:hover {
+    background: var(--panel-hover);
+    color: var(--text);
+  }
+  .sidebar.collapsed .collapse-btn {
+    margin-left: 0;
   }
 
   .brand {

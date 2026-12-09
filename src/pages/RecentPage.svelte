@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import { Play, Trash2 } from '@lucide/svelte';
   import { manageApi } from '../services/manage';
   import { mediaApi } from '../services/media';
@@ -110,7 +109,12 @@
     }
   }
 
-  onMount(load);
+  // App 去掉了 {#key currentPage}：同组件换 kind 不再重挂载，
+  // 必须自己响应 kind 变化重新加载（$effect 初始化时也会跑一次，等价 onMount）。
+  $effect(() => {
+    void kind;
+    void load();
+  });
 </script>
 
 <div class="page">

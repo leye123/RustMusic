@@ -56,6 +56,7 @@
   let searchQuery = $state('');
   let showNowPlaying = $state(false);
   let theme = $state<Theme>('dark');
+  let sidebarCollapsed = $state(false);
   let appInfo = $state<AppInfo | null>(null);
 
   // 播放错误提示（如云端歌曲因版权限制被自动跳过）
@@ -91,12 +92,18 @@
     localStorage.setItem('rustmusic-theme', theme);
   }
 
+  function toggleSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    localStorage.setItem('rustmusic-sidebar-collapsed', sidebarCollapsed ? '1' : '0');
+  }
+
   onMount(() => {
     const saved = localStorage.getItem('rustmusic-theme');
     if (saved === 'light' || saved === 'dark') {
       theme = saved;
     }
     document.documentElement.dataset.theme = theme;
+    sidebarCollapsed = localStorage.getItem('rustmusic-sidebar-collapsed') === '1';
 
     invoke<AppInfo>('get_app_info')
       .then((info) => (appInfo = info))
@@ -133,7 +140,13 @@
 
 <div class="app">
   <div class="app-body">
-    <Sidebar current={currentPage} onnavigate={navigate} version={appInfo?.version ?? ''} />
+    <Sidebar
+      current={currentPage}
+      onnavigate={navigate}
+      version={appInfo?.version ?? ''}
+      collapsed={sidebarCollapsed}
+      ontoggle={toggleSidebar}
+    />
 
     <main class="main">
       <TopBar
@@ -151,29 +164,28 @@
             <LyricsPanel onclose={() => (showNowPlaying = false)} />
           </div>
         {:else}
-          {#key currentPage}
-            <div class="fade-in">
-              {#if currentPage === 'home'}
-                <Home onnavigate={navigate} />
-              {:else if currentPage === 'local'}
-                <LocalMusic />
-              {:else if currentPage === 'recent'}
-                <RecentPage kind="played" />
-              {:else if currentPage === 'new'}
-                <RecentPage kind="added" />
-              {:else if currentPage === 'favorites'}
-                <Favorites onnavigate={navigate} />
-              {:else if currentPage === 'playlists'}
-                <Playlists />
-              {:else if currentPage === 'kugou'}
-                <KugouPage />
-              {:else if currentPage === 'settings'}
-                <SettingsPage />
-              {:else if currentPage === 'search'}
-                <SearchPage query={searchQuery} />
-              {/if}
-            </div>
-          {/key}
+          <!-- 不再用 {#key currentPage} 强制整页重挂载：
+               同组件换 prop（如 RecentPage played→added）现在由页面自己响应，
+               入场动画移到全局 .page 上，页面挂载时自然重播。 -->
+          {#if currentPage === 'home'}
+            <Home onnavigate={navigate} />
+          {:else if currentPage === 'local'}
+            <LocalMusic />
+          {:else if currentPage === 'recent'}
+            <RecentPage kind="played" />
+          {:else if currentPage === 'new'}
+            <RecentPage kind="added" />
+          {:else if currentPage === 'favorites'}
+            <Favorites onnavigate={navigate} />
+          {:else if currentPage === 'playlists'}
+            <Playlists />
+          {:else if currentPage === 'kugou'}
+            <KugouPage />
+          {:else if currentPage === 'settings'}
+            <SettingsPage />
+          {:else if currentPage === 'search'}
+            <SearchPage query={searchQuery} />
+          {/if}
         {/if}
       </div>
     </main>

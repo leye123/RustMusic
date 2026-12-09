@@ -79,7 +79,25 @@ pub fn run() {
                 data_dir = base_dir.clone();
                 db = Db::open(database_path(&data_dir));
             }
-            let db = db.map_err(|e| e.to_string())?;
+            let db = match db {
+                Ok(db) => db,
+                Err(e) => {
+                    // 数据目录不可写（只读 / 权限不足 / 沙箱）时原先只抛一句
+                    // 「unable to open database file」，用户无从判断该修哪里。
+                    // 这里把目录路径与原因一起给出，终端与 panic 信息都能直接照着处理。
+                    eprintln!(
+                        "[storage] 无法打开音乐库数据库：{}\n  数据目录：{}\n  请确认该目录存在且当前用户有写权限。",
+                        e,
+                        data_dir.display()
+                    );
+                    return Err(format!(
+                        "无法打开音乐库数据库（{}）。数据目录：{}。请确认该目录可写后重试。",
+                        e,
+                        data_dir.display()
+                    )
+                    .into());
+                }
+            };
             std::fs::create_dir_all(&data_dir).ok();
             let state = AppState::new(Arc::new(db), &data_dir);
             // 恢复上次的队列 / 音量 / 播放模式（不自动播放）
