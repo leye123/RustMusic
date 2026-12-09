@@ -70,6 +70,9 @@ struct PlayerStateInner {
     /// 当前播放源的采样率与位深（从解码器读取，低频写入）
     src_sample_rate: AtomicU32,
     src_bits: AtomicU32,
+    /// 当前输出电平（RMS，f32 位模式）。音频回调每帧写入，
+    /// 前端用它调制波形柱高度做出「随音乐跳动」的效果。
+    level: AtomicU32,
     /// 当前播放源的真实文件路径（本地文件或已下载的云端缓存）。
     /// 供波形分析这类只读功能使用；不在音频回调里访问，所以加锁安全。
     current_path: std::sync::Mutex<Option<String>>,
@@ -178,6 +181,7 @@ impl AudioEngine {
             mode: AtomicU32::new(1),
             src_sample_rate: AtomicU32::new(0),
             src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
@@ -344,6 +348,13 @@ impl AudioEngine {
             .map_err(|e| format!("音频引擎繁忙，请稍后重试（{}）", e))
     }
 
+    /// 当前输出电平（RMS，0..≈1）。暂停时为 0。
+    ///
+    /// 前端按帧读取它来驱动波形跳动；只有一次原子读，开销可忽略。
+    pub fn audio_level(&self) -> f32 {
+        f32::from_bits(self.state.level.load(Ordering::Relaxed))
+    }
+
     /// 当前播放源的真实文件路径（本地文件或已下载的云端缓存）。
     ///
     /// 供波形分析这类只读功能使用；尚未播放或打开失败时返回 None。
@@ -468,6 +479,8 @@ fn audio_callback_f32(data: &mut [f32], ring: &PcmRingBuffer, state: &PlayerStat
         for s in data.iter_mut() {
             *s = 0.0;
         }
+        // 暂停时电平归零，波形停止跳动
+        state.level.store(0.0f32.to_bits(), Ordering::Relaxed);
         return;
     }
     let n = ring.pop_into(data);
@@ -488,6 +501,14 @@ fn audio_callback_f32(data: &mut [f32], ring: &PcmRingBuffer, state: &PlayerStat
             *s *= gain;
         }
     }
+    // 输出电平（RMS）：前端用它调制波形柱高度，做出随音乐起伏的效果。
+    // 只做一次乘加，不分配、不加锁，放在音频回调里是安全的。
+    let mut sum = 0.0f32;
+    for s in &data[..n] {
+        sum += s * s;
+    }
+    let rms = if n > 0 { (sum / n as f32).sqrt() } else { 0.0 };
+    state.level.store(rms.to_bits(), Ordering::Relaxed);
 }
 
 /// 音量步进：夹在 0..=100，避免快捷键连按溢出或越界。
@@ -1217,6 +1238,7 @@ mod tests {
             mode: AtomicU32::new(1),
             src_sample_rate: AtomicU32::new(0),
             src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
         });
         ring.push(&[0.5f32; 32]);
@@ -1259,6 +1281,7 @@ mod tests {
             mode: AtomicU32::new(1),
             src_sample_rate: AtomicU32::new(0),
             src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
         };
         for m in [PlayMode::Sequential, PlayMode::ListLoop, PlayMode::SingleLoop, PlayMode::Shuffle] {
@@ -1411,6 +1434,7 @@ mod tests {
             mode: AtomicU32::new(1),
             src_sample_rate: AtomicU32::new(0),
             src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
@@ -1439,6 +1463,7 @@ mod tests {
             mode: AtomicU32::new(1),
             src_sample_rate: AtomicU32::new(0),
             src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
@@ -1468,6 +1493,7 @@ mod tests {
             mode: AtomicU32::new(1),
             src_sample_rate: AtomicU32::new(0),
             src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));

@@ -298,6 +298,7 @@ pub fn run() {
             media_commands::clear_cover_cache,
             crate::commands::visual::get_album_visual,
             crate::commands::visual::get_waveform,
+            crate::commands::visual::get_audio_level,
             provider_commands::list_providers,
             provider_commands::get_provider_status,
             provider_commands::provider_login,

@@ -22,4 +22,9 @@ export const visualApi = {
   async getWaveform(songId: number): Promise<number[]> {
     return invoke('get_waveform', { songId });
   },
+
+  /** 当前输出电平（RMS，0..≈1）。暂停时为 0。 */
+  async getAudioLevel(): Promise<number> {
+    return invoke('get_audio_level');
+  },
 };

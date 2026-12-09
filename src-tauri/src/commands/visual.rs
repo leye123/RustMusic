@@ -113,6 +113,12 @@ pub async fn get_album_visual(state: State<'_, AppState>, song_id: i64) -> Resul
     Ok(visual)
 }
 
+/// 当前输出电平（RMS，0..≈1）。前端每帧读取，用于驱动波形柱跳动。
+#[tauri::command]
+pub fn get_audio_level(state: State<'_, AppState>) -> f32 {
+    state.audio.as_ref().map(|e| e.audio_level()).unwrap_or(0.0)
+}
+
 /// 当前播放歌曲的波形峰值轮廓（0..=1，固定 200 点）。
 ///
 /// 只对**当前正在播放**的歌曲返回数据：文件路径取自播放源，

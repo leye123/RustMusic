@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
     X, Music2, Disc3, Play, Pause, SkipBack, SkipForward, Heart, Check,
     Shuffle, Repeat, Repeat1, ArrowRightLeft,
@@ -182,9 +183,38 @@
       });
   });
 
-  /// 绘制波形：已播放部分高亮，未播放部分淡化。数据为空时整个 canvas 保持空，
-  /// 由下方的细线进度条兜底。
-  function drawWave(pct: number) {
+  // 实时电平：驱动波形随音乐起伏。30 FPS 轮询一次，暂停时归零。
+  let level = $state(0);
+  let levelRaf = 0;
+  let lastLevelAt = 0;
+
+  function tickLevel(ts: number) {
+    levelRaf = requestAnimationFrame(tickLevel);
+    if (ts - lastLevelAt < 33) return;
+    lastLevelAt = ts;
+    if (!ps.playing) {
+      level = 0;
+      return;
+    }
+    visualApi
+      .getAudioLevel()
+      .then((v) => {
+        // 平滑一下：RMS 逐帧跳变很剧烈，直接赋值会让柱子抖动得不自然
+        level = level * 0.5 + Math.max(0, Math.min(1, v)) * 0.5;
+      })
+      .catch(() => {});
+  }
+
+  $effect(() => {
+    levelRaf = requestAnimationFrame(tickLevel);
+    return () => cancelAnimationFrame(levelRaf);
+  });
+
+  onDestroy(() => cancelAnimationFrame(levelRaf));
+
+  /// 绘制波形：柱子高度随实时电平起伏（有韵律地跳动），已播放部分高亮。
+  /// 没有波形数据时 canvas 保持空，由下方的细线进度条兜底。
+  function drawWave(pct: number, energy: number) {
     const c = waveCanvas;
     if (!c) return;
     const ctx = c.getContext('2d');
@@ -204,18 +234,20 @@
     const gap = 1;
     const bw = Math.max(1, (w - gap * (n - 1)) / n);
     const playedX = (Math.max(0, Math.min(100, pct)) / 100) * w;
+    // 能量增益：静音时 0.55（保留轮廓），高潮时最高 1.35，但不会超出画布高度
+    const boost = 0.55 + Math.min(1, energy * 3.2) * 0.8;
     for (let i = 0; i < n; i++) {
-      const v = Math.max(0.05, Math.min(1, wave[i] ?? 0));
-      const bh = v * h;
+      const base = Math.max(0.05, Math.min(1, wave[i] ?? 0));
+      const bh = Math.min(h, base * h * boost);
       const x = i * (bw + gap);
       ctx.fillStyle = x <= playedX ? 'rgba(255,255,255,0.92)' : 'rgba(255,255,255,0.2)';
       ctx.fillRect(x, (h - bh) / 2, bw, bh);
     }
   }
 
-  // 进度或波形变化时重绘
+  // 进度、波形或能量变化时重绘
   $effect(() => {
-    drawWave(progressPct);
+    drawWave(progressPct, level);
   });
 
   /// 音频规格：采样率与位深由后端从解码器读出（0 表示未知，不显示）。
