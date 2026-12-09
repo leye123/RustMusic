@@ -99,6 +99,13 @@ pub fn run() {
                 }
             };
             std::fs::create_dir_all(&data_dir).ok();
+            // 封面走 asset 协议渲染，而 tauri.conf.json 的 scope 是静态的：
+            // 用户把数据目录迁到别的盘（或本例迁到 %TEMP%）后，
+            // 静态 scope 覆盖不到，封面请求会被 403 拒绝（实测日志确认）。
+            // 这里按实际数据目录动态放行，迁移后无需再改配置。
+            if let Err(e) = app.asset_protocol_scope().allow_directory(&data_dir, true) {
+                eprintln!("[asset] 无法把数据目录加入资源协议 scope：{}", e);
+            }
             let state = AppState::new(Arc::new(db), &data_dir);
             // 恢复上次的队列 / 音量 / 播放模式（不自动播放）
             crate::services::playback_state::restore(&state);
