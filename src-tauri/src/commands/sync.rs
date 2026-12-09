@@ -88,7 +88,10 @@ pub async fn sync_kugou(app: AppHandle, state: State<'_, AppState>) -> Result<Sy
     .map_err(|e| e.to_app_error())
 }
 
-/// 搜索酷狗歌曲：结果同时写入 remote_tracks，便于复用播放/入队/历史逻辑
+/// 搜索酷狗歌曲：结果同时写入 remote_tracks，便于复用播放/入队/历史逻辑。
+///
+/// 写入走 `upsert_search_results`（只补齐缺失字段），不能用同步用的
+/// `upsert_remote_tracks`——后者会把已同步曲目的 MixSongID 与元数据整行覆盖掉。
 #[tauri::command]
 pub async fn search_kugou_songs(
     state: State<'_, AppState>,
@@ -108,7 +111,7 @@ pub async fn search_kugou_songs(
         .conn
         .lock()
         .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
-    sync_repo::upsert_remote_tracks(&conn, &tracks)
+    sync_repo::upsert_search_results(&conn, &tracks)
         .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
     Ok(tracks)
 }

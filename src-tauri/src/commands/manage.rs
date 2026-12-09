@@ -146,11 +146,11 @@ pub fn add_remote_to_playlist(
 ) -> Result<usize, String> {
     let provider = provider_id.unwrap_or_else(|| "kugou".to_string());
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    let map = sync_repo::find_remote_tracks(&conn, &provider, &remote_ids)
+        .map_err(|e| e.to_string())?;
     let mut ids: Vec<i64> = Vec::new();
-    for rid in remote_ids {
-        let Some(track) =
-            sync_repo::find_remote_track(&conn, &provider, &rid).map_err(|e| e.to_string())?
-        else {
+    for rid in &remote_ids {
+        let Some(track) = map.get(rid) else {
             continue;
         };
         let song_id = song_repo::upsert_remote_song(
@@ -199,15 +199,13 @@ pub fn favorite_remote_songs(
     let provider = provider_id.unwrap_or_else(|| "kugou".to_string());
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
     let mut out = RemoteFavoriteResult::default();
+    let map = sync_repo::find_remote_tracks(&conn, &provider, &remote_ids)
+        .map_err(|e| e.to_string())?;
 
-    for rid in remote_ids {
-        let track = match sync_repo::find_remote_track(&conn, &provider, &rid) {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                out.missing += 1;
-                continue;
-            }
-            Err(e) => return Err(e.to_string()),
+    for rid in &remote_ids {
+        let Some(track) = map.get(rid) else {
+            out.missing += 1;
+            continue;
         };
         let song_id = song_repo::upsert_remote_song(
             &conn,

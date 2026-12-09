@@ -172,7 +172,43 @@ pub fn list_playlist_tracks(
     Ok(out)
 }
 
-/// 按 remote_id 查单首远程歌曲（播放时使用）
+/// 搜索结果写入 remote_tracks。
+///
+/// 搜索结果必须落库才能播放/入队/记历史（播放链路要按 remote_id 查 `album_audio_id`），
+/// 但它**不是**云端库同步数据，不能复用 `upsert_remote_tracks`：那个 upsert 会用搜索侧的
+/// 数据整行覆盖已同步的记录，其中 `album_audio_id`（酷狗播放地址接口必填的 MixSongID）
+/// 一旦被搜索结果清空，播放就退化成额外一次网络解析，解析失败即整首放不了。
+///
+/// 这里只补齐库里缺失的字段，已有值一律保留，也不刷新 `synced_at`
+/// （否则搜索来的曲目会伪装成"刚同步过"，骗过 `mark_tracks_deleted`）。
+pub fn upsert_search_results(conn: &Connection, tracks: &[RemoteTrack]) -> rusqlite::Result<u32> {
+    let mut written = 0u32;
+    for t in tracks {
+        let n = conn.execute(
+            "INSERT INTO remote_tracks
+                (provider_id, remote_id, album_audio_id, title, artist, album, duration, cover_url, external_url, added_at, synced_at, is_deleted)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0)
+             ON CONFLICT(provider_id, remote_id) DO UPDATE SET
+                album_audio_id=COALESCE(remote_tracks.album_audio_id, excluded.album_audio_id),
+                cover_url=COALESCE(remote_tracks.cover_url, excluded.cover_url),
+                -- 搜索能命中说明平台仍然提供这首歌：撤销失效标记，否则搜索结果放不了。
+                -- 云端库视图（收藏/歌单）走 remote_favorites / remote_playlist_tracks 关联，
+                -- 不会因为这里撤销标记而把已从云端删除的曲目重新显示出来。
+                is_deleted=0",
+            params![t.provider_id, t.remote_id, t.album_audio_id, t.title, t.artist, t.album,
+                t.duration as i64, t.cover_url, t.external_url, t.added_at, now_secs()],
+        )?;
+        written += n as u32;
+    }
+    Ok(written)
+}
+
+/// 按 remote_id 查单首远程歌曲（播放/入队/物化时使用）。
+///
+/// **不过滤 `is_deleted`**：该标记的含义是"已不在你的云端库里"（同步时没再见到），
+/// 不是"平台已下架"。歌曲从云端收藏里删掉之后仍然可以播放，
+/// 按库成员身份过滤会让队列恢复、搜索结果播放、收藏物化全部误判成"找不到"。
+/// 需要按库视图过滤的地方（收藏/歌单/全部曲目列表）各自带了过滤条件。
 pub fn find_remote_track(
     conn: &Connection,
     provider_id: &str,
@@ -181,7 +217,7 @@ pub fn find_remote_track(
     conn.query_row(
         "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
                 cover_url, external_url, added_at, synced_at
-         FROM remote_tracks WHERE provider_id=?1 AND remote_id=?2 AND is_deleted=0",
+         FROM remote_tracks WHERE provider_id=?1 AND remote_id=?2",
         params![provider_id, remote_id],
         row_to_remote_track,
     ).optional()
@@ -189,7 +225,7 @@ pub fn find_remote_track(
 
 /// 按 remote_id 批量查远程歌曲，返回 `remote_id -> 记录`。
 ///
-/// - 已标记失效（`is_deleted=1`）的记录不会返回，与 `find_remote_track` 一致；
+/// - 与 `find_remote_track` 一致**不过滤** `is_deleted`（库成员身份不影响可播放性）；
 /// - 按 `PARAM_CHUNK` 分块，id 列表再长也不会撞上 SQLite 变量数上限；
 /// - 调用方按自己的 id 顺序查表即可保持顺序与重复项（队列恢复依赖这一点）。
 pub fn find_remote_tracks(
@@ -208,7 +244,7 @@ pub fn find_remote_tracks(
             "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
                     cover_url, external_url, added_at, synced_at
              FROM remote_tracks
-             WHERE provider_id=?1 AND is_deleted=0 AND remote_id IN ({})",
+             WHERE provider_id=?1 AND remote_id IN ({})",
             placeholders.join(",")
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -617,18 +653,15 @@ mod tests {
     }
 
     #[test]
-    fn find_remote_tracks_batches_across_chunks_and_skips_deleted() {
+    fn find_remote_tracks_batches_across_chunks() {
         let db = Db::open_in_memory().unwrap();
         let conn = db.conn.lock().unwrap();
         upsert_remote_tracks(&conn, &[track("b1"), track("b2")]).unwrap();
-        // 失效记录不返回，与 find_remote_track 保持一致
-        conn.execute("UPDATE remote_tracks SET is_deleted=1 WHERE remote_id='b2'", []).unwrap();
 
         let ids: Vec<String> = vec!["b1".into(), "b2".into(), "missing".into()];
         let map = find_remote_tracks(&conn, "kugou", &ids).unwrap();
-        assert_eq!(map.len(), 1);
+        assert_eq!(map.len(), 2);
         assert_eq!(map["b1"].remote_id, "b1");
-        assert!(!map.contains_key("b2"));
         assert!(!map.contains_key("missing"));
 
         // 1200 个 id 跨 PARAM_CHUNK 分块，必须全部取回
@@ -644,6 +677,78 @@ mod tests {
         assert!(find_remote_tracks(&conn, "kugou", &[]).unwrap().is_empty());
         // 其他平台的数据不串台
         assert!(find_remote_tracks(&conn, "other", &many_ids).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleted_flag_hides_from_library_views_but_not_from_lookup() {
+        // is_deleted 的含义是"已不在你的云端库里"，不是"平台已下架"：
+        // 库视图必须过滤它，按 id 的播放/入队/物化查询不能过滤。
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        upsert_remote_tracks(&conn, &[track("d1")]).unwrap();
+        set_remote_favorites(&conn, "kugou", &["d1".into()]).unwrap();
+        assert_eq!(list_remote_favorites(&conn, "kugou").unwrap().len(), 1);
+
+        conn.execute("UPDATE remote_tracks SET is_deleted=1 WHERE remote_id='d1'", []).unwrap();
+
+        // 库视图：不再出现
+        assert!(list_remote_tracks(&conn, "kugou").unwrap().is_empty());
+        assert!(list_remote_favorites(&conn, "kugou").unwrap().is_empty());
+
+        // 按 id 查：仍然查得到（队列恢复、搜索结果播放、收藏物化都依赖这一点）
+        assert!(find_remote_track(&conn, "kugou", "d1").unwrap().is_some());
+        let map = find_remote_tracks(&conn, "kugou", &["d1".to_string()]).unwrap();
+        assert!(map.contains_key("d1"));
+        assert!(find_remote_track_by_row_id(&conn, 1).unwrap().is_some());
+    }
+
+    #[test]
+    fn search_results_never_degrade_synced_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+
+        // 同步写入：带 MixSongID 和封面
+        let mut synced = track("s1");
+        synced.album_audio_id = Some(123_456);
+        synced.cover_url = Some("https://cover/s1.jpg".into());
+        synced.title = "同步标题".into();
+        upsert_remote_tracks(&conn, &[synced]).unwrap();
+
+        // 搜索返回同一首歌：没有 MixSongID、封面为空、标题是搜索侧写法
+        let mut searched = track("s1");
+        searched.album_audio_id = None;
+        searched.cover_url = None;
+        searched.title = "搜索标题".into();
+        upsert_search_results(&conn, &[searched]).unwrap();
+
+        let got = find_remote_track(&conn, "kugou", "s1").unwrap().unwrap();
+        assert_eq!(got.album_audio_id, Some(123_456), "MixSongID 不能被搜索结果清空");
+        assert_eq!(got.cover_url.as_deref(), Some("https://cover/s1.jpg"));
+        assert_eq!(got.title, "同步标题", "已同步的元数据不应被搜索结果覆盖");
+
+        // 搜索命中已失效的曲目：恢复可播放，但不能因此丢字段
+        conn.execute("UPDATE remote_tracks SET is_deleted=1 WHERE remote_id='s1'", []).unwrap();
+        upsert_search_results(&conn, &[track("s1")]).unwrap();
+        let got = find_remote_track(&conn, "kugou", "s1").unwrap().unwrap();
+        assert_eq!(got.album_audio_id, Some(123_456), "恢复可播放也不能丢 MixSongID");
+        assert_eq!(list_remote_tracks(&conn, "kugou").unwrap().len(), 1);
+
+        // 全新搜索结果会插入，但不会混进云端收藏/歌单
+        upsert_search_results(&conn, &[track("new1")]).unwrap();
+        assert!(find_remote_track(&conn, "kugou", "new1").unwrap().is_some());
+        assert!(
+            list_remote_favorites(&conn, "kugou").unwrap().is_empty(),
+            "搜索结果不能混进云端收藏"
+        );
+
+        // 搜索侧带 MixSongID 时可以补齐库里的空值
+        let mut with_id = track("new1");
+        with_id.album_audio_id = Some(777);
+        upsert_search_results(&conn, &[with_id]).unwrap();
+        assert_eq!(
+            find_remote_track(&conn, "kugou", "new1").unwrap().unwrap().album_audio_id,
+            Some(777)
+        );
     }
 
     #[test]
