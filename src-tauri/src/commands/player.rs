@@ -498,7 +498,12 @@ pub fn queue_move(
 #[tauri::command]
 pub fn queue_clear(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
     state.set_queue(Vec::new());
-    state.send_audio_sync(PlayerCommand::Stop)?;
+    // 用 ReplaceQueue(空) 而不是 Stop：Stop 只停播放、清缓冲，
+    // 不会清空引擎侧的队列与元数据，之后按「下一首」会把已清空的队列重新播起来。
+    state.send_audio_sync(PlayerCommand::ReplaceQueue {
+        songs: Vec::new(),
+        keep_current: false,
+    })?;
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)

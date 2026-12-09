@@ -171,7 +171,7 @@ impl AudioEngine {
             Arc::new(std::sync::Mutex::new(None));
 
         // 构建 CPAL 输出流
-        let stream = Self::build_output_stream(ring.clone(), state.clone())?;
+        let stream = Self::build_output_stream(ring.clone(), state.clone(), error_cb.clone())?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<CommandEnvelope>();
 
@@ -197,10 +197,49 @@ impl AudioEngine {
         })
     }
 
+    /// 输出流错误处理。
+    ///
+    /// 只有流已经不可用的错误才停止播放态并通知 UI，避免「完全静音但 UI 仍显示
+    /// 播放中、进度冻结」而用户无从判断原因。
+    /// 欠载（Xrun）、设备自动改路由、设备暂时被占用、实时优先级被拒这几种情况
+    /// 流仍然可用，只记录日志——否则一次抖动就会把音乐中断。
+    fn stream_error_handler(
+        state: Arc<PlayerStateInner>,
+        error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
+    ) -> impl FnMut(cpal::Error) + Send + 'static {
+        move |e| {
+            eprintln!("[audio] 输出流错误: {} (kind={:?})", e, e.kind());
+            use cpal::ErrorKind as K;
+            let fatal = matches!(
+                e.kind(),
+                K::DeviceNotAvailable
+                    | K::HostUnavailable
+                    | K::StreamInvalidated
+                    | K::PermissionDenied
+                    | K::ResourceExhausted
+                    | K::UnsupportedConfig
+                    | K::UnsupportedOperation
+                    | K::InvalidInput
+                    | K::BackendError
+                    | K::Other
+            );
+            if !fatal {
+                return;
+            }
+            state.playing.store(false, Ordering::Relaxed);
+            if let Ok(slot) = error_cb.lock() {
+                if let Some(cb) = slot.as_ref() {
+                    cb(format!("音频输出设备异常：{}", e));
+                }
+            }
+        }
+    }
+
     /// 构建音频输出：回调只读取环形缓冲并应用音量
     fn build_output_stream(
         ring: Arc<PcmRingBuffer>,
         state: Arc<PlayerStateInner>,
+        error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
     ) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
         let device = host
@@ -225,7 +264,7 @@ impl AudioEngine {
                     move |data: &mut [f32], _| {
                         audio_callback_f32(data, &r, &s);
                     },
-                    |e| eprintln!("[audio] 输出流错误: {}", e),
+                    Self::stream_error_handler(state.clone(), error_cb.clone()),
                     None,
                 )
             }
@@ -241,7 +280,7 @@ impl AudioEngine {
                             *out = (*sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
                         }
                     },
-                    |e| eprintln!("[audio] 输出流错误: {}", e),
+                    Self::stream_error_handler(state.clone(), error_cb.clone()),
                     None,
                 )
             }
@@ -257,7 +296,7 @@ impl AudioEngine {
                             *out = ((*sample + 1.0) * 32767.5).clamp(0.0, 65535.0) as u16;
                         }
                     },
-                    |e| eprintln!("[audio] 输出流错误: {}", e),
+                    Self::stream_error_handler(state.clone(), error_cb.clone()),
                     None,
                 )
             }
@@ -565,6 +604,14 @@ fn control_loop(
                         state.position_ms.store(0, Ordering::Relaxed);
                         state.duration_ms.store(0, Ordering::Relaxed);
                         last_position_ms = 0;
+                        // 队列清空后标题/歌手/当前歌曲 id 也要清掉，
+                        // 否则 UI 仍显示上一首，且 queue_len 与 current_song_id 不一致。
+                        if let Ok(mut g) = meta.lock() {
+                            g.0.clear();
+                            g.1.clear();
+                            g.2 = 0;
+                            g.3 = None;
+                        }
                     }
                     // 如果原本在播放且当前曲保留，继续播放
                     if !reopen && was_playing && decoder.is_some() {
@@ -682,7 +729,14 @@ fn control_loop(
                             let _ = next_idx;
                             last_position_ms = 0;
                         } else {
+                            // 队列播完（顺序模式到末尾）。必须丢弃解码器：
+                            // 否则下次 Play 命中 `decoder.is_some()` 只把 playing 置 true，
+                            // 解码循环立刻再次 EndOfStream，用户点播放没有任何反应。
+                            decoder = None;
                             state.playing.store(false, Ordering::Relaxed);
+                            state.seek_offset_ms.store(0, Ordering::Relaxed);
+                            state.position_ms.store(0, Ordering::Relaxed);
+                            last_position_ms = 0;
                         }
                     }
                     DecodeOutcome::Skip => {}
@@ -1050,5 +1104,171 @@ mod tests {
         let out = resample(&data, 24000, 48000, 1, 2);
         assert_eq!(out.len(), 400, "200 帧 x 2 声道");
         assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-6), "所有样本都应是 0.5");
+    }
+
+    // ---- 控制循环专项回归（驱动真实 control_loop，不依赖音频设备） ----
+
+    /// 生成最小合法 16-bit PCM WAV（8kHz 单声道静音）
+    fn write_test_wav(path: &std::path::Path, seconds: u32) {
+        let sample_rate = 8000u32;
+        let bits = 16u16;
+        let channels = 1u16;
+        let data_len = sample_rate * seconds * (bits / 8) as u32 * channels as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * channels as u32 * (bits / 8) as u32).to_le_bytes());
+        bytes.extend_from_slice(&(channels * (bits / 8)).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.extend(std::iter::repeat(0u8).take(data_len as usize));
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn song_for(path: &std::path::Path) -> Song {
+        Song::new_local(
+            "测试".into(),
+            "歌手".into(),
+            "".into(),
+            1,
+            path.to_string_lossy().to_string(),
+            0,
+            0,
+        )
+        .with_id(1)
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(timeout_ms) {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    struct LoopHarness {
+        tx: Sender<CommandEnvelope>,
+        state: Arc<PlayerStateInner>,
+        meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
+    }
+
+    impl LoopHarness {
+        fn send(&self, cmd: PlayerCommand) {
+            let _ = self.tx.send(CommandEnvelope { cmd, ack: None });
+        }
+    }
+
+    fn spawn_loop() -> LoopHarness {
+        let ring = Arc::new(PcmRingBuffer::new(1024));
+        let state = Arc::new(PlayerStateInner {
+            playing: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(80),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(2),
+            duration_ms: AtomicU64::new(0),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(0),
+            mode: AtomicU32::new(1),
+        });
+        let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let (tx, rx) = mpsc::channel::<CommandEnvelope>();
+        let loop_state = state.clone();
+        let loop_meta = meta.clone();
+        std::thread::spawn(move || {
+            control_loop(rx, ring, loop_state, loop_meta, None, error_cb);
+        });
+        LoopHarness { tx, state, meta }
+    }
+
+    #[test]
+    fn sequential_end_then_play_restarts_instead_of_noop() {
+        // 回归：顺序模式播完后 decoder 仍是 Some 且已到 EOS。
+        // 旧实现点播放只把 playing 置 true，解码循环立刻再次 EndOfStream，
+        // 用户反复点播放都没有任何反应。
+        let wav = std::env::temp_dir().join("rustmusic_engine_seq.wav");
+        write_test_wav(&wav, 1);
+        let h = spawn_loop();
+
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![song_for(&wav)],
+            start_index: 0,
+        });
+        h.send(PlayerCommand::Play);
+        h.send(PlayerCommand::SetMode(PlayMode::Sequential));
+
+        // 必须先等播放真正开始，再等它播完。
+        // （初始 playing 就是 false，直接等 !playing 会立刻返回，测不到播完阶段。）
+        assert!(
+            wait_until(|| h.state.playing.load(Ordering::Relaxed), 5_000),
+            "PlayQueue + Play 之后应开始播放"
+        );
+        assert!(
+            wait_until(|| !h.state.playing.load(Ordering::Relaxed), 20_000),
+            "顺序模式播完单首后应停止"
+        );
+
+        // 播完后点播放：必须重新打开解码器并保持播放态
+        h.send(PlayerCommand::Play);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            h.state.playing.load(Ordering::Relaxed),
+            "播完后点播放应重新开始播放，而不是立刻再次结束"
+        );
+
+        h.send(PlayerCommand::Shutdown);
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn clearing_queue_resets_engine_meta() {
+        // 回归：queue_clear 曾只发 Stop，引擎侧的队列与元数据保持旧值，
+        // UI 仍显示上一首，之后按「下一首」还会把已清空的队列重新播起来。
+        let wav = std::env::temp_dir().join("rustmusic_engine_clear.wav");
+        write_test_wav(&wav, 1);
+        let h = spawn_loop();
+
+        h.send(PlayerCommand::PlayQueue {
+            songs: vec![song_for(&wav)],
+            start_index: 0,
+        });
+        h.send(PlayerCommand::Play);
+        assert!(
+            wait_until(|| h.meta.lock().unwrap().3.is_some(), 5_000),
+            "播放后应写入当前歌曲 id"
+        );
+
+        h.send(PlayerCommand::ReplaceQueue {
+            songs: Vec::new(),
+            keep_current: false,
+        });
+
+        let cleared = wait_until(
+            || {
+                let g = h.meta.lock().unwrap();
+                g.2 == 0 && g.3.is_none() && g.0.is_empty() && g.1.is_empty()
+            },
+            5_000,
+        );
+        assert!(cleared, "清空队列后标题/歌手/queue_len/current_song_id 都应被清空");
+        assert!(
+            !h.state.playing.load(Ordering::Relaxed),
+            "清空队列后应停止播放"
+        );
+
+        h.send(PlayerCommand::Shutdown);
+        std::fs::remove_file(&wav).ok();
     }
 }
