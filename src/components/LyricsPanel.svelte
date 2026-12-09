@@ -183,8 +183,13 @@
       });
   });
 
-  // 实时电平：驱动波形随音乐起伏。30 FPS 轮询一次，暂停时归零。
-  let level = $state(0);
+  // 实时电平：驱动波形随音乐起伏。
+  //
+  // **刻意不用 $state**：电平每秒更新 30 次，一旦进入 Svelte 响应式，
+  // 整个组件就会每帧重渲染，而卡片带 backdrop-filter: blur(36px)，
+  // 每次重渲染都要重新合成一次——表现就是整页闪烁（实测反馈）。
+  // 这里用普通变量 + rAF 直接驱动 canvas 绘制，完全绕过 Svelte 更新。
+  let level = 0;
   let levelRaf = 0;
   let lastLevelAt = 0;
 
@@ -194,13 +199,15 @@
     lastLevelAt = ts;
     if (!ps.playing) {
       level = 0;
+      drawWave(progressPct, 0);
       return;
     }
     visualApi
       .getAudioLevel()
       .then((v) => {
-        // 平滑一下：RMS 逐帧跳变很剧烈，直接赋值会让柱子抖动得不自然
+        // 平滑一下：RMS 逐帧跳变很剧烈，直接赋值会让柱子抖得不自然
         level = level * 0.5 + Math.max(0, Math.min(1, v)) * 0.5;
+        drawWave(progressPct, level);
       })
       .catch(() => {});
   }
@@ -245,8 +252,11 @@
     }
   }
 
-  // 进度、波形或能量变化时重绘
+  // 只在这两种低频变化时重绘：波形数据加载完成、播放进度更新（250ms 一次）。
+  // 高频的电平由 tickLevel 自己驱动，不经过这里。
   $effect(() => {
+    void wave;
+    void progressPct;
     drawWave(progressPct, level);
   });
 
@@ -373,7 +383,8 @@
           <SkipBack size={18} fill="currentColor" />
         </button>
         <button class="play-btn" onclick={togglePlay} title={ps.playing ? '暂停' : '播放'} aria-label={ps.playing ? '暂停' : '播放'}>
-          {#if ps.playing}<Pause size={20} fill="currentColor" />{:else}<Play size={20} fill="currentColor" />{/if}
+          <span class="play-ico" class:on={!ps.playing}><Play size={20} fill="currentColor" /></span>
+          <span class="play-ico" class:on={ps.playing}><Pause size={20} fill="currentColor" /></span>
         </button>
         <button class="icon-btn" onclick={next} title="下一首" aria-label="下一首">
           <SkipForward size={18} fill="currentColor" />
@@ -670,6 +681,7 @@
     border-color: var(--accent);
   }
   .play-btn {
+    position: relative;
     display: grid;
     place-items: center;
     width: 54px;
@@ -679,13 +691,28 @@
     background: #fff;
     color: #14161c;
     cursor: pointer;
-    transition: transform var(--t-fast) var(--ease), background var(--t-base) var(--ease);
+    transition: transform 140ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow var(--t-base) var(--ease);
   }
   .play-btn:hover {
-    transform: scale(1.06);
+    transform: scale(1.07);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
   }
   .play-btn:active {
-    transform: scale(0.97);
+    transform: scale(0.93);
+  }
+  .play-ico {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    opacity: 0;
+    transform: scale(0.55) rotate(-70deg);
+    transition: opacity 170ms var(--ease), transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    pointer-events: none;
+  }
+  .play-ico.on {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
   }
 
   .progress {

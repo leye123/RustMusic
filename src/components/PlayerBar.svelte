@@ -205,6 +205,27 @@
     if (barToastTimer) clearTimeout(barToastTimer);
   });
 
+  // ---- 音量浮层：点图标展开，鼠标离开后延迟收起 ----
+  let showVolume = $state(false);
+  let volumeHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function openVolume() {
+    if (volumeHideTimer) {
+      clearTimeout(volumeHideTimer);
+      volumeHideTimer = null;
+    }
+    showVolume = true;
+  }
+
+  /// 延迟收起：鼠标从图标移到浮层（或反向）时会短暂离开，立即收起会让面板闪烁
+  function scheduleHideVolume() {
+    if (volumeHideTimer) clearTimeout(volumeHideTimer);
+    volumeHideTimer = setTimeout(() => {
+      volumeHideTimer = null;
+      showVolume = false;
+    }, 420);
+  }
+
   function toggleMute() {
     // 静音/取消静音立即接管显示，不要被拖动后的本地音量残留挡住
     volumeDraft = null;
@@ -556,11 +577,13 @@
         title={ps.playing ? '暂停' : '播放'}
         aria-label={ps.playing ? '暂停' : '播放'}
       >
-        {#if ps.playing}
-          <Pause size={19} fill="currentColor" />
-        {:else}
+        <!-- 两个图标叠放做交叉淡入：{#if} 直接替换 DOM 无法过渡，会生硬跳变 -->
+        <span class="play-ico" class:on={!ps.playing}>
           <Play size={19} fill="currentColor" />
-        {/if}
+        </span>
+        <span class="play-ico" class:on={ps.playing}>
+          <Pause size={19} fill="currentColor" />
+        </span>
       </button>
       <button class="icon-btn" onclick={next} title="下一首" aria-label="下一首">
         <SkipForward size={19} fill="currentColor" />
@@ -623,7 +646,15 @@
     >
       <Mic2 size={18} />
     </button>
-    <div class="volume">
+    <div
+      class="volume"
+      role="group"
+      aria-label="音量"
+      onmouseenter={openVolume}
+      onmouseleave={scheduleHideVolume}
+      onfocusin={openVolume}
+      onfocusout={scheduleHideVolume}
+    >
       <button
         class="icon-btn"
         onclick={toggleMute}
@@ -632,17 +663,22 @@
       >
         <VolumeIcon size={18} />
       </button>
-      <input
-        type="range"
-        min="0"
-        max="100"
-        step="1"
-        value={displayVolume}
-        oninput={onVolume}
-        onchange={onVolumeCommit}
-        aria-label="音量"
-        aria-valuetext={`${displayVolume}%`}
-      />
+      {#if showVolume}
+        <div class="volume-pop">
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value={displayVolume}
+            oninput={onVolume}
+            onchange={onVolumeCommit}
+            aria-label="音量"
+            aria-valuetext={`${displayVolume}%`}
+          />
+          <span class="volume-num t-num">{displayVolume}</span>
+        </div>
+      {/if}
     </div>
   </div>
 </footer>
@@ -761,6 +797,7 @@
     gap: 10px;
   }
   .play-btn {
+    position: relative;
     display: grid;
     place-items: center;
     width: 44px;
@@ -770,14 +807,32 @@
     background: var(--accent);
     color: var(--accent-contrast);
     cursor: pointer;
-    transition: transform var(--t-fast) var(--ease), background var(--t-base) var(--ease);
+    /* 悬停放大、按下缩小：短时长 + 有回弹感的曲线，反馈要跟手 */
+    transition: transform 140ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      background var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease);
   }
-  .play-btn:hover {
+  .play-btn:hover:not(:disabled) {
     background: var(--accent-hover);
-    transform: scale(1.04);
+    transform: scale(1.07);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
   }
-  .play-btn:active {
-    transform: scale(0.98);
+  .play-btn:active:not(:disabled) {
+    transform: scale(0.93);
+  }
+  /* 图标交叉淡入 + 轻微旋转，避免 {#if} 造成的生硬跳变 */
+  .play-ico {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    opacity: 0;
+    transform: scale(0.55) rotate(-70deg);
+    transition: opacity 170ms var(--ease), transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    pointer-events: none;
+  }
+  .play-ico.on {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
   }
   .ctrl-mode {
     color: var(--text-faint);
@@ -876,9 +931,36 @@
     gap: 6px;
   }
   .volume {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 4px;
+  }
+  /* 点图标展开的浮层：平时不占宽度，播放器右侧更简洁 */
+  .volume-pop {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    right: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--panel);
+    box-shadow: var(--shadow-md);
+    animation: menu-in 160ms var(--ease);
+    z-index: 45;
+  }
+  .volume-num {
+    min-width: 22px;
+    font-size: 11px;
+    color: var(--text-muted);
+    text-align: right;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .volume-pop {
+      animation: none;
+    }
   }
   .volume input[type='range'] {
     -webkit-appearance: none;
@@ -1039,9 +1121,6 @@
     .player-bar {
       gap: 12px;
       padding: 0 16px;
-    }
-    .volume input[type='range'] {
-      width: 72px;
     }
   }
   @media (max-width: 1060px) {

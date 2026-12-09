@@ -48,4 +48,17 @@
     width: 100%;
     aspect-ratio: 1;
   }
+  .cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    /* 悬停微缩放由使用方通过 :global 触发，这里只声明过渡 */
+    transition: transform 320ms var(--ease);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .cover img {
+      transition: none;
+    }
+  }
 </style>

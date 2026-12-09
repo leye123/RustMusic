@@ -88,7 +88,16 @@
     will-change: transform;
   }
   .tile:hover .art {
-    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.38);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.44);
+  }
+  /* 悬停时封面轻微放大：配合上浮与 3D 倾斜，给出「被拿起来」的手感 */
+  .tile:hover :global(.cover img) {
+    transform: scale(1.06);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .tile:hover :global(.cover img) {
+      transform: none;
+    }
   }
   @media (prefers-reduced-motion: reduce) {
     .art {
