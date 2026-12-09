@@ -239,6 +239,8 @@
     onLyrics={() => (showNowPlaying = !showNowPlaying)}
     lyricsActive={showNowPlaying}
     {queueSignal}
+    queueOpen={showSideQueue}
+    ontogglequeue={toggleSideQueue}
   />
 </div>
 

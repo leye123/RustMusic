@@ -1,6 +1,6 @@
 <script lang="ts">
   import { convertFileSrc } from '@tauri-apps/api/core';
-  import { ListMusic, X, Trash2 } from '@lucide/svelte';
+  import { ListMusic, X, Trash2, Music2 } from '@lucide/svelte';
   import { playerApi } from '../services/player';
   import { mediaApi } from '../services/media';
   import { playerStore } from '../stores/player.svelte';
@@ -102,9 +102,11 @@
 
     <!-- 当前播放：大封面 + 信息（对齐参考图右栏的 CURATED ALBUM 区块） -->
     <div class="sq-now">
-      <div class="sq-cover">
+      <div class="sq-cover" class:empty={!cover}>
         {#if cover}
           <img src={cover} alt="专辑封面" />
+        {:else}
+          <Music2 size={44} strokeWidth={1.2} />
         {/if}
       </div>
       <p class="sq-now-label">正在播放</p>
@@ -208,10 +210,19 @@
   .sq-cover {
     width: 100%;
     aspect-ratio: 1;
+    display: grid;
+    place-items: center;
     border-radius: var(--r-lg);
     overflow: hidden;
     background: var(--panel-hover);
+    color: var(--text-faint);
     box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
+  }
+  /* 无封面时降低存在感：避免一个大空块占满右栏 */
+  .sq-cover.empty {
+    background: linear-gradient(145deg, var(--panel-hover), var(--panel));
+    box-shadow: none;
+    opacity: 0.7;
   }
   .sq-cover img {
     width: 100%;

@@ -18,8 +18,18 @@
     lyricsActive?: boolean;
     /// 托盘"播放队列"发来的打开计数（每次 +1 打开一次面板）
     queueSignal?: number;
+    /// 右侧常驻队列面板是否展开
+    queueOpen?: boolean;
+    /// 切换右侧队列面板（与顶栏按钮共用同一个入口）
+    ontogglequeue?: () => void;
   }
-  let { onLyrics, lyricsActive = false, queueSignal = 0 }: Props = $props();
+  let {
+    onLyrics,
+    lyricsActive = false,
+    queueSignal = 0,
+    queueOpen = false,
+    ontogglequeue,
+  }: Props = $props();
 
   let ps = $derived(playerStore.state);
   const durationSec = $derived(Math.max(ps.durationMs / 1000, 0));
@@ -334,7 +344,13 @@
     }
   }
 
+  /// 队列入口统一走右侧常驻面板：之前这里开的是另一个弹窗，
+  /// 用户在顶栏关掉侧栏后再点这个按钮，弹出的是不起眼的小窗，看起来像「没反应」。
   function toggleQueue() {
+    if (ontogglequeue) {
+      ontogglequeue();
+      return;
+    }
     showQueue = !showQueue;
     if (showQueue) void refreshQueue();
   }
@@ -552,9 +568,9 @@
       <button
         class="icon-btn ctrl-mode"
         onclick={toggleQueue}
-        class:is-active={showQueue}
-        title="播放队列"
-        aria-label="播放队列"
+        class:is-active={showQueue || queueOpen}
+        title={queueOpen ? '收起播放队列' : '播放队列'}
+        aria-label={queueOpen ? '收起播放队列' : '播放队列'}
       >
         <ListMusic size={17} />
       </button>
