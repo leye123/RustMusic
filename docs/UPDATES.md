@@ -45,6 +45,7 @@
 | 6 | P1/P2 云端一致性 | 新增 `sync_repo::upsert_search_results`：只补齐缺失字段（`COALESCE`），不覆盖已有值、不刷新 `synced_at`，命中时撤销失效标记；`find_remote_track(s)` 不再过滤 `is_deleted`（该标记表示「已不在你的云端库中」，不是平台下架） | 2 |
 | 7 | 前端 UI/UX 与可访问性 | `index.html` 首屏前注入主题脚本，消除深色用户浅色闪烁；`SongList` 补全表格语义与 `aria-rowcount` / `aria-rowindex`；队列面板、收藏分组头、歌单条目、歌词行全部改为原生按钮（消除嵌套交互元素、补空格键）；进度条 `aria-valuetext`；静音按钮 `aria-label` 随状态变化；`KugouPage` 去掉指向不存在文档的链接 | 0（无前端测试框架） |
 | 8 | 解码守卫、封面缓存、CI | 见第 2 节 | 8 |
+| 9 | P1 遗留项 | 云端去重保留可播放版本、歌词负缓存带 TTL、音频缓存先查缓存 + 有效性校验 + 2GB 上限 + 流式下载、关闭行为即时生效 | 5 |
 
 ### 2. 阶段 8 细节
 
@@ -76,30 +77,88 @@ Seek 的丢弃循环里更会永久占住控制线程，播放与所有命令全
 后端任务会先构建前端——`tauri.conf.json` 的 `frontendDist` 是 `../dist`，
 `generate_context!` 在编译期嵌入该目录，缺少前端产物时 `cargo test` 会直接编译失败。
 
-### 3. 验证状态（如实说明）
+### 3. 阶段 9 细节（P1 遗留项）
 
-- `cargo test`：168 项 lib + 2 项集成 + 3 项性能全部通过，0 失败（3 项 ignored 需要真实账号）；
+**云端去重不再替换可播放版本**（`providers/kugou/cloud.rs`）
+
+`dedupe_tracks` 合并「同一首歌的不同 hash」时用 `metadata_score` 决定保留哪一条。
+旧实现专辑 / 封面 / `album_audio_id` 三项等权，可能把用户已拥有（带 `album_audio_id`，
+能解析出播放地址）的版本替换成只有封面和专辑的版本——替换之后这首歌就播不出来了。
+现在 `album_audio_id` 权重为 8（其余各 1），可播放版本永远不会被无 id 的版本覆盖。
+
+**歌词失败不再永久缓存**（`commands/media.rs`）
+
+旧实现把「获取失败」写成一个空 `.lrc`，下次直接命中它，这首歌被永久当成「无歌词」。
+现在改为带时间戳的负缓存 `{hash}.lrc.miss`（TTL 24 小时）：有效期内不重复请求，
+过期后自动重试；拿到歌词时删除负缓存；上游返回空文本也按失败处理。
+
+**音频缓存：先查缓存、有效性校验、容量上限、流式下载**（`providers/kugou/playback.rs`）
+
+| 问题 | 旧实现 | 现在 |
+| --- | --- | --- |
+| 每次播放都联网 | 先 `resolve_audio_id` / `resolve_song_url` 再查缓存，命中缓存也要联网；直链有时效性，离线时已缓存的歌也判成不可播 | 先按文件名主干查缓存，命中即返回，不发任何网络请求 |
+| 损坏文件永不重下 | 只判断 `len() == 0`，1 字节 / 截断 / 错误页都算有效 | `audio_file_is_valid`：体积 ≥ 1KB 且开头不是 HTML / JSON；无效文件直接删除并重新下载 |
+| 整曲进内存 | `resp.bytes()` 读完整响应 | 按块流式写 `.part`，单文件上限 200MB（响应头声明超限直接拒绝），超限中止并清理 |
+| 缓存只增不减 | 无淘汰 | 下载成功后 `enforce_audio_cache_limit`：总容量上限 2GB，按修改时间从旧到新淘汰；刚下载的文件与正在播放的文件（Windows 句柄占用）不会被删；超过 24 小时的 `.part` 残留会被清理 |
+| 每次下载新建 Client | 每次 `Client::builder()` | `OnceLock` 共享客户端，连接池与 TLS 会话可复用 |
+
+**关闭按钮行为即时生效**（`lib.rs`）
+
+旧实现只在启动时读一次 `minimize_to_tray`，在设置页改完「关闭按钮行为」必须重启才生效。
+现在在 `CloseRequested` 事件里读当前设置。
+
+说明：审查报告 P1-7 提到的「窗口位置/尺寸从不持久化」与当前代码不符——
+`system/window.rs` 已实现保存/恢复，托盘退出时会保存；本轮只修了「设置需重启才生效」这一半。
+
+### 4. 验证状态（如实说明）
+
+- `cargo test`：173 项 lib + 2 项集成 + 3 项性能全部通过，0 失败（3 项 ignored 需要真实账号）；
 - `cargo clippy --all-targets`：通过（exit 0），仍有 23 条既有 warning，未启用 `-D warnings`；
 - `pnpm check`：0 error / 0 warning；`pnpm build`：通过；
 - 解码守卫的端到端测试做过回退验证：临时禁用预算 → 3 项失败；
   临时在 `Samples` 处清零累计计数 → `queue_of_only_bad_songs_stops_instead_of_looping_forever` 失败
   （30 秒内不会停止）；恢复后全部通过；
+- 阶段 9 的新测试同样做过回退验证：把 `album_audio_id` 权重改回等权 → 去重测试失败；
+  把缓存有效性判断改成「文件存在即有效」→ 2 项失败；恢复后全部通过；
 - 环形缓冲吞吐实测 33,333,624 样本/秒 ≈ 694.5x 实时@48kHz（debug 构建，阈值 10x）。
   **改动前没有基线数据，因此只报告「仍在阈值内」，不声称性能提升**；
 - **未验证**：GUI 交互（开发环境无法启动窗口）；`.github/workflows/ci.yml` 没有在真实 Actions 环境跑过
   （仓库当前没有远程）；前端改动只经过 `pnpm check` + `pnpm build`，没有自动化测试与人工点击测试。
 
-### 4. 待决与遗留
+### 5. 待决与遗留
+
+**需要用户决策**
 
 - `tauri.conf.json` 的 `csp` 仍为 `null`：错误的 CSP 会让整个窗口空白，而当前环境无法启动 GUI 验证，
   需要在真机确认后再启用；
 - `providers/kugou/community_auth.rs` 的社区登录默认值为 `AtomicBool::new(true)`，
-  与设置页文案「需显式启用」矛盾；改默认值会影响已登录用户，待决策；
+  与设置页文案「需显式启用」矛盾；改默认值会影响已登录用户；
+- `exit_behavior` 设置（`set_exit_behavior` 命令与前端 `setExitBehavior`）没有任何调用者，
+  属死代码：删除属于「删除功能」，需要批准后再动；
+- `set_cover_path` 与 `songs.cover_path` 列（P3-1）：删除列属于数据库迁移，需要批准。
+
+**本轮未处理的审查项（按报告编号）**
+
+- P1-12 `fetch_url_v5` 签名用真实 uid 计算 key、但请求参数不带 token / userid：
+  改动会影响逆向接口行为，本地无法验证正确性，需要真实账号验证后再动；
+- P2-2 `play_song` / `play_all` 把整库塞进队列，队列面板无虚拟滚动；
+- P2-5 Seek 从 0 线性解码丢弃（阶段 8 只加了死循环预算，没有改性能）；
+- P2-6 重采样按 packet 独立、边界不连续：改成有状态重采样器属于核心音频架构改动，需要先出方案；
+- P2-9 批量操作无事务、P2-10 同步无整体超时且 `RateLimiter` 持锁 sleep、
+  P2-11 `clear_cache` 是同步命令、P2-12 async 命令里调用阻塞的 `send_audio_sync`；
+- P2-15 `{#key currentPage}` 导致整页重挂载、P2-17 任务栏 `CoUninitialize` 可能不配对；
+- P3-2 / P3-3 / P3-4 / P3-5 / P3-6 / P3-7 / P3-8 / P3-12 / P3-15 代码质量与死代码项；
+- P0-3 的「硬编码密钥」属于逆向协议本身，不破坏兼容性的前提下无法修改。
+
+**工程遗留**
+
 - 前端没有测试框架（未引入 vitest，遵守「不引入不必要依赖」），`formatDuration` 等纯函数无测试；
 - 项目基线不是 rustfmt 干净的（`cargo fmt --check` 约 395 处差异），本轮没有做全项目格式化，
   新增代码保持 fmt 干净；
+- `cargo clippy` 仍有 23 条既有 warning，未启用 `-D warnings`；
 - 酷狗登录与音频 ID 解析仍走明文 HTTP（证书与主机名不匹配，改 https 会导致功能失效），
   已用白名单 + 护栏测试约束。
+
 
 ---
 

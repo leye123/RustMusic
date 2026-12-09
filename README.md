@@ -141,7 +141,7 @@ pnpm tauri build      # 打包 NSIS 安装程序
 | --- | --- |
 | 数据库（歌曲、歌单、设置） | `rustmusic.db` |
 | 本地封面缓存 | `covers/` |
-| 云端封面 / 歌词 / 音频缓存 | `remote_covers/`、`remote_lyrics/`、`remote_audio/` |
+| 云端封面 / 歌词 / 音频缓存 | `remote_covers/`、`remote_lyrics/`、`remote_audio/`（音频缓存总容量上限 2GB，超出按最旧淘汰；已缓存的歌播放时不再联网解析直链） |
 | 酷狗登录会话 | `kugou_session.json` |
 | 数据目录指针（迁移后） | `storage.json` |
 

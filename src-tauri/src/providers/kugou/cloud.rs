@@ -110,7 +110,11 @@ fn same_song_key(title: &str, artist: &str) -> String {
     format!("{}\u{1}{}", norm(title), norm(artist))
 }
 
-/// 歌曲信息的完整度：专辑/封面/id 越全越优先
+/// 歌曲信息的完整度：专辑/封面/id 越全越优先。
+///
+/// `album_audio_id` 的权重远高于其余字段：它决定这首歌能不能解析出播放地址。
+/// 旧实现三项等权，可能把用户已拥有（带 id）的版本替换成只有封面/专辑的版本，
+/// 替换之后这首歌就播不出来了。
 fn metadata_score(t: &RemoteTrack) -> u8 {
     let mut score = 0;
     if !t.album.trim().is_empty() {
@@ -120,7 +124,7 @@ fn metadata_score(t: &RemoteTrack) -> u8 {
         score += 1;
     }
     if t.album_audio_id.is_some() {
-        score += 1;
+        score += 8;
     }
     score
 }
@@ -1255,6 +1259,51 @@ mod tests {
         assert_eq!(out[1].album, "《合伙人》电视剧插曲");
         assert_eq!(out[1].duration, 258);
         assert_eq!(out[2].title, "Promise");
+    }
+
+    #[test]
+    fn dedupe_keeps_playable_version_over_richer_metadata() {
+        // 回归：合并同一首歌时，带 album_audio_id（可解析播放地址）的版本必须保留。
+        // 旧实现三项等权，会把用户已拥有的版本替换成只有封面/专辑的版本，替换后播不出来。
+        let mk = |hash: &str, id: Option<i64>, album: &str, cover: Option<&str>| RemoteTrack {
+            id: 0,
+            provider_id: "kugou".into(),
+            remote_id: hash.into(),
+            album_audio_id: id,
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+            album: album.into(),
+            duration: 269,
+            cover_url: cover.map(String::from),
+            external_url: None,
+            added_at: None,
+            synced_at: 0,
+        };
+
+        // 可播放版本先出现，"信息更全但没有 id"的版本后出现
+        let out = dedupe_tracks(vec![
+            mk("owned", Some(123456), "", None),
+            mk("unowned", None, "叶惠美", Some("https://img/1.jpg")),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].remote_id, "owned", "必须保留带 album_audio_id 的版本");
+        assert_eq!(out[0].album_audio_id, Some(123456));
+
+        // 顺序反过来也一样
+        let out = dedupe_tracks(vec![
+            mk("unowned", None, "叶惠美", Some("https://img/1.jpg")),
+            mk("owned", Some(123456), "", None),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].remote_id, "owned");
+
+        // 两条都有 id：仍按信息完整度取更全的
+        let out = dedupe_tracks(vec![
+            mk("a", Some(1), "", None),
+            mk("b", Some(2), "叶惠美", Some("https://img/1.jpg")),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].remote_id, "b");
     }
 
     #[test]

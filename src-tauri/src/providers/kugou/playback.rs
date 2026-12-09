@@ -28,6 +28,152 @@ const URL_ROUTER: &str = "trackercdn.kugou.com";
 const PRIV_URL_ROUTER: &str = "tracker.kugou.com";
 const DOWNLOAD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36";
 
+/// 音频缓存文件的最小有效体积：小于它的文件一定是下载中断或错误页
+const MIN_AUDIO_BYTES: u64 = 1024;
+/// 单首曲目下载上限：防止异常地址（或被劫持的响应）把内存与磁盘撑爆
+const MAX_AUDIO_BYTES: u64 = 200 * 1024 * 1024;
+/// 音频缓存总容量上限：超出后按修改时间从旧到新淘汰
+const MAX_AUDIO_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// `.part` 残留超过这个时间就视为死文件（正在下载的 `.part` 不会被误删）
+const STALE_PART_SECS: u64 = 24 * 60 * 60;
+
+/// 下载用的共享 HTTP 客户端：连接池与 TLS 会话可以复用。
+///
+/// 旧实现每次下载都新建 `reqwest::Client`，连接与 TLS 握手全部重做。
+fn download_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(180))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// 封面下载用的共享客户端（超时更短）
+fn cover_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// 缓存文件是否是有效音频：体积够大，且开头不是 HTML / JSON 错误页。
+///
+/// 旧实现只判断 `len() == 0`：一个 1 字节、被截断或被错误页覆盖的文件会被永久
+/// 当成有效缓存，这首歌再也播不出来、也不会重新下载。
+fn audio_file_is_valid(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() < MIN_AUDIO_BYTES {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let n = match f.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    !looks_like_error_page(&buf[..n])
+}
+
+/// 响应体开头是否是错误页（HTML / JSON），而不是音频数据
+fn looks_like_error_page(head: &[u8]) -> bool {
+    head.starts_with(b"<") || head.starts_with(b"<!DOCTYPE") || head.starts_with(b"{")
+}
+
+/// 取出某个 hash 已缓存的有效音频；顺带删除同名但无效的文件。
+///
+/// 返回 `None` 表示没有可用缓存，需要重新下载。扩展名由接口决定
+/// （mp3 / flac / m4a…），所以按文件名主干匹配而不是拼死扩展名。
+fn take_valid_cached_audio(cache_root: &Path, stem: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(cache_root).ok()?;
+    let mut hit: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) == Some("part") {
+            continue;
+        }
+        let same = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case(stem))
+            .unwrap_or(false);
+        if !same {
+            continue;
+        }
+        if audio_file_is_valid(&p) {
+            if hit.is_none() {
+                hit = Some(p);
+            }
+        } else {
+            // 无效缓存必须删掉：否则它会一直被当成"已缓存"，这首歌永远播不出来
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    hit
+}
+
+/// 清理超出容量上限的音频缓存：按修改时间从旧到新删，直到总大小回到上限以内。
+///
+/// `keep` 是刚下载的文件，永远不删。Windows 上正在播放的文件句柄被占用，
+/// `remove_file` 会失败并被跳过，因此不需要额外判断"是否正在使用"。
+fn enforce_audio_cache_limit(cache_root: &Path, keep: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(cache_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if p.extension().and_then(|e| e.to_str()) == Some("part") {
+            let age = now
+                .duration_since(modified)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if age > STALE_PART_SECS {
+                let _ = std::fs::remove_file(&p);
+            }
+            continue;
+        }
+        total += meta.len();
+        files.push((p, meta.len(), modified));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, t)| *t);
+    for (p, size, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if p == keep {
+            continue;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
 /// 播放地址信息（字段对齐 Dart SongUrl）
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -713,6 +859,13 @@ pub async fn ensure_cached_audio_async(
     remote_id: &str,
 ) -> Result<PathBuf> {
     let hash = norm_hash(remote_id);
+    let stem = sanitize_cache_name(&hash);
+    // 先查本地缓存：命中就不发任何网络请求。
+    // 旧实现每次播放都要先解析直链（resolve_audio_id / resolve_song_url），
+    // 即使文件早已缓存也要联网；直链有时效性，离线时会把已缓存的歌也判成不可播。
+    if let Some(hit) = take_valid_cached_audio(cache_root, &stem) {
+        return Ok(hit);
+    }
     let album_audio_id = {
         let conn = db
             .conn
@@ -746,13 +899,10 @@ pub async fn ensure_cached_audio_async(
         .filter(|e| !e.is_empty())
         .unwrap_or_else(|| "mp3".to_string());
 
-    let file = cache_root.join(format!("{}.{}", sanitize_cache_name(&hash), ext));
-    let need_download = std::fs::metadata(&file)
-        .map(|m| m.len() == 0)
-        .unwrap_or(true);
-    if need_download {
-        download_audio(&url, &file).await?;
-    }
+    let file = cache_root.join(format!("{}.{}", stem, ext));
+    download_audio(&url, &file).await?;
+    // 下载成功后做一次容量淘汰，避免缓存目录只增不减
+    enforce_audio_cache_limit(cache_root, &file, MAX_AUDIO_CACHE_BYTES);
     Ok(file)
 }
 
@@ -792,11 +942,7 @@ pub async fn download_cover(url: &str, file: &Path) -> Result<()> {
             .await
             .map_err(|e| ProviderError::Other(format!("创建封面缓存目录失败: {}", e)))?;
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| ProviderError::Network(format!("封面下载客户端初始化失败: {}", e)))?;
-    let resp = client
+    let resp = cover_client()
         .get(url)
         .header("User-Agent", DOWNLOAD_UA)
         .send()
@@ -846,17 +992,16 @@ pub fn audio_cache_dir(app_data_dir: &Path) -> PathBuf {
 }
 
 /// 下载音频到本地缓存（先写 .part 再原子改名，避免半截文件被播放）
+///
+/// 流式写入磁盘：旧实现 `resp.bytes()` 会把整首歌读进内存，异常地址可以轻松把内存撑爆；
+/// 这里按块写文件，并强制单文件体积上限（响应头声明超限就直接拒绝，不必先下载再发现）。
 pub async fn download_audio(url: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| ProviderError::Other(format!("创建音频缓存目录失败: {}", e)))?;
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| ProviderError::Network(format!("下载客户端初始化失败: {}", e)))?;
-    let resp = client
+    let mut resp = download_client()
         .get(url)
         .header("User-Agent", DOWNLOAD_UA)
         .header("Accept", "*/*")
@@ -869,23 +1014,59 @@ pub async fn download_audio(url: &str, dest: &Path) -> Result<()> {
             resp.status()
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| ProviderError::Network(format!("读取音频数据失败: {}", e)))?;
-    // 空文件或 HTML 错误页都不是有效音频
-    if bytes.len() < 1024 {
-        return Err(ProviderError::Other("下载到的音频数据为空或过小".into()));
-    }
-    let head = &bytes[..bytes.len().min(512)];
-    if head.starts_with(b"<") || head.starts_with(b"<!DOCTYPE") {
-        return Err(ProviderError::Other("下载到的内容不是音频（可能是版权提示页）".into()));
+    if let Some(len) = resp.content_length() {
+        if len > MAX_AUDIO_BYTES {
+            return Err(ProviderError::Other(format!(
+                "音频体积 {} MB 超过单曲上限 {} MB",
+                len / 1024 / 1024,
+                MAX_AUDIO_BYTES / 1024 / 1024
+            )));
+        }
     }
 
     let tmp = dest.with_extension("part");
-    tokio::fs::write(&tmp, &bytes)
+    let mut file = tokio::fs::File::create(&tmp)
         .await
         .map_err(|e| ProviderError::Other(format!("写入音频缓存失败: {}", e)))?;
+    let mut total: u64 = 0;
+    let mut head: Vec<u8> = Vec::with_capacity(512);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ProviderError::Network(format!("读取音频数据失败: {}", e)))?
+    {
+        total += chunk.len() as u64;
+        if total > MAX_AUDIO_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ProviderError::Other(format!(
+                "音频体积超过单曲上限 {} MB，已中止下载",
+                MAX_AUDIO_BYTES / 1024 / 1024
+            )));
+        }
+        if head.len() < 512 {
+            let take = (512 - head.len()).min(chunk.len());
+            head.extend_from_slice(&chunk[..take]);
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
+            .await
+            .map_err(|e| ProviderError::Other(format!("写入音频缓存失败: {}", e)))?;
+    }
+    tokio::io::AsyncWriteExt::flush(&mut file)
+        .await
+        .map_err(|e| ProviderError::Other(format!("写入音频缓存失败: {}", e)))?;
+    drop(file);
+
+    // 空文件或 HTML / JSON 错误页都不是有效音频：删掉 .part，避免残留被当成缓存
+    if total < MIN_AUDIO_BYTES {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ProviderError::Other("下载到的音频数据为空或过小".into()));
+    }
+    if looks_like_error_page(&head) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ProviderError::Other("下载到的内容不是音频（可能是版权提示页）".into()));
+    }
+
     tokio::fs::rename(&tmp, dest)
         .await
         .map_err(|e| ProviderError::Other(format!("保存音频缓存失败: {}", e)))?;
@@ -934,6 +1115,98 @@ mod tests {
             crypto::SONG_URL_SIGN_SALT
         ));
         assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn audio_file_is_valid_rejects_empty_truncated_and_error_pages() {
+        // 回归：旧实现只判断 len() == 0，1 字节 / 被截断 / 错误页都会被永久当成有效缓存，
+        // 这首歌再也播不出来、也不会重新下载。
+        let dir = std::env::temp_dir().join("rm_audio_valid_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty = dir.join("empty.mp3");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(!audio_file_is_valid(&empty), "空文件必须判为无效");
+
+        let tiny = dir.join("tiny.mp3");
+        std::fs::write(&tiny, vec![0u8; 512]).unwrap();
+        assert!(!audio_file_is_valid(&tiny), "小于最小体积的文件必须判为无效");
+
+        let html = dir.join("html.mp3");
+        std::fs::write(&html, format!("<!DOCTYPE html>{}", "x".repeat(2048))).unwrap();
+        assert!(!audio_file_is_valid(&html), "HTML 错误页必须判为无效");
+
+        let json = dir.join("json.mp3");
+        std::fs::write(&json, format!("{{\"err\":1}}{}", "x".repeat(2048))).unwrap();
+        assert!(!audio_file_is_valid(&json), "JSON 错误页必须判为无效");
+
+        let ok = dir.join("ok.mp3");
+        std::fs::write(&ok, vec![0xFFu8; 4096]).unwrap();
+        assert!(audio_file_is_valid(&ok), "正常体积的二进制内容应判为有效");
+
+        assert!(!audio_file_is_valid(&dir.join("missing.mp3")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn take_valid_cached_audio_removes_broken_files_and_ignores_part() {
+        let dir = std::env::temp_dir().join("rm_audio_take_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 只有损坏文件：必须返回 None 并把它删掉
+        let bad = dir.join("abc123.mp3");
+        std::fs::write(&bad, b"tiny").unwrap();
+        assert!(take_valid_cached_audio(&dir, "abc123").is_none());
+        assert!(!bad.exists(), "无效缓存必须删除，否则会一直播不出来");
+
+        // 有效文件：命中（扩展名由接口决定，按主干匹配；hash 大小写不敏感）
+        let good = dir.join("abc123.flac");
+        std::fs::write(&good, vec![0xFFu8; 4096]).unwrap();
+        let hit = take_valid_cached_audio(&dir, "ABC123").expect("应命中有效缓存");
+        assert_eq!(hit, good);
+
+        // .part 是下载中的临时文件，不能当成缓存命中
+        let part = dir.join("zzz.part");
+        std::fs::write(&part, vec![0xFFu8; 4096]).unwrap();
+        assert!(take_valid_cached_audio(&dir, "zzz").is_none());
+        assert!(part.exists(), ".part 不应被当成缓存删除");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforce_audio_cache_limit_evicts_oldest_and_keeps_current() {
+        let dir = std::env::temp_dir().join("rm_audio_limit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let mut paths = Vec::new();
+        for (n, name) in ["a.mp3", "b.mp3", "c.mp3", "d.mp3"].iter().enumerate() {
+            let p = dir.join(name);
+            std::fs::write(&p, vec![0u8; 1000]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(base + Duration::from_secs(n as u64 * 60)).unwrap();
+            paths.push(p);
+        }
+
+        // 总 4000、上限 2500：删掉最旧的 a、b，保留 keep（d）与较新的 c
+        enforce_audio_cache_limit(&dir, &paths[3], 2500);
+        assert!(!paths[0].exists(), "最旧的文件应被淘汰");
+        assert!(!paths[1].exists(), "次旧的文件应被淘汰");
+        assert!(paths[2].exists(), "较新的文件应保留");
+        assert!(paths[3].exists(), "keep 指定的文件必须保留");
+
+        // 残留超过 24 小时的 .part 会被清理
+        let part = dir.join("stale.part");
+        std::fs::write(&part, vec![0u8; 10]).unwrap();
+        let f = std::fs::File::options().write(true).open(&part).unwrap();
+        f.set_modified(base - Duration::from_secs(48 * 3600)).unwrap();
+        enforce_audio_cache_limit(&dir, &paths[3], 2500);
+        assert!(!part.exists(), "超过 24 小时的 .part 残留应被清理");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

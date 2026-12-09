@@ -150,12 +150,6 @@ pub fn run() {
                 }));
             }
 
-            // 读取退出行为设置（在 move state 之前）
-            let minimize_on_close = {
-                let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-                settings_repo::get_or(&conn, "minimize_to_tray", "true").unwrap_or_else(|_| "true".into()) == "true"
-            };
-
             // 恢复酷狗社区登录会话（token 存用户数据目录，不写入 SQLite）
             state.providers.kugou_community_auth().init_data_dir(data_dir.clone());
 
@@ -166,11 +160,25 @@ pub fn run() {
                 if let Some(s) = app.try_state::<AppState>() {
                     window_state::restore_window_state(&window, &s);
                 }
-                // 关闭按钮：按设置最小化到托盘或退出
+                // 关闭按钮：按设置最小化到托盘或退出。
+                // 每次关闭都重新读设置：旧实现只在启动时读一次，
+                // 在设置页改完「关闭按钮行为」必须重启应用才生效。
                 let window_clone = window.clone();
+                let app_handle = app.handle().clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        if minimize_on_close {
+                        let minimize = app_handle
+                            .try_state::<AppState>()
+                            .and_then(|s| {
+                                let conn = s.db.conn.lock().ok()?;
+                                Some(
+                                    settings_repo::get_or(&conn, "minimize_to_tray", "true")
+                                        .ok()?
+                                        == "true",
+                                )
+                            })
+                            .unwrap_or(true);
+                        if minimize {
                             api.prevent_close();
                             let _ = window_clone.hide();
                         }

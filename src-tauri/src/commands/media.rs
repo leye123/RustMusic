@@ -8,6 +8,27 @@ use crate::database::repositories::{song_repo, sync_repo};
 use crate::lyrics::{load_lyrics, Lyrics};
 use crate::state::AppState;
 
+/// 歌词负缓存（"上次没拿到歌词"）的有效期：24 小时
+const LYRICS_MISS_TTL_SECS: u64 = 24 * 60 * 60;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 负缓存是否仍在有效期内（文件不存在或内容无法解析时一律视为已过期，允许重试）
+fn negative_cache_is_fresh(path: &Path, ttl_secs: u64) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(stamp) = text.trim().parse::<u64>() else {
+        return false;
+    };
+    now_secs().saturating_sub(stamp) < ttl_secs
+}
+
 /// 根据歌曲 id 加载歌词。
 /// - 本地歌曲：读取同名 .lrc
 /// - 云端歌曲（负数 id）：在线搜索歌词并缓存为 LRC
@@ -35,12 +56,19 @@ pub async fn get_lyrics(state: State<'_, AppState>, song_id: i64) -> Result<Lyri
     };
 
     let dir = state.data_dir.join("remote_lyrics");
-    let file = dir.join(format!(
-        "{}.lrc",
-        crate::providers::kugou::playback::sanitize_cache_name(&track.remote_id)
-    ));
+    let stem = crate::providers::kugou::playback::sanitize_cache_name(&track.remote_id);
+    let file = dir.join(format!("{}.lrc", stem));
+    let miss = dir.join(format!("{}.lrc.miss", stem));
+    // 已有歌词：直接用。空文件不算——旧实现把"获取失败"写成空 .lrc，
+    // 之后每次都命中它，这首歌被永久当成"无歌词"，上游恢复后也再也拿不到。
     if let Ok(text) = std::fs::read_to_string(&file) {
-        return Ok(crate::lyrics::lrc::parse(&text));
+        if !text.trim().is_empty() {
+            return Ok(crate::lyrics::lrc::parse(&text));
+        }
+    }
+    // 负缓存未过期：不重复请求
+    if negative_cache_is_fresh(&miss, LYRICS_MISS_TTL_SECS) {
+        return Ok(Lyrics::empty());
     }
 
     let keyword = if track.artist.trim().is_empty() {
@@ -58,15 +86,17 @@ pub async fn get_lyrics(state: State<'_, AppState>, song_id: i64) -> Result<Lyri
         )
         .await
     {
-        Ok(lrc) => {
+        Ok(lrc) if !lrc.trim().is_empty() => {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(&file, &lrc);
+            let _ = std::fs::remove_file(&miss);
             Ok(crate::lyrics::lrc::parse(&lrc))
         }
-        Err(_) => {
-            // 记录"无歌词"，避免每次切歌都重新请求
+        _ => {
+            // 记录"本次没拿到歌词"并带时间戳：TTL 内不重复请求，过期后自动重试。
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(&file, "");
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::write(&miss, now_secs().to_string());
             Ok(Lyrics::empty())
         }
     }
@@ -317,4 +347,36 @@ pub async fn prefetch_remote_covers(
         }
     }
     Ok(downloaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_cache_is_fresh_only_within_ttl() {
+        // 回归：旧实现把歌词获取失败写成空 .lrc 并永久当成"无歌词"，
+        // 上游恢复后也再也拿不到歌词。负缓存必须带时间戳并能过期。
+        let dir = std::env::temp_dir().join("rm_lyrics_miss_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let miss = dir.join("x.lrc.miss");
+
+        // 文件不存在：视为过期，可以请求
+        assert!(!negative_cache_is_fresh(&miss, 60));
+
+        // 刚写入：新鲜，不重复请求
+        std::fs::write(&miss, now_secs().to_string()).unwrap();
+        assert!(negative_cache_is_fresh(&miss, 60));
+
+        // 超过 TTL：过期，重新请求
+        std::fs::write(&miss, now_secs().saturating_sub(7_200).to_string()).unwrap();
+        assert!(!negative_cache_is_fresh(&miss, 60));
+
+        // 内容损坏：按过期处理，不能永久卡住
+        std::fs::write(&miss, "not-a-number").unwrap();
+        assert!(!negative_cache_is_fresh(&miss, 60));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
