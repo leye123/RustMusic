@@ -58,7 +58,8 @@
   let searchQuery = $state('');
   let showNowPlaying = $state(false);
   let theme = $state<Theme>('dark');
-  let sidebarCollapsed = $state(false);
+  /// 默认折叠成窄图标栏（对齐参考图的主界面结构），用户展开后会被记住
+  let sidebarCollapsed = $state(true);
   /// 右侧常驻播放队列（参考图的主界面结构），默认开启，可关闭并持久化
   let showSideQueue = $state(true);
   let appInfo = $state<AppInfo | null>(null);

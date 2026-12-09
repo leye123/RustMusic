@@ -141,6 +141,29 @@
   );
 
   let favDone = $state(false);
+
+  // 当前歌曲完整信息：收藏与规格标签都需要（播放状态里只有 id/标题）
+  let currentSong = $state<{ localPath: string | null; sourceType: string } | null>(null);
+  $effect(() => {
+    const id = ps.currentSongId;
+    if (id === null || id === undefined) {
+      currentSong = null;
+      return;
+    }
+    playerApi
+      .getCurrentSong()
+      .then((s) => (currentSong = s))
+      .catch(() => (currentSong = null));
+  });
+
+  /// 音频格式：从文件扩展名推断。真实解码格式需要后端额外暴露，这里不假装精确。
+  const formatLabel = $derived.by(() => {
+    const p = currentSong?.localPath;
+    if (!p) return null;
+    const ext = p.split('.').pop()?.toUpperCase() ?? '';
+    return ['FLAC', 'MP3', 'WAV', 'AAC', 'M4A', 'OGG', 'OPUS'].includes(ext) ? ext : null;
+  });
+
   async function addFavorite() {
     if (ps.currentSongId === null) return;
     const song = await playerApi.getCurrentSong().catch(() => null);
@@ -271,6 +294,14 @@
           <div class="bar-fill" style="width:{progressPct}%"></div>
         </div>
         <span class="time t-num">{formatDuration(durationSec)}</span>
+      </div>
+
+      <!-- 规格标签（对齐参考图底部右侧那一排小标签） -->
+      <div class="specs">
+        <span class="spec"><Heart size={11} /> {favDone ? '已收藏' : '收藏'}</span>
+        {#if formatLabel}<span class="spec">{formatLabel}</span>{/if}
+        <span class="spec">队列 {ps.queueLen}</span>
+        <span class="spec">{modeTitle}</span>
       </div>
     </footer>
   </div>
@@ -574,6 +605,27 @@
     border-radius: var(--r-full);
     background: #fff;
     transition: width 250ms linear;
+  }
+
+  .specs {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .spec {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: var(--r-full);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.45);
   }
 
   /* 窄窗口：改为上下堆叠，保证封面与信息都不被压扁 */

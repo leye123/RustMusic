@@ -108,8 +108,27 @@
     padding: 0 10px;
     transition: width var(--t-base) var(--ease);
   }
+  /* 折叠态：窄图标栏（参考图 1 的左侧形态） */
   .sidebar.collapsed {
-    width: 64px;
+    width: 68px;
+    padding: 0 8px;
+  }
+  /* 折叠后用细线分隔分组，替代被隐藏的分组标题 */
+  .sidebar.collapsed .nav-group + .nav-group {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-soft);
+  }
+  .sidebar.collapsed .nav-item {
+    height: 42px;
+    border-radius: var(--r-md);
+  }
+  /* 折叠态悬停：图标略放大，配合 title 提示功能名 */
+  .sidebar.collapsed .nav-item:hover :global(svg) {
+    transform: scale(1.08);
+  }
+  .sidebar.collapsed .nav-item :global(svg) {
+    transition: transform var(--t-fast) var(--ease);
   }
   .sidebar.collapsed .brand-text,
   .sidebar.collapsed .nav-label,
@@ -118,9 +137,7 @@
   .sidebar.collapsed .nav-group-title {
     display: none;
   }
-  .sidebar.collapsed .nav-group + .nav-group {
-    margin-top: 10px;
-  }
+
   .sidebar.collapsed .brand,
   .sidebar.collapsed .nav-item,
   .sidebar.collapsed .foot {

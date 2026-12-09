@@ -1,6 +1,6 @@
 <script lang="ts">
   import { convertFileSrc } from '@tauri-apps/api/core';
-  import { ListMusic, X, Trash2, Music2 } from '@lucide/svelte';
+  import { ListMusic, X, Trash2, Music2, XCircle } from '@lucide/svelte';
   import { playerApi } from '../services/player';
   import { mediaApi } from '../services/media';
   import { playerStore } from '../stores/player.svelte';
@@ -81,6 +81,15 @@
     playerApi.playIndex(i).then((s) => playerStore.update(s)).catch(console.error);
   }
 
+  async function removeAt(i: number) {
+    try {
+      playerStore.update(await playerApi.queueRemove(i));
+      await refresh();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
   async function clear() {
     try {
       playerStore.update(await playerApi.queueClear());
@@ -132,20 +141,29 @@
       {:else}
         <div class="sq-virtual" style="height:{queue.length * ROW}px">
           {#each visible as { song, i } (song.id + '-' + i)}
-            <button
+            <div
               class="sq-row"
               class:active={song.id === ps.currentSongId}
               style="top:{i * ROW}px"
-              onclick={() => playIndex(i)}
-              title={song.title}
+              role="listitem"
             >
-              <span class="sq-idx">{song.id === ps.currentSongId ? '▶' : i + 1}</span>
-              <span class="sq-row-text">
-                <span class="sq-row-title truncate">{song.title}</span>
-                <span class="sq-row-artist truncate">{song.artist || '未知艺术家'}</span>
-              </span>
-              <span class="sq-row-time t-num">{formatDuration(song.duration)}</span>
-            </button>
+              <button class="sq-play" onclick={() => playIndex(i)} title={song.title}>
+                <span class="sq-idx">{song.id === ps.currentSongId ? '▶' : i + 1}</span>
+                <span class="sq-row-text">
+                  <span class="sq-row-title truncate">{song.title}</span>
+                  <span class="sq-row-artist truncate">{song.artist || '未知艺术家'}</span>
+                </span>
+                <span class="sq-row-time t-num">{formatDuration(song.duration)}</span>
+              </button>
+              <button
+                class="sq-remove"
+                onclick={() => removeAt(i)}
+                title="移出队列"
+                aria-label={`把 ${song.title} 移出队列`}
+              >
+                <XCircle size={14} />
+              </button>
+            </div>
           {/each}
         </div>
       {/if}
@@ -289,6 +307,19 @@
     left: 0;
     right: 0;
     height: 46px;
+    display: flex;
+    align-items: center;
+    border-radius: var(--r-sm);
+    transition: background var(--t-fast) var(--ease);
+  }
+  .sq-row:hover {
+    background: var(--panel-hover);
+  }
+  /* 整行可点播放；移出按钮独立存在，避免 button 嵌套 */
+  .sq-play {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
     display: grid;
     grid-template-columns: 20px minmax(0, 1fr) 40px;
     align-items: center;
@@ -297,13 +328,34 @@
     border: none;
     border-radius: var(--r-sm);
     background: transparent;
-    color: var(--text);
+    color: inherit;
+    font: inherit;
     text-align: left;
     cursor: pointer;
-    transition: background var(--t-fast) var(--ease);
   }
-  .sq-row:hover {
+  .sq-remove {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    margin-right: 6px;
+    flex-shrink: 0;
+    border: none;
+    border-radius: var(--r-xs);
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+  }
+  /* 悬停与键盘聚焦都要显示，否则键盘用户看不到这个操作 */
+  .sq-row:hover .sq-remove,
+  .sq-row:focus-within .sq-remove {
+    opacity: 1;
+  }
+  .sq-remove:hover {
     background: var(--panel-hover);
+    color: var(--danger);
   }
   .sq-row.active {
     background: var(--accent-soft);
