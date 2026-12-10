@@ -3,3 +3,4 @@ pub mod directory_repo;
 pub mod playlist_repo;
 pub mod sync_repo;
 pub mod settings_repo;
+pub mod lyric_offset_repo;

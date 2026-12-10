@@ -75,6 +75,27 @@ pub fn save_window_state(app: tauri::AppHandle, state: State<'_, AppState>) -> R
     Ok(())
 }
 
+/// 显示主窗口：迷你面板双击、托盘菜单共用同一路径（挂起态会先唤醒再显示）
+#[tauri::command]
+pub fn show_main_window(app: tauri::AppHandle) {
+    // 面板本来就悬在主窗口上方，不收起会挡住刚显示出来的窗口
+    crate::system::mini::hide(&app);
+    crate::system::lifecycle::show_main_window(&app);
+}
+
+/// 设置睡眠定时器（minutes = null/0 表示取消），返回剩余秒数
+#[tauri::command]
+pub fn set_sleep_timer(app: tauri::AppHandle, minutes: Option<u32>) -> u64 {
+    crate::system::sleep_timer::set(&app, minutes);
+    crate::system::sleep_timer::remaining_secs()
+}
+
+/// 查询睡眠定时器剩余秒数（0 表示未启用）
+#[tauri::command]
+pub fn get_sleep_timer() -> u64 {
+    crate::system::sleep_timer::remaining_secs()
+}
+
 /// 最小化到托盘
 #[tauri::command]
 pub fn minimize_to_tray(app: tauri::AppHandle) -> Result<(), AppError> {

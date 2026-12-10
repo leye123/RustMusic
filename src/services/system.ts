@@ -27,6 +27,17 @@ export const systemApi = {
   async minimizeToTray(): Promise<void> {
     return invoke('minimize_to_tray');
   },
+  /** 迷你面板 / 托盘需要把主窗口叫出来时用它（挂起态会先唤醒） */
+  async showMainWindow(): Promise<void> {
+    return invoke('show_main_window');
+  },
+  /** 睡眠定时器：minutes 传 null 表示取消，返回剩余秒数 */
+  async setSleepTimer(minutes: number | null): Promise<number> {
+    return invoke('set_sleep_timer', { minutes });
+  },
+  async getSleepTimer(): Promise<number> {
+    return invoke('get_sleep_timer');
+  },
   async saveWindowState(): Promise<void> {
     return invoke('save_window_state');
   },

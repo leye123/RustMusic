@@ -4,7 +4,7 @@ use std::path::Path;
 
 use tauri::State;
 
-use crate::database::repositories::{song_repo, sync_repo};
+use crate::database::repositories::{lyric_offset_repo, song_repo, sync_repo};
 use crate::lyrics::{load_lyrics, Lyrics};
 use crate::state::AppState;
 
@@ -353,6 +353,27 @@ pub async fn prefetch_remote_covers(
         }
     }
     Ok(downloaded)
+}
+
+/// 读取某首歌的歌词时间轴偏移（毫秒）。0 表示用户没调过。
+#[tauri::command]
+pub fn get_lyric_offset(state: State<'_, AppState>, song_id: i64) -> Result<i64, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    lyric_offset_repo::get(&conn, song_id).map_err(|e| e.to_string())
+}
+
+/// 保存歌词时间轴偏移（毫秒），返回实际写入的值（已限幅）。
+#[tauri::command]
+pub fn set_lyric_offset(
+    state: State<'_, AppState>,
+    song_id: i64,
+    offset_ms: i64,
+) -> Result<i64, String> {
+    // 限幅 ±30s：再大就不是"微调"了，多半是点错或歌词文件本身错位
+    let offset = offset_ms.clamp(-30_000, 30_000);
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    lyric_offset_repo::set(&conn, song_id, offset).map_err(|e| e.to_string())?;
+    Ok(offset)
 }
 
 #[cfg(test)]

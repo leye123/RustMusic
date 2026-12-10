@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
 
 pub const LABEL: &str = "mini";
-const WIDTH: f64 = 378.0;
-const HEIGHT: f64 = 120.0;
+// 比原来高 28px：多一行音量 + 播放模式，仍然只是任务栏上方的一条窄面板
+const WIDTH: f64 = 420.0;
+const HEIGHT: f64 = 148.0;
 /// 鼠标离开面板多久后隐藏
 const HIDE_DELAY_MS: u64 = 420;
 

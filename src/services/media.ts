@@ -25,6 +25,14 @@ export const mediaApi = {
   ): Promise<Record<string, string>> {
     return invoke('remote_cover_paths', { remoteIds, prefetch });
   },
+  /** 歌词时间轴偏移（毫秒）：用户手动微调，按歌曲持久化 */
+  async getLyricOffset(songId: number): Promise<number> {
+    return invoke('get_lyric_offset', { songId });
+  },
+  /** 保存歌词偏移，返回限幅后的实际值 */
+  async setLyricOffset(songId: number, offsetMs: number): Promise<number> {
+    return invoke('set_lyric_offset', { songId, offsetMs });
+  },
   /** 把云端封面预下载到本地缓存，返回新缓存数量 */
   async prefetchRemoteCovers(limit = 120): Promise<number> {
     return invoke('prefetch_remote_covers', { limit });

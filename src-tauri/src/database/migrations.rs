@@ -1,7 +1,7 @@
 use rusqlite::{Connection, Result};
 
 /// 数据库 schema 版本。后续变更在此追加并提升版本号。
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// 创建全部表与索引。使用 IF NOT EXISTS 保证幂等与版本迁移安全。
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -182,6 +182,12 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             error        TEXT
         );
 
+        -- 每首歌的歌词时间轴偏移（用户手动微调，单位毫秒）
+        CREATE TABLE IF NOT EXISTS lyric_offsets (
+            song_id   INTEGER PRIMARY KEY,
+            offset_ms INTEGER NOT NULL DEFAULT 0
+        );
+
         -- 版本信息
         CREATE TABLE IF NOT EXISTS schema_meta (
             version INTEGER NOT NULL
@@ -249,8 +255,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        // 14 张业务表 + schema_meta = 15
-        assert_eq!(count, 15, "expected 15 tables, got {}", count);
+        // 15 张业务表 + schema_meta = 16
+        assert_eq!(count, 16, "expected 16 tables, got {}", count);
     }
 
     #[test]

@@ -65,6 +65,11 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        // 单实例必须最先注册：第二个实例会把启动参数转交给已运行的进程，然后自己退出。
+        // 否则二次启动会开出第二个实例，两边各持一个音频输出设备，互相抢设备。
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            crate::system::lifecycle::show_main_window(app);
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let base_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -297,6 +302,8 @@ pub fn run() {
             manage_commands::get_recently_added,
             media_commands::get_lyrics,
             media_commands::get_current_lyrics,
+            media_commands::get_lyric_offset,
+            media_commands::set_lyric_offset,
             storage_commands::get_storage_info,
             storage_commands::migrate_storage,
             storage_commands::open_storage_dir,
@@ -329,8 +336,11 @@ pub fn run() {
             system_commands::set_exit_behavior,
             system_commands::set_minimize_to_tray,
             system_commands::set_suspend_on_hide,
+            system_commands::set_sleep_timer,
+            system_commands::get_sleep_timer,
             system_commands::save_window_state,
             system_commands::minimize_to_tray,
+            system_commands::show_main_window,
             auth_commands::get_community_login_enabled,
             auth_commands::set_community_login_enabled,
             auth_commands::get_login_session,

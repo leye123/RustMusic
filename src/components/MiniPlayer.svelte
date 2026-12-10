@@ -1,11 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Play, Pause, SkipBack, SkipForward, Music2 } from '@lucide/svelte';
+  import {
+    Play, Pause, SkipBack, SkipForward, Music2,
+    Shuffle, Repeat, Repeat1, ArrowRightLeft,
+  } from '@lucide/svelte';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { playerApi } from '../services/player';
   import { mediaApi } from '../services/media';
   import { playerStore } from '../stores/player.svelte';
-  import { formatDuration } from '../types/music';
+  import { systemApi } from '../services/system';
+  import { formatDuration, type PlayMode } from '../types/music';
 
   let ps = $derived(playerStore.state);
   const positionSec = $derived(ps.positionMs / 1000);
@@ -64,6 +68,55 @@
     } catch {
       /* ignore */
     }
+  }
+
+  // ---- 播放模式：面板上循环切换，与主窗口共用 set_play_mode ----
+  const MODE_ORDER: PlayMode[] = ['listLoop', 'singleLoop', 'shuffle', 'sequential'];
+  const MODE_ICON = { sequential: ArrowRightLeft, listLoop: Repeat, singleLoop: Repeat1, shuffle: Shuffle };
+  const MODE_LABEL: Record<PlayMode, string> = {
+    sequential: '顺序播放',
+    listLoop: '列表循环',
+    singleLoop: '单曲循环',
+    shuffle: '随机播放',
+  };
+  const ModeIcon = $derived(MODE_ICON[ps.mode] ?? Repeat);
+  const modeLabel = $derived(MODE_LABEL[ps.mode] ?? '列表循环');
+
+  async function cycleMode() {
+    const idx = MODE_ORDER.indexOf(ps.mode);
+    const nextMode = MODE_ORDER[(idx + 1) % MODE_ORDER.length];
+    try {
+      playerStore.update(await playerApi.setMode(nextMode));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // ---- 音量：拖动时用本地值，松手提交（每次提交都会落库，不能在 input 里刷） ----
+  let volDragging = $state(false);
+  let volValue = $state(0);
+
+  function onVolInput(e: Event) {
+    volDragging = true;
+    volValue = Number((e.currentTarget as HTMLInputElement).value);
+  }
+
+  async function commitVol(e: Event) {
+    const value = Number((e.currentTarget as HTMLInputElement).value);
+    try {
+      playerStore.update(await playerApi.setVolume(value));
+    } catch {
+      /* ignore */
+    } finally {
+      volDragging = false;
+    }
+  }
+
+  /// 双击面板空白处打开主窗口；按钮/滑杆上的双击不算
+  function openMain(e: MouseEvent) {
+    const el = e.target as HTMLElement | null;
+    if (el && el.closest('button, input')) return;
+    systemApi.showMainWindow().catch(() => {});
   }
 
   async function next() {
@@ -135,6 +188,7 @@
   aria-label="迷你播放器"
   onpointerdown={() => interact(true)}
   onpointerup={() => interact(false)}
+  ondblclick={openMain}
 >
   <div class="cover">
     {#if cover}
@@ -181,6 +235,25 @@
       <SkipForward size={15} fill="currentColor" />
     </button>
   </div>
+
+  <div class="extra">
+    <button class="ctl small" onclick={cycleMode} title={modeLabel} aria-label={modeLabel}>
+      <ModeIcon size={13} />
+    </button>
+    <span class="vol-label">音量</span>
+    <input
+      class="vol"
+      type="range"
+      min="0"
+      max="100"
+      step="1"
+      value={volDragging ? volValue : ps.volume}
+      oninput={onVolInput}
+      onchange={commitVol}
+      aria-label="音量"
+    />
+    <span class="vol-num">{volDragging ? volValue : ps.volume}</span>
+  </div>
 </div>
 
 <style>
@@ -189,9 +262,11 @@
     height: 100vh;
     display: grid;
     grid-template-columns: 58px minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
     align-items: center;
-    gap: 12px;
-    padding: 14px 16px;
+    column-gap: 12px;
+    row-gap: 6px;
+    padding: 12px 16px;
     border-radius: 14px;
     border: 1px solid var(--border);
     background: var(--mini-bg);
@@ -282,6 +357,51 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+  /* 第二行：播放模式 + 音量，横跨整条面板 */
+  .extra {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .ctl.small {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+  }
+  .vol-label {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+  .vol {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 1;
+    height: 10px;
+    background: transparent;
+    cursor: pointer;
+  }
+  .vol::-webkit-slider-runnable-track {
+    height: 3px;
+    border-radius: 999px;
+    background: var(--border);
+  }
+  .vol::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 9px;
+    height: 9px;
+    margin-top: -3px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .vol-num {
+    font-size: 10px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    min-width: 20px;
+    text-align: right;
   }
   .ctl {
     display: grid;

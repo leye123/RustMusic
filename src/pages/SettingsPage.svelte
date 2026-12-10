@@ -1,12 +1,54 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2 } from '@lucide/svelte';
+  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer } from '@lucide/svelte';
+  import { listen } from '@tauri-apps/api/event';
   import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
 
   let settings = $state<AppSettings | null>(null);
   let error = $state<string | null>(null);
   let saved = $state(false);
+
+  // ---- 睡眠定时器 ----
+  /// 剩余秒数；0 表示未启用。后端到点会暂停播放并发一条事件回来。
+  let sleepRemaining = $state(0);
+  let sleepChoice = $state<number | null>(null);
+
+  async function chooseSleep(minutes: number | null) {
+    try {
+      const remaining = await systemApi.setSleepTimer(minutes);
+      sleepChoice = minutes;
+      sleepRemaining = remaining;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function formatRemaining(secs: number): string {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${s.toString().padStart(2, '0')}`;
+  }
+
+  onMount(() => {
+    // 启动时可能已经有一个在跑的定时器（设置页关掉再打开）
+    systemApi.getSleepTimer().then((s) => (sleepRemaining = s)).catch(() => {});
+    // 本地每秒递减；后端到点会发事件把剩余时间归零，两者不会打架
+    const tick = setInterval(() => {
+      if (sleepRemaining > 0) sleepRemaining = Math.max(0, sleepRemaining - 1);
+    }, 1000);
+    let unlisten: (() => void) | null = null;
+    listen<{ active: boolean; remainingSecs: number }>('sleep-timer', (e) => {
+      sleepRemaining = e.payload.remainingSecs;
+      if (!e.payload.active) sleepChoice = null;
+    })
+      .then((un) => (unlisten = un))
+      .catch(() => {});
+    return () => {
+      clearInterval(tick);
+      unlisten?.();
+    };
+  });
 
   // ---- 存储位置 ----
   let storage = $state<StorageInfo | null>(null);
@@ -282,6 +324,33 @@
     <button class="btn" onclick={() => systemApi.minimizeToTray().catch((e) => (error = String(e)))}>
       <Minus size={14} /> 立即最小化到托盘
     </button>
+  </section>
+
+  <section class="card">
+    <div class="head"><Timer size={18} /><h3>睡眠定时器</h3></div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">到点自动暂停</p>
+        <p class="muted">
+          适合睡前听歌：到点后暂停播放并清空定时，不会影响托盘与系统媒体控制。
+          {#if sleepRemaining > 0}
+            当前剩余 <strong>{formatRemaining(sleepRemaining)}</strong>。
+          {:else}
+            当前未启用。
+          {/if}
+        </p>
+      </div>
+      <div class="options inline">
+        <button class="option" class:active={sleepRemaining === 0} onclick={() => chooseSleep(null)}>关闭</button>
+        {#each [15, 30, 60, 90] as minutes (minutes)}
+          <button
+            class="option"
+            class:active={sleepChoice === minutes}
+            onclick={() => chooseSleep(minutes)}
+          >{minutes} 分钟</button>
+        {/each}
+      </div>
+    </div>
   </section>
 
   <section class="card">

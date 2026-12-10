@@ -1188,5 +1188,32 @@ src/
 
 - 播放队列独立页面与更细的排序交互；
 - 本地音乐按专辑/艺术家维度浏览（需要后端聚合查询）；
+- 音质标签（HR/SQ/320）：需要给 `remote_tracks` 加列并打通 provider 映射；
 - 开机自启与"退出时停止播放"开关；
 - 代码签名与自动更新。
+
+---
+
+## 6. 批次 1：可用性补强（基线 0.6.3 之后，未发布版本号）
+
+按「同类播放器功能基线 → 本项目缺口 → 快赢优先」筛选出的第一批，五项都已落地并实测。
+
+| 需求 | 实现 | 主要落点 |
+| --- | --- | --- |
+| 单实例 | 接入 `tauri-plugin-single-instance`（首个注册的插件）。第二实例把启动广播交给已运行进程后静默退出；回调统一走 `lifecycle::show_main_window`，挂起态同样"先唤醒、后显示" | `lib.rs` |
+| 睡眠定时器 | 新模块只维护「截止时间 + 设置代号」：重新设置时代号 +1，旧线程下一轮自行退出，不会出现旧定时器把播放停掉；到点调用 `player_controller::pause` 并发 `sleep-timer` 事件；设置页显示剩余时间 | `system/sleep_timer.rs`、`SettingsPage.svelte` |
+| 歌词时间轴微调 | 新增 `lyric_offsets` 表（schema v4 → v5）与仓储；详情页歌词顶部 `−0.5s / +0.5s / 归零`，按歌曲持久化，与 LRC 自带 `[offset:]` 叠加（不再重复造一套时间轴语义） | `migrations.rs`、`lyric_offset_repo.rs`、`LyricsPanel.svelte` |
+| 迷你面板补全 | 面板加一行「播放模式 + 音量」（378×120 → 420×148），双击空白处打开主窗口并先收起面板 | `MiniPlayer.svelte`、`system/mini.rs`、`commands/system.rs` |
+| 登录会话加密 | `system/secure.rs` 封装 Windows DPAPI（`CryptProtectData` / `CryptUnprotectData`，不自己管主密钥）；会话改写 `kugou_session.bin`，旧 `kugou_session.json` 首次读取时自动迁移并删除明文；DPAPI 不可用时回退明文并告警，不让用户丢登录态 | `system/secure.rs`、`kugou/community_auth.rs` |
+
+**实测记录**（真实应用 + CDP 驱动 UI，非单元测试推断）
+
+| 项目 | 结果 |
+| --- | --- |
+| 单实例 | 第二实例无输出立即退出；主窗口从隐藏变为可见；进程数保持 1 |
+| 睡眠定时器 | `set_sleep_timer(1)` 返回 60 → 轮询 42/23/4/0 → `playing=false`，日志 `[sleep] 定时到点，已暂停播放` |
+| 歌词偏移 | 界面标签「同步」→ 点击 +0.5s 变「延后 0.5s」；库值 500；`999999` 被限幅为 30000；归零后删行 |
+| 迷你面板 | 窗口 148px 高、内容 146px 不溢出；音量提交到 60；模式 listLoop → singleLoop；双击后主窗口可见、面板隐藏（窗口未销毁） |
+| DPAPI | 往返单测 + 旧明文迁移单测通过（`cargo test` 232 项） |
+
+**踩到的一个环境细节**：单实例插件会创建一个隐藏消息窗（类名 `com.rustmusic.app-sic`，标题 `com.rustmusic.app-siw`），Windows 会把它当成该进程的"主窗口"。用 `Get-Process | CloseMainWindow()` 做自动化时会打到这个窗口上，而不是主窗口——测隐藏请走应用自己的 `minimize_to_tray` 命令。

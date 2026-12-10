@@ -49,6 +49,10 @@
 
   let lyrics = $state<Lyrics | null>(null);
   let loadedFor = $state<number | null>(null);
+  /// 用户手动微调的时间轴偏移（毫秒）：正数表示歌词延后
+  let offsetAdjust = $state(0);
+  /// 实际参与比较的偏移 = LRC 自带 [offset:] 再减去手动调整
+  const totalOffset = $derived((lyrics?.offsetMs ?? 0) - offsetAdjust);
   let cover = $state<string | null>(null);
   let coverFor = $state<number | null>(null);
   let scroller: HTMLDivElement | null = $state(null);
@@ -59,7 +63,7 @@
 
   const activeIndex = $derived.by(() => {
     if (!lyrics || lyrics.lines.length === 0) return -1;
-    const t = ps.positionMs + lyrics.offsetMs;
+    const t = ps.positionMs + totalOffset;
     let idx = -1;
     for (let i = 0; i < lyrics.lines.length; i++) {
       if (lyrics.lines[i].timeMs <= t) idx = i;
@@ -148,9 +152,36 @@
     }
   });
 
+  /// 加载当前歌曲的手动偏移（切歌归零后再读库，避免上一首的值串到下一首）
+  $effect(() => {
+    const id = ps.currentSongId;
+    offsetAdjust = 0;
+    if (id === null || id === undefined) return;
+    mediaApi
+      .getLyricOffset(id)
+      .then((v) => {
+        if (ps.currentSongId === id) offsetAdjust = v;
+      })
+      .catch(() => {});
+  });
+
+  function nudgeOffset(delta: number) {
+    const id = ps.currentSongId;
+    offsetAdjust = Math.max(-30_000, Math.min(30_000, offsetAdjust + delta));
+    if (id === null || id === undefined) return;
+    mediaApi.setLyricOffset(id, offsetAdjust).catch(() => {});
+  }
+
+  function resetOffset() {
+    const id = ps.currentSongId;
+    offsetAdjust = 0;
+    if (id === null || id === undefined) return;
+    mediaApi.setLyricOffset(id, 0).catch(() => {});
+  }
+
   function seekTo(index: number) {
     if (!lyrics) return;
-    const t = Math.max(0, lyrics.lines[index].timeMs - lyrics.offsetMs);
+    const t = Math.max(0, lyrics.lines[index].timeMs - totalOffset);
     playerApi.seek(t / 1000).catch(console.error);
   }
 
@@ -308,6 +339,20 @@
               <p class="empty-desc">本地歌曲会读取同名 .lrc；酷狗歌曲在播放时在线获取并缓存。</p>
             </div>
           {:else}
+            <div class="lyric-tools">
+              <button type="button" onclick={() => nudgeOffset(-500)} title="歌词提前 0.5 秒">−0.5s</button>
+              <span class="lyric-offset-value" class:adjusted={offsetAdjust !== 0}>
+                {offsetAdjust === 0
+                  ? '同步'
+                  : offsetAdjust > 0
+                    ? `延后 ${(offsetAdjust / 1000).toFixed(1)}s`
+                    : `提前 ${(-offsetAdjust / 1000).toFixed(1)}s`}
+              </span>
+              <button type="button" onclick={() => nudgeOffset(500)} title="歌词延后 0.5 秒">+0.5s</button>
+              {#if offsetAdjust !== 0}
+                <button type="button" class="lyric-reset" onclick={resetOffset} title="恢复与 LRC 一致的原始时间轴">归零</button>
+              {/if}
+            </div>
             <div class="lyric-lines">
               {#each lyrics.lines as line, i (i)}
                 <button
@@ -690,6 +735,48 @@
     max-width: 320px;
     font-size: 12px;
     line-height: 1.7;
+  }
+
+  /* 歌词时间轴微调：吸顶显示，不随歌词滚动。
+     刻意不加 backdrop-filter：整块歌词区已经踩过"滤镜导致逐帧重栅格化"的坑。 */
+  .lyric-tools {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    margin: 0 auto 10px;
+    padding: 4px 8px;
+    border-radius: var(--r-full);
+    background: rgba(0, 0, 0, 0.45);
+    font-size: 10.5px;
+    color: rgba(255, 255, 255, 0.55);
+  }
+  .lyric-tools button {
+    padding: 2px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: var(--r-full);
+    background: transparent;
+    color: rgba(255, 255, 255, 0.72);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .lyric-tools button:hover {
+    border-color: rgba(255, 255, 255, 0.3);
+    color: #fff;
+  }
+  .lyric-tools .lyric-reset {
+    border-color: rgba(255, 255, 255, 0.22);
+  }
+  .lyric-offset-value {
+    min-width: 58px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .lyric-offset-value.adjusted {
+    color: #fff;
   }
 
   .card-foot {

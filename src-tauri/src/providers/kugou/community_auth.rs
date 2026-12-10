@@ -498,14 +498,33 @@ impl CommunityAuth {
         self.load_session();
     }
 
+    /// 会话文件：DPAPI 加密后落盘（`.bin`），不再是明文 JSON
     fn session_path(&self) -> Option<std::path::PathBuf> {
+        self.data_dir.get().map(|d| d.join("kugou_session.bin"))
+    }
+
+    /// 旧版本的明文会话文件：只用于一次性迁移
+    fn legacy_session_path(&self) -> Option<std::path::PathBuf> {
         self.data_dir.get().map(|d| d.join("kugou_session.json"))
     }
 
     /// 从本地文件恢复会话（token 保存在用户数据目录，不写入 SQLite）
+    ///
+    /// 读取顺序：先试 DPAPI 密文；解不开再试旧明文文件，读到就立刻加密迁移。
     fn load_session(&self) {
-        let path = match self.session_path() { Some(p) => p, None => return };
-        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let Some(dir) = self.data_dir.get() else { return };
+        let mut text: Option<String> = None;
+        if let Ok(cipher) = std::fs::read(dir.join("kugou_session.bin")) {
+            if let Some(plain) = crate::system::secure::unprotect(&cipher) {
+                text = String::from_utf8(plain).ok();
+            }
+        }
+        let legacy = dir.join("kugou_session.json");
+        let migrating = text.is_none() && legacy.exists();
+        if text.is_none() {
+            text = std::fs::read_to_string(&legacy).ok();
+        }
+        let Some(text) = text else { return };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
         let token = v.get("token").and_then(|x| x.as_str()).map(String::from);
         if token.is_none() { return; }
@@ -537,9 +556,17 @@ impl CommunityAuth {
             c.vip_type = vip_type;
             c.t1 = t1;
         }
+        // 明文文件迁移：写加密文件，成功后删掉明文
+        if migrating {
+            self.persist_session();
+            let _ = std::fs::remove_file(&legacy);
+        }
     }
 
-    /// 保存会话到本地文件（0o600 语义：Windows 下依赖用户目录 ACL）
+    /// 保存会话到本地文件。
+    ///
+    /// 用 DPAPI 加密（只有当前 Windows 用户能解开），失败时退回明文并告警——
+    /// 加密不可用不应该让用户直接失去登录态。
     fn persist_session(&self) {
         let path = match self.session_path() { Some(p) => p, None => return };
         let mid = self.mid();
@@ -557,7 +584,23 @@ impl CommunityAuth {
         })).ok();
         let Some(v) = snapshot else { return };
         if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-        if let Ok(text) = serde_json::to_string_pretty(&v) { let _ = std::fs::write(&path, text); }
+        let Ok(text) = serde_json::to_string_pretty(&v) else { return };
+        match crate::system::secure::protect(text.as_bytes()) {
+            Some(cipher) => {
+                if std::fs::write(&path, cipher).is_ok() {
+                    // 加密文件写成功后，明文不再保留
+                    if let Some(legacy) = self.legacy_session_path() {
+                        let _ = std::fs::remove_file(legacy);
+                    }
+                }
+            }
+            None => {
+                eprintln!("[kugou] DPAPI 不可用，登录会话将以明文保存");
+                if let Some(legacy) = self.legacy_session_path() {
+                    let _ = std::fs::write(legacy, text);
+                }
+            }
+        }
     }
 
     /// 是否已登录（供界面在启动时恢复登录态）
@@ -1500,14 +1543,44 @@ mod tests {
         let auth = CommunityAuth::new();
         auth.init_data_dir(dir.clone());
         auth.save_session("tok", Some(7), Some("n".into()));
-        let text = std::fs::read_to_string(dir.join("kugou_session.json")).unwrap();
+        // 会话改成 DPAPI 密文落盘：读回来要能解开，且里面必须含 mid
+        let cipher = std::fs::read(dir.join("kugou_session.bin")).expect("应生成加密会话文件");
+        let plain = crate::system::secure::unprotect(&cipher).expect("会话文件应可解密");
+        let text = String::from_utf8(plain).unwrap();
         assert!(text.contains("\"mid\""), "会话文件应保存 mid：{}", text);
+        assert!(
+            !dir.join("kugou_session.json").exists(),
+            "加密写入后不应再留明文文件"
+        );
 
         // 重启后 mid 必须与上次一致，否则 token 会因设备指纹变更被服务端拒绝
         let auth2 = CommunityAuth::new();
         auth2.init_data_dir(dir.clone());
         assert_eq!(auth2.mid(), auth.mid());
         assert_eq!(auth2.session_info().unwrap().0, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_session_is_migrated() {
+        let dir = std::env::temp_dir().join(format!("rustmusic_auth_mig_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // 旧版本留下的明文会话
+        let legacy = dir.join("kugou_session.json");
+        std::fs::write(
+            &legacy,
+            r#"{"token":"old-token","user_id":9,"user_name":"legacy","mid":"M1","dfid":"D1","guid":"G1"}"#,
+        )
+        .unwrap();
+
+        let auth = CommunityAuth::new();
+        auth.init_data_dir(dir.clone());
+        assert!(auth.has_session(), "应能从旧明文文件恢复登录态");
+        assert_eq!(auth.session_info().unwrap().0, 9);
+        assert_eq!(auth.mid(), "M1");
+        assert!(!legacy.exists(), "迁移后应删除明文文件");
+        let cipher = std::fs::read(dir.join("kugou_session.bin")).expect("应生成加密文件");
+        assert!(crate::system::secure::unprotect(&cipher).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
