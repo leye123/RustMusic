@@ -6,8 +6,8 @@
 pub mod events;
 pub mod hotkey;
 pub mod mini;
+pub mod lifecycle;
 pub mod state_sync;
-pub mod suspend;
 pub mod tray;
 pub mod window;
 
@@ -30,8 +30,8 @@ pub fn init(app: &AppHandle) {
         media_controls::init(app);
     }
 
-    // 窗口隐藏时挂起 WebView2（释放渲染进程/GPU 资源），重新可见时自动恢复
-    suspend::spawn_watcher(app.clone());
+    // 统一的生命周期观察线程：隐藏挂起 / 可见恢复，主窗口与迷你面板共用一套状态
+    lifecycle::spawn_watcher(app.clone());
 
     // 状态同步线程最后起来，后续系统模块的更新都经由它分发
     state_sync::init(app);

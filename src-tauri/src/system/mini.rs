@@ -71,9 +71,9 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(target_os = "windows")]
     set_no_activate(&win);
 
-    // 迷你面板是低频使用的辅助 WebView，这里把 Chromium 的内存目标级别降到 LOW：
-    // 它是 Microsoft 对这类窗口的推荐策略，只影响内部缓存/预留，不影响播放状态同步。
-    crate::system::suspend::set_memory_target_level(app, LABEL, true);
+    // 迷你面板是低频使用的辅助 WebView：交给统一生命周期管理，
+    // 常态降到 LOW，长时间隐藏后会被挂起，重新悬停时自动恢复。
+    crate::system::lifecycle::of(crate::system::lifecycle::MINI).enter_low(app);
     Ok(())
 }
 
@@ -168,6 +168,9 @@ fn show_at_cursor_now(app: &AppHandle) {
         let _ = win.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
     }
 
+    // 显示前先唤醒：挂起状态下直接 show 会看到空白面板
+    let lc = crate::system::lifecycle::of(crate::system::lifecycle::MINI);
+    lc.ensure_awake(app);
     let _ = win.show();
     let _ = win.set_always_on_top(true);
 }
@@ -177,6 +180,7 @@ pub fn hide(app: &AppHandle) {
         panel.visible.store(false, Ordering::Relaxed);
         panel.interacting.store(false, Ordering::Relaxed);
     }
+    crate::system::lifecycle::of(crate::system::lifecycle::MINI).on_hidden();
     if let Some(win) = app.get_webview_window(LABEL) {
         let _ = win.hide();
     }

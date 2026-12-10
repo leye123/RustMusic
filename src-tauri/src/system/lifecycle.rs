@@ -1,0 +1,441 @@
+//! WebView 生命周期状态机（主窗口 + 迷你播放器共用一个状态源）。
+//!
+//! 为什么要有这个模块：
+//! - Chromium 在窗口隐藏后仍保留渲染进程与 GPU 侧资源，实测隐藏后仍有上百 MB；
+//! - 隐藏/恢复可能由托盘、窗口事件、系统还原、命令等多条路径触发，
+//!   分散在各处判断「现在该不该挂起」很容易出现重复挂起、重复恢复、状态互相打架。
+//!
+//! 因此所有窗口的休眠状态都由本模块独占管理，对外只暴露三个动作：
+//! - [WebviewLifecycle::ensure_awake]：窗口可见时调用，保证处于 Active；
+//! - [WebviewLifecycle::enter_low]：进入 LOW 内存目标级别（辅助窗口常态）；
+//! - [WebviewLifecycle::suspend]：尽力而为地挂起，失败自动降级到 LOW。
+//!
+//! 状态转移（幂等，任何动作在不适用的状态下都是空操作）：
+//!
+//! ```text
+//!           窗口可见                     隐藏 > grace
+//!  Active ─────────────▶ Active    Inactive ──────────▶ (尝试挂起)
+//!    ▲   ▲                                    │成功         │失败
+//!    │   └──────── ensure_awake ◀── Suspended ─┘            ▼
+//!    │                                  LowMemory（降级到 LOW，不再重试挂起）
+//!    └────────── ensure_awake ────────────────┘
+//!   Resuming 是 ensure_awake 的过渡态，防止并发重复 Resume
+//!   Failed 表示最近一次挂起/恢复明确失败，下一次可见性变化会重新尝试
+//! ```
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use tauri::{AppHandle, Emitter, Manager};
+
+/// 生命周期状态。`Resuming` 只作为过渡态出现，正常稳态不会停留。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// 可见、正常运行
+    Active,
+    /// 已隐藏，尚未到挂起时机
+    Inactive,
+    /// 已隐藏且处于 LOW 内存目标级别（挂起失败后的降级态）
+    LowMemory,
+    /// 已挂起（渲染线程停止）
+    Suspended,
+    /// 正在恢复，过渡态
+    Resuming,
+    /// 最近一次操作明确失败，等待下一次可见性变化重试
+    Failed,
+}
+
+pub const MAIN: &str = "main";
+pub const MINI: &str = "mini";
+
+/// 主窗口：隐藏后 1.2s 挂起（给窗口动画和「刚隐藏就恢复」留余量）
+const MAIN_GRACE: Duration = Duration::from_millis(1200);
+/// 迷你面板：隐藏后 2.5s 挂起（它短暂隐藏又弹出的情况很常见，别打断下一次悬停）
+const MINI_GRACE: Duration = Duration::from_millis(2500);
+/// 轮询间隔
+const POLL: Duration = Duration::from_millis(400);
+
+pub struct WebviewLifecycle {
+    label: &'static str,
+    /// 是否允许挂起。主窗口为 true；迷你面板为 false——
+    /// 实测它的渲染进程只有 ~11 MB，挂起没有可测收益，却要承担
+    /// 「Resume 失败导致面板空白 / 状态机重试风暴」的风险，因此只用 LOW 级别。
+    suspend_enabled: bool,
+    state: Mutex<State>,
+    /// 当前是否已经是 LOW 内存目标级别（避免重复设置）
+    low_level: AtomicBool,
+    /// WebView 是否**确实**处于挂起态（由 TrySuspend 完成回调确认）。
+    /// 不能只凭状态判断：TrySuspend 发起成功不等于挂起成功，
+    /// 而对没有挂起的 WebView 调用 Resume 会直接失败（上一版就是在这里死循环）。
+    suspended: AtomicBool,
+}
+
+static MAIN_LC: OnceLock<WebviewLifecycle> = OnceLock::new();
+static MINI_LC: OnceLock<WebviewLifecycle> = OnceLock::new();
+
+pub fn of(label: &str) -> &'static WebviewLifecycle {
+    match label {
+        MINI => MINI_LC.get_or_init(|| WebviewLifecycle::new(MINI, false)),
+        _ => MAIN_LC.get_or_init(|| WebviewLifecycle::new(MAIN, true)),
+    }
+}
+
+impl WebviewLifecycle {
+    const fn new(label: &'static str, suspend_enabled: bool) -> Self {
+        Self {
+            label,
+            suspend_enabled,
+            state: Mutex::new(State::Active),
+            low_level: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+        }
+    }
+
+    pub fn state(&self) -> State {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_state(&self, next: State) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != next {
+            eprintln!("[lifecycle] {} {:?} -> {:?}", self.label, *guard, next);
+            *guard = next;
+        }
+    }
+
+    /// 原子地把状态从 `from` 改成 `to`；不满足前置状态返回 false（幂等）。
+    fn try_transition(&self, from: State, to: State) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != from {
+            return false;
+        }
+        eprintln!("[lifecycle] {} {:?} -> {:?}", self.label, *guard, to);
+        *guard = to;
+        true
+    }
+
+    /// 同 `try_transition`，但允许从多个前置状态之一进入（幂等）。
+    fn try_transition_from(&self, from: &[State], to: State) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !from.contains(&*guard) {
+            return false;
+        }
+        eprintln!("[lifecycle] {} {:?} -> {:?}", self.label, *guard, to);
+        *guard = to;
+        true
+    }
+
+    /// 窗口可见时调用：保证 WebView 可用。重复调用是空操作。
+    pub fn ensure_awake(&'static self, app: &AppHandle) {
+        let current = self.state();
+        if current == State::Active || current == State::Resuming {
+            // 已经是活动状态；但仍要确保 LOW 级别被撤销（例如上次降级后没恢复）
+            if self.low_level.load(Ordering::Relaxed) {
+                self.set_level(app, false);
+            }
+            return;
+        }
+        // 没有真正挂起过（只是降级/失败/刚隐藏）：不需要 Resume，
+        // 直接回到 Active 并撤销 LOW 即可。对未挂起的 WebView 调 Resume 必定失败。
+        if !self.suspended.load(Ordering::Relaxed) {
+            self.set_state(State::Active);
+            if self.low_level.load(Ordering::Relaxed) {
+                self.set_level(app, false);
+            }
+            self.sync_player_state(app);
+            return;
+        }
+        if !self.try_transition(current, State::Resuming) {
+            return;
+        }
+        let restored = self.do_resume(app);
+        if restored {
+            self.suspended.store(false, Ordering::Relaxed);
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = State::Active;
+            drop(guard);
+            if self.low_level.load(Ordering::Relaxed) {
+                self.set_level(app, false);
+            }
+            // 恢复后立刻推一帧播放状态：挂起期间的事件可能被丢弃，
+            // 不补这一帧的话界面会停在旧进度上。
+            self.sync_player_state(app);
+        } else {
+            // 真正挂起过却恢复失败：标记失败，由下一次可见性变化重试
+            self.set_state(State::Failed);
+        }
+    }
+
+    /// 进入 LOW 内存目标级别（辅助窗口常态 / 挂起失败时的降级）。
+    pub fn enter_low(&'static self, app: &AppHandle) {
+        self.set_level(app, true);
+        let current = self.state();
+        if current == State::Active || current == State::Inactive {
+            self.set_state(State::LowMemory);
+        }
+    }
+
+    /// 尽力而为地挂起。失败降级到 LOW，不重试、不 panic。
+    pub fn suspend(&'static self, app: &AppHandle) {
+        // 允许从 Inactive（正常隐藏）或 LowMemory（已降级）进入挂起；
+        // 其它状态一律不重复挂起。
+        if !self.try_transition_from(&[State::Inactive, State::LowMemory], State::Suspended) {
+            return;
+        }
+        if self.do_suspend(app) {
+            // 发起成功；真正的结果在完成回调里（见 do_suspend）
+        } else {
+            // 发起失败：退回降级态（LOW），不重试、不影响主窗口
+            self.suspended.store(false, Ordering::Relaxed);
+            self.set_state(State::LowMemory);
+            self.set_level(app, true);
+        }
+    }
+
+    /// 窗口刚隐藏时调用，把状态标记成 Inactive（仅当当前是 Active）。
+    pub fn on_hidden(&'static self) {
+        let _ = self.try_transition(State::Active, State::Inactive);
+    }
+
+    /// 挂起被拒绝时把状态降级（供完成回调使用）
+    fn state_after_failure(&self) {
+        self.set_state(State::LowMemory);
+    }
+
+    fn set_level(&self, app: &AppHandle, low: bool) {
+        if self.low_level.load(Ordering::Relaxed) == low {
+            return;
+        }
+        set_memory_target_level(app, self.label, low);
+        self.low_level.store(low, Ordering::Relaxed);
+    }
+
+    fn sync_player_state(&self, app: &AppHandle) {
+        if let Some(state) = app.try_state::<crate::state::AppState>() {
+            let ps = state.player_state();
+            let _ = app.emit("player-state", ps);
+        }
+    }
+
+    fn do_suspend(&'static self, app: &AppHandle) -> bool {
+        do_suspend(app, self)
+    }
+
+    fn do_resume(&'static self, app: &AppHandle) -> bool {
+        do_resume(app, self)
+    }
+}
+
+/// 可见性观察线程：主窗口与迷你面板共用一条线程，避免两套休眠状态。
+pub fn spawn_watcher(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("rustmusic-webview-lifecycle".into())
+        .spawn(move || {
+            let mut main_hidden_at: Option<Instant> = None;
+            let mut mini_hidden_at: Option<Instant> = None;
+            loop {
+                std::thread::sleep(POLL);
+                for (label, grace, hidden_at) in [
+                    (MAIN, MAIN_GRACE, &mut main_hidden_at),
+                    (MINI, MINI_GRACE, &mut mini_hidden_at),
+                ] {
+                    let Some(win) = app.get_webview_window(label) else {
+                        *hidden_at = None;
+                        continue;
+                    };
+                    let lc = of(label);
+                    // 可见性要两个来源都为真才算可见：
+                    // - Win32 IsWindowVisible 能发现「被系统层面隐藏」，但个别子窗口会误报为可见；
+                    // - Tauri 的 is_visible() 反映框架的 show/hide，但对系统层面的隐藏不敏感。
+                    // 取交集后两种情况都不会误判，隐藏就一定会挂起、显示就一定会唤醒。
+                    if win.is_visible().unwrap_or(true) && is_window_visible(&win) {
+                        *hidden_at = None;
+                        lc.ensure_awake(&app);
+                        continue;
+                    }
+                    match hidden_at {
+                        None => {
+                            *hidden_at = Some(Instant::now());
+                            lc.on_hidden();
+                        }
+                        Some(since) => {
+                            if since.elapsed() >= grace
+                                && matches!(lc.state(), State::Inactive | State::LowMemory)
+                            {
+                                if lc.suspend_enabled {
+                                    lc.suspend(&app);
+                                } else if lc.state() == State::Inactive {
+                                    // 不挂起的窗口（迷你面板）：隐藏后只降内存级别
+                                    lc.enter_low(&app);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+/// 把指定 WebView 的内存目标级别设为 LOW / NORMAL。
+/// 需要 ICoreWebView2_19；失败只记录日志，这是优化提示而不是功能依赖。
+pub fn set_memory_target_level(app: &AppHandle, label: &str, low: bool) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows::core::Interface;
+
+        let label_owned = label.to_string();
+        let label_in = label_owned.clone();
+        let Some(win) = app.get_webview_window(label) else {
+            return;
+        };
+        let result = win.with_webview(move |wv| {
+            let controller = wv.controller();
+            let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+                return;
+            };
+            let Ok(core19) = core.cast::<ICoreWebView2_19>() else {
+                eprintln!("[lifecycle] {label_in} 不支持 ICoreWebView2_19，跳过内存目标级别");
+                return;
+            };
+            let level = if low {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            if let Err(e) = unsafe { core19.SetMemoryUsageTargetLevel(level) } {
+                eprintln!("[lifecycle] {label_in} 设置内存目标级别失败: {e:?}");
+            }
+        });
+        if let Err(e) = result {
+            eprintln!("[lifecycle] 无法访问 {label_owned} 的 WebView2: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, label, low);
+    }
+}
+
+/// 直接查询 Win32 的窗口可见性，避免依赖框架缓存的状态。
+#[cfg(windows)]
+pub fn is_window_visible(win: &tauri::WebviewWindow) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+    match win.hwnd() {
+        Ok(hwnd) => unsafe { IsWindowVisible(hwnd.0 as _) != 0 },
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_visible(_win: &tauri::WebviewWindow) -> bool {
+    true
+}
+
+fn do_suspend(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows::core::Interface;
+
+        let label = lc.label;
+        let Some(win) = app.get_webview_window(label) else {
+            return false;
+        };
+        // TrySuspend 是异步的：这里用一次同步的「发起是否成功」判断，
+        // 真正的挂起结果在完成回调里；发起失败就当失败处理。
+        // 闭包要求 Send + 'static，所以状态与标签都用 Arc / String 移进去。
+        let started = Arc::new(AtomicBool::new(false));
+        let started_in = started.clone();
+        let label_owned = label.to_string();
+        let lc_for_handler: &'static WebviewLifecycle = lc;
+        let app_for_handler = app.clone();
+        let result = win.with_webview(move |wv| {
+            let controller = wv.controller();
+            let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+                return;
+            };
+            let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
+                eprintln!("[lifecycle] {label_owned} 不支持挂起");
+                return;
+            };
+            // 必须先标记不可见，否则 TrySuspend 返回 E_ILLEGAL_METHOD_CALL
+            let _ = unsafe { controller.SetIsVisible(false) };
+            let handler = TrySuspendCompletedHandler::create(Box::new(move |_hr, ok| {
+                if ok {
+                    // 只有完成回调确认后，才算真正挂起
+                    lc_for_handler.suspended.store(true, Ordering::Relaxed);
+                    eprintln!("[lifecycle] {} 已挂起", lc_for_handler.label);
+                } else {
+                    lc_for_handler.suspended.store(false, Ordering::Relaxed);
+                    lc_for_handler.state_after_failure();
+                    lc_for_handler.set_level(&app_for_handler, true);
+                    eprintln!(
+                        "[lifecycle] {} 挂起被拒绝，降级为 LOW",
+                        lc_for_handler.label
+                    );
+                }
+                Ok(())
+            }));
+            if let Err(e) = unsafe { core3.TrySuspend(&handler) } {
+                eprintln!("[lifecycle] {label_owned} 发起挂起失败: {e:?}");
+            } else {
+                started_in.store(true, Ordering::Relaxed);
+            }
+        });
+        result.is_ok() && started.load(Ordering::Relaxed)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, label);
+        false
+    }
+}
+
+fn do_resume(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
+    let label = lc.label;
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use windows::core::Interface;
+
+        let Some(win) = app.get_webview_window(label) else {
+            return false;
+        };
+        let resumed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resumed_in = resumed.clone();
+        let label_owned = label.to_string();
+        let result = win.with_webview(move |wv| {
+            let controller = wv.controller();
+            let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+                return;
+            };
+            let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            match unsafe { core3.Resume() } {
+                Ok(()) => {
+                    let _ = unsafe { controller.SetIsVisible(true) };
+                    resumed_in.store(true, Ordering::Relaxed);
+                }
+                Err(e) => eprintln!("[lifecycle] {label_owned} 恢复失败: {e:?}"),
+            }
+        });
+        result.is_ok() && resumed.load(Ordering::Relaxed)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, label);
+        false
+    }
+}
