@@ -43,7 +43,7 @@
 
 | 阶段 | 内容 | 参考模块 | 新增依赖 | 量级 |
 |---|---|---|---|---|
-| **P0** | 挂起时序修正（resume-before-show） | `webview_suspend.rs` 思路 | 无 | < 1 天 |
+| **P0** ✅ | 挂起时序修正（resume-before-show）—**已完成**，见下方"实施记录" | `webview_suspend.rs` 思路 | 无 | < 1 天 |
 | **P1** | 10 段均衡器 + 预设；keyring 存凭据 | `eq.rs`、`credentials.rs` | `keyring` | 1–2 周 |
 | **P2** | 逐字歌词（QRC/KRC/YRC）+ 桌面歌词独立窗口 | `qrc.rs`、`lyrics.rs` | `flate2`、`regex` | 2–3 周 |
 | **P3** | 音源：网易云 / QQ / B 站 / Navidrome / 直链 | 各 provider | 无（用 `reqwest`） | 3–5 周/个 |
@@ -61,6 +61,19 @@
 ### 2. EQ 不必依赖 rodio
 
 参考实现把滤波挂在 `rodio::Source` 上，但核心只有两件事：RBJ 双二阶系数设计 + 逐采样级联。这部分是公开标准数学，我们可以直接在 CPAL 回调里做（注意：不得在回调内分配内存或加锁，参数用原子量下发）。
+
+### 实施记录（P0，2026-12-10）
+
+已落地「先唤醒、后显示」：`tray::show_window` / `tray::toggle_window` 统一走
+`lifecycle::show_main_window()`。过程中发现并规避了一个真实死锁：
+
+> **不能在主线程上同步调用 `with_webview`。** 它把闭包投递给事件循环执行并等待结果，
+> 调用方若本身就是事件循环线程就会自锁。实测表现为日志停在 `-> Resuming`、窗口再也不显示。
+> 因此唤醒放在工作线程，完成后再 `run_on_main_thread` 显示窗口。
+
+实测（真实关闭到托盘路径 + 播放中）：
+- 挂起开启：隐藏 → `Inactive → Suspended` → 触发显示 → 日志 `显示前唤醒（当前 LowMemory）→ Resuming → Active` → 窗口 358ms 后可见，播放进度连续
+- 挂起关闭：隐藏 → `Inactive`（无挂起）→ 显示走直接 show，状态由观察线程补齐
 
 ## 六、合规要求（Apache-2.0）
 

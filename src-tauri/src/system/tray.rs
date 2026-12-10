@@ -146,11 +146,8 @@ pub fn update_now_playing(app: &AppHandle, title: &str, artist: &str, playing: b
 }
 
 pub fn show_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    // 统一入口：挂起态下会先在工作线程唤醒，再回主线程显示（不能在主线程同步唤醒，会自锁）
+    crate::system::lifecycle::show_main_window(app);
 }
 
 /// 显示/隐藏主窗口（托盘左键单击）
@@ -161,8 +158,7 @@ pub fn toggle_window(app: &AppHandle) {
     if visible && !minimized {
         let _ = window.hide();
     } else {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        // 同 show_window：先唤醒再显示
+        crate::system::lifecycle::show_main_window(app);
     }
 }

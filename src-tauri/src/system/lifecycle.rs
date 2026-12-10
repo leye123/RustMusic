@@ -299,6 +299,42 @@ impl WebviewLifecycle {
     }
 }
 
+/// 显示主窗口：先唤醒 WebView，再让窗口可见。
+///
+/// **关键约束**：不能在主线程上同步调用 `with_webview`。
+/// 它把闭包投递给事件循环执行并等待结果，如果调用方本身就是事件循环线程，
+/// 就会自锁——实测表现为日志停在 `-> Resuming`、窗口再也不显示。
+/// 所以这里把唤醒放到工作线程，唤醒完成后再回主线程 show。
+pub fn show_main_window(app: &AppHandle) {
+    let lc = of(MAIN);
+    // 只有「确实挂起过」才需要先在后台唤醒；其它状态（Inactive/LowMemory）直接显示，
+    // 内存级别与状态由观察线程在 400ms 内补齐，不值得为它多起一个线程。
+    let need_wake = lc.suspended.load(Ordering::Relaxed)
+        || matches!(lc.state(), State::Suspended | State::Resuming);
+    if !need_wake {
+        do_show_main(app);
+        return;
+    }
+    eprintln!("[lifecycle] main 显示前唤醒（当前 {:?}）", lc.state());
+    let app_bg = app.clone();
+    std::thread::Builder::new()
+        .name("rustmusic-wake-show".into())
+        .spawn(move || {
+            lc.ensure_awake(&app_bg);
+            let app_ui = app_bg.clone();
+            let _ = app_bg.run_on_main_thread(move || do_show_main(&app_ui));
+        })
+        .ok();
+}
+
+fn do_show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 /// 按设置项初始化挂起能力（启动时调用一次）。
 /// 默认关闭：只有用户显式在设置里开启，主窗口才会在隐藏后挂起。
 pub fn load_from_settings(app: &AppHandle) {
