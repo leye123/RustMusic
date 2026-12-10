@@ -8,3 +8,4 @@ src-tauri/target-bundle/
 src-tauri/gen/schemas/
 *.log
 .DS_Store
+.workbuddy/
