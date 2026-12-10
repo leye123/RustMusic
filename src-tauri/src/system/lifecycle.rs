@@ -55,6 +55,8 @@ const MAIN_GRACE: Duration = Duration::from_millis(1200);
 const MINI_GRACE: Duration = Duration::from_millis(2500);
 /// 轮询间隔
 const POLL: Duration = Duration::from_millis(400);
+/// 轮询间隔超过这个值就认为系统睡过一觉或发生了长时间卡顿
+const WAKE_GAP: Duration = Duration::from_secs(30);
 
 pub struct WebviewLifecycle {
     label: &'static str,
@@ -70,6 +72,10 @@ pub struct WebviewLifecycle {
     attempt_in_flight: AtomicBool,
     /// 连续恢复失败次数：超过上限就放弃重试，避免 400ms 一次的失败循环
     resume_failures: AtomicU32,
+    /// 挂起尝试里是否已经把控制器标成「不可见」而还没还原。
+    /// 只有它为真时才需要在恢复路径上补一次 SetIsVisible(true)——
+    /// 普通的隐藏/显示不应该碰任何 WebView COM 接口。
+    left_invisible: AtomicBool,
     /// WebView 是否**确实**处于挂起态（由 TrySuspend 完成回调确认）。
     /// 不能只凭状态判断：TrySuspend 发起成功不等于挂起成功，
     /// 而对没有挂起的 WebView 调用 Resume 会直接失败（上一版就是在这里死循环）。
@@ -95,6 +101,7 @@ impl WebviewLifecycle {
             low_level: AtomicBool::new(false),
             attempt_in_flight: AtomicBool::new(false),
             resume_failures: AtomicU32::new(0),
+            left_invisible: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
         }
     }
@@ -167,6 +174,9 @@ impl WebviewLifecycle {
             if self.low_level.load(Ordering::Relaxed) {
                 self.set_level(app, false);
             }
+            // 关键兜底：挂起尝试失败时我们已经在 do_suspend 里把控制器标成不可见，
+            // 如果不还原，窗口显示出来了页面仍然是空白/假死状态。
+            self.restore_visible_if_needed(app);
             self.sync_player_state(app);
             return;
         }
@@ -195,6 +205,7 @@ impl WebviewLifecycle {
             self.suspended.store(false, Ordering::Relaxed);
             self.set_state(State::Active);
             self.set_level(app, false);
+            self.restore_visible_if_needed(app);
             self.sync_player_state(app);
             eprintln!(
                 "[lifecycle] {} 恢复调用返回错误，按已恢复处理（累计 {} 次）",
@@ -247,6 +258,13 @@ impl WebviewLifecycle {
     /// 挂起被拒绝时把状态降级（供完成回调使用）
     fn state_after_failure(&self) {
         self.set_state(State::LowMemory);
+    }
+
+    /// 只有当挂起尝试真的把控制器标过不可见时，才补一次可见性还原。
+    fn restore_visible_if_needed(&self, app: &AppHandle) {
+        if self.left_invisible.swap(false, Ordering::Relaxed) {
+            force_visible(app, self.label);
+        }
     }
 
     fn set_level(&self, app: &AppHandle, low: bool) {
@@ -303,8 +321,30 @@ pub fn spawn_watcher(app: AppHandle) {
         .spawn(move || {
             let mut main_hidden_at: Option<Instant> = None;
             let mut mini_hidden_at: Option<Instant> = None;
+            // 用墙钟判断睡眠：QPC/Instant 在系统挂起期间通常不前进，
+            // 只有 SystemTime 才会跨睡眠跳变。
+            let mut last_wall = std::time::SystemTime::now();
             loop {
                 std::thread::sleep(POLL);
+                // 系统睡眠 / 极长卡顿会让轮询出现超长间隔。
+                // 醒来后 WebView2 有可能停在「不可见」或「仍挂起」的坏状态，
+                // 这里统一做一次恢复：还原可见性、必要时 Resume、再补一帧播放状态。
+                let now_wall = std::time::SystemTime::now();
+                if let Ok(gap) = now_wall.duration_since(last_wall) {
+                    if gap > WAKE_GAP {
+                        eprintln!(
+                            "[lifecycle] 检测到 {:.0}s 的调度空档（系统睡眠/卡顿），执行恢复检查",
+                            gap.as_secs_f64()
+                        );
+                        for label in [MAIN, MINI] {
+                            let lc = of(label);
+                            if !lc.suspended.load(Ordering::Relaxed) {
+                                lc.restore_visible_if_needed(&app);
+                            }
+                        }
+                    }
+                }
+                last_wall = now_wall;
                 for (label, grace, hidden_at) in [
                     (MAIN, MAIN_GRACE, &mut main_hidden_at),
                     (MINI, MINI_GRACE, &mut mini_hidden_at),
@@ -334,8 +374,11 @@ pub fn spawn_watcher(app: AppHandle) {
                             {
                                 if lc.can_suspend() {
                                     lc.suspend(&app);
-                                } else if lc.state() == State::Inactive {
-                                    // 不挂起的窗口（迷你面板）：隐藏后只降内存级别
+                                } else if label == MINI && lc.state() == State::Inactive {
+                                    // 只有迷你面板在关闭挂起时仍降内存级别：
+                                    // 它是常驻辅助窗口，LOW 已验证有效。
+                                    // 主窗口在未开启挂起时**完全不动**——不改内存级别、
+                                    // 不碰 COM，把「隐藏后恢复异常」的可能性降到最低。
                                     lc.enter_low(&app);
                                 }
                             }
@@ -391,6 +434,25 @@ pub fn set_memory_target_level(app: &AppHandle, label: &str, low: bool) {
     }
 }
 
+/// 强制把控制器标记为可见（幂等）。
+/// 只在「刚从隐藏/挂起状态回到 Active」时调用，避免每轮轮询都打一次 COM。
+fn force_visible(app: &AppHandle, label: &str) {
+    #[cfg(windows)]
+    {
+        let Some(win) = app.get_webview_window(label) else {
+            return;
+        };
+        let _ = win.with_webview(|wv| {
+            let controller = wv.controller();
+            let _ = unsafe { controller.SetIsVisible(true) };
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, label);
+    }
+}
+
 /// 直接查询 Win32 的窗口可见性，避免依赖框架缓存的状态。
 #[cfg(windows)]
 pub fn is_window_visible(win: &tauri::WebviewWindow) -> bool {
@@ -440,6 +502,7 @@ fn do_suspend(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
             };
             // 必须先标记不可见，否则 TrySuspend 返回 E_ILLEGAL_METHOD_CALL
             let _ = unsafe { controller.SetIsVisible(false) };
+            lc_for_handler.left_invisible.store(true, Ordering::Relaxed);
             let handler = TrySuspendCompletedHandler::create(Box::new(move |_hr, ok| {
                 lc_for_handler.attempt_in_flight.store(false, Ordering::Relaxed);
                 if ok {
