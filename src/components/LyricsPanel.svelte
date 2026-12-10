@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount } from 'svelte';
   import {
     X, Music2, Disc3, Play, Pause, SkipBack, SkipForward, Heart, Check,
     Shuffle, Repeat, Repeat1, ArrowRightLeft,
@@ -8,7 +8,7 @@
   import AlbumBackdrop from './AlbumBackdrop.svelte';
   import { visualStore } from '../stores/visual.svelte';
   import { mediaApi } from '../services/media';
-  import { visualApi } from '../services/visual';
+
   import AudioVisualizer from './visualizer/AudioVisualizer.svelte';
   import type { SpectrumMode } from '../types/visualizer';
   import { playerApi } from '../services/player';
@@ -181,107 +181,10 @@
       .catch(() => (currentSong = null));
   });
 
-  // ---- 波形进度条 ----
-  let wave = $state<number[]>([]);
-  let waveFor = $state<number | null>(null);
-  let waveCanvas: HTMLCanvasElement | null = $state(null);
+  // 静态波形已移除：进度条只保留细线，音乐的能量表达交给下方的实时频谱（FFT）。
+  // 之前那版「静态峰值轮廓 + 电平脉动」既要有额外的一次整曲解码，
+  // 又和频谱在视觉上重复，属于冗余。
 
-  $effect(() => {
-    const id = ps.currentSongId;
-    if (id === null || id === undefined) {
-      wave = [];
-      waveFor = null;
-      return;
-    }
-    if (id === waveFor) return;
-    waveFor = id;
-    wave = [];
-    visualApi
-      .getWaveform(id)
-      .then((w) => {
-        if (waveFor === id) wave = w;
-      })
-      .catch(() => {
-        if (waveFor === id) wave = [];
-      });
-  });
-
-  // 实时电平：驱动波形随音乐起伏。
-  //
-  // **刻意不用 $state**：电平每秒更新 30 次，一旦进入 Svelte 响应式，
-  // 整个组件就会每帧重渲染，而卡片带 backdrop-filter: blur(36px)，
-  // 每次重渲染都要重新合成一次——表现就是整页闪烁（实测反馈）。
-  // 这里用普通变量 + rAF 直接驱动 canvas 绘制，完全绕过 Svelte 更新。
-  let level = 0;
-  let levelRaf = 0;
-  let lastLevelAt = 0;
-
-  function tickLevel(ts: number) {
-    levelRaf = requestAnimationFrame(tickLevel);
-    if (ts - lastLevelAt < 33) return;
-    lastLevelAt = ts;
-    if (!ps.playing) {
-      level = 0;
-      drawWave(progressPct, 0);
-      return;
-    }
-    visualApi
-      .getAudioLevel()
-      .then((v) => {
-        // 平滑一下：RMS 逐帧跳变很剧烈，直接赋值会让柱子抖得不自然
-        level = level * 0.5 + Math.max(0, Math.min(1, v)) * 0.5;
-        drawWave(progressPct, level);
-      })
-      .catch(() => {});
-  }
-
-  $effect(() => {
-    levelRaf = requestAnimationFrame(tickLevel);
-    return () => cancelAnimationFrame(levelRaf);
-  });
-
-  onDestroy(() => cancelAnimationFrame(levelRaf));
-
-  /// 绘制波形：柱子高度随实时电平起伏（有韵律地跳动），已播放部分高亮。
-  /// 没有波形数据时 canvas 保持空，由下方的细线进度条兜底。
-  function drawWave(pct: number, energy: number) {
-    const c = waveCanvas;
-    if (!c) return;
-    const ctx = c.getContext('2d');
-    if (!ctx) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = c.clientWidth;
-    const h = c.clientHeight;
-    if (!w || !h) return;
-    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
-      c.width = Math.round(w * dpr);
-      c.height = Math.round(h * dpr);
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
-    const n = wave.length;
-    if (n === 0) return;
-    const gap = 1;
-    const bw = Math.max(1, (w - gap * (n - 1)) / n);
-    const playedX = (Math.max(0, Math.min(100, pct)) / 100) * w;
-    // 能量增益：静音时 0.55（保留轮廓），高潮时最高 1.35，但不会超出画布高度
-    const boost = 0.55 + Math.min(1, energy * 3.2) * 0.8;
-    for (let i = 0; i < n; i++) {
-      const base = Math.max(0.05, Math.min(1, wave[i] ?? 0));
-      const bh = Math.min(h, base * h * boost);
-      const x = i * (bw + gap);
-      ctx.fillStyle = x <= playedX ? 'rgba(255,255,255,0.92)' : 'rgba(255,255,255,0.2)';
-      ctx.fillRect(x, (h - bh) / 2, bw, bh);
-    }
-  }
-
-  // 只在这两种低频变化时重绘：波形数据加载完成、播放进度更新（250ms 一次）。
-  // 高频的电平由 tickLevel 自己驱动，不经过这里。
-  $effect(() => {
-    void wave;
-    void progressPct;
-    drawWave(progressPct, level);
-  });
 
   /// 音频规格：采样率与位深由后端从解码器读出（0 表示未知，不显示）。
   const specLabels = $derived.by(() => {
@@ -435,20 +338,15 @@
 
       <div class="progress">
         <span class="time t-num">{formatDuration(positionSec)}</span>
-        <div class="wave-wrap">
-          {#if wave.length > 0}
-            <canvas class="wave" bind:this={waveCanvas} aria-hidden="true"></canvas>
-          {/if}
-          <div
-            class="bar"
-            role="progressbar"
-            aria-label="播放进度"
-            aria-valuemin="0"
-            aria-valuemax={Math.round(durationSec)}
-            aria-valuenow={Math.round(positionSec)}
-          >
-            <div class="bar-fill" style="width:{progressPct}%"></div>
-          </div>
+        <div
+          class="bar"
+          role="progressbar"
+          aria-label="播放进度"
+          aria-valuemin="0"
+          aria-valuemax={Math.round(durationSec)}
+          aria-valuenow={Math.round(positionSec)}
+        >
+          <div class="bar-fill" style="width:{progressPct}%"></div>
         </div>
         <span class="time t-num">{formatDuration(durationSec)}</span>
       </div>
@@ -568,9 +466,15 @@
   }
 
   .artwork {
-    width: 100%;
+    /*
+     * 封面必须始终是正方形，否则 object-fit: cover 会把画面裁掉。
+     * 只设 max-height 不够：宽度仍按列宽算，高度被压扁后容器变成长方形，
+     * 结果就是「封面显示不全」。这里用 min() 让宽高同时受 40vh 与列宽约束。
+     */
+    width: min(380px, 100%, 40vh);
     aspect-ratio: 1;
     max-height: 100%;
+    justify-self: center;
     display: grid;
     place-items: center;
     border-radius: 16px;
@@ -806,21 +710,9 @@
   .time:last-child {
     text-align: right;
   }
-  /* 波形在上、细线进度条在下；没有波形数据时只剩细线 */
-  .wave-wrap {
+  .bar {
     flex: 1;
     min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  .wave {
-    width: 100%;
-    height: 42px;
-    display: block;
-  }
-  .bar {
-    width: 100%;
     height: 3px;
     border-radius: var(--r-full);
     background: rgba(255, 255, 255, 0.14);
@@ -863,7 +755,7 @@
       justify-items: center;
     }
     .artwork {
-      width: min(260px, 60%);
+      width: min(260px, 70%, 32vh);
     }
     .meta {
       text-align: center;

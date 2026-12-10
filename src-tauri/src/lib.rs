@@ -300,8 +300,6 @@ pub fn run() {
             media_commands::prefetch_remote_covers,
             media_commands::clear_cover_cache,
             crate::commands::visual::get_album_visual,
-            crate::commands::visual::get_waveform,
-            crate::commands::visual::get_audio_level,
             crate::commands::visual::set_spectrum_enabled,
             crate::commands::visual::is_spectrum_enabled,
             provider_commands::list_providers,

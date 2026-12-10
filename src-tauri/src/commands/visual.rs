@@ -8,7 +8,6 @@ use tauri::State;
 
 use crate::state::AppState;
 use crate::visual::palette::{self, AlbumVisual};
-use crate::visual::waveform;
 
 /// 按封面路径缓存：同一张封面只处理一次（不同歌曲可能共用封面）。
 static VISUAL_CACHE: OnceLock<Mutex<HashMap<String, AlbumVisual>>> = OnceLock::new();
@@ -123,50 +122,6 @@ pub fn set_spectrum_enabled(enabled: bool) {
 #[tauri::command]
 pub fn is_spectrum_enabled() -> bool {
     crate::visualizer::analyzer::is_enabled()
-}
-
-/// 当前输出电平（RMS，0..≈1）。前端每帧读取，用于驱动波形柱跳动。
-#[tauri::command]
-pub fn get_audio_level(state: State<'_, AppState>) -> f32 {
-    state.audio.as_ref().map(|e| e.audio_level()).unwrap_or(0.0)
-}
-
-/// 当前播放歌曲的波形峰值轮廓（0..=1，固定 200 点）。
-///
-/// 只对**当前正在播放**的歌曲返回数据：文件路径取自播放源，
-/// 这样本地歌曲和云端缓存都能用，也不会因为 song_id 与路径不一致而分析错文件。
-/// 分析在阻塞线程池里用独立解码器完成，不碰播放链路。
-#[tauri::command]
-pub async fn get_waveform(state: State<'_, AppState>, song_id: i64) -> Result<Vec<f32>, String> {
-    let Some(engine) = &state.audio else {
-        return Ok(Vec::new());
-    };
-    if state.player_state().current_song_id != Some(song_id) {
-        return Ok(Vec::new());
-    }
-    let Some(path) = engine.current_source_path() else {
-        return Ok(Vec::new());
-    };
-
-    if let Some(hit) = waveform::cached(&path) {
-        return Ok(hit);
-    }
-
-    let p = path.clone();
-    let analyzed = tauri::async_runtime::spawn_blocking(move || {
-        waveform::analyze(std::path::Path::new(&p), 200)
-    })
-    .await
-    .map_err(|e| format!("波形分析失败：{}", e))?;
-
-    let data = analyzed.unwrap_or_else(|e| {
-        eprintln!("[visual] 波形分析失败（{}）：{}", path, e);
-        Vec::new()
-    });
-    if !data.is_empty() {
-        waveform::store(path, data.clone());
-    }
-    Ok(data)
 }
 
 #[cfg(test)]
