@@ -272,7 +272,8 @@
    */
   .app-ambience {
     position: absolute;
-    inset: -20%;
+    /* 原来超出容器四周各 20%（总面积 196%），三块径向渐变全都要栅格化；收到 6% 足够藏住边缘 */
+    inset: -6%;
     z-index: 0;
     pointer-events: none;
     opacity: 0.5;

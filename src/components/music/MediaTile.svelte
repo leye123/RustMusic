@@ -3,6 +3,7 @@
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { mediaApi } from '../../services/media';
   import CoverImage from './CoverImage.svelte';
+  import { visualStore } from '../../stores/visual.svelte';
   import type { Song } from '../../types/music';
 
   interface Props {
@@ -14,7 +15,9 @@
 
   let fetched = $state<string | null>(null);
 
-  // 3D 倾斜：悬停时跟随鼠标，用 CSS Transform，不持续计算
+  // 3D 倾斜：悬停时跟随鼠标，用 CSS Transform，不持续计算。
+  // 性能档位不是「高清」时不挂这个效果：3D 变换会给每个 tile 单独开合成层。
+  const artTilt = $derived(visualStore.quality === 'high');
   let tiltX = $state(0);
   let tiltY = $state(0);
 
@@ -53,9 +56,11 @@
     class="art"
     role="img"
     aria-label={song.title ? `${song.title} 的专辑封面` : '专辑封面'}
-    style="transform: perspective(700px) rotateX({tiltX}deg) rotateY({tiltY}deg)"
-    onmousemove={onArtMove}
-    onmouseleave={onArtLeave}
+    style={artTilt
+      ? `transform: perspective(700px) rotateX(${tiltX}deg) rotateY(${tiltY}deg)`
+      : ''}
+    onmousemove={artTilt ? onArtMove : null}
+    onmouseleave={artTilt ? onArtLeave : null}
   >
     <CoverImage path={song.coverPath} url={song.coverUrl ?? fetched} size={0} radius="var(--r-lg)" />
     <span class="play-overlay"><Play size={16} fill="currentColor" /></span>
@@ -85,6 +90,13 @@
     overflow: hidden;
     /* 悬停时轻微上浮 + 3D 倾斜（角度由内联 transform 提供，这里只做过渡） */
     transition: transform 200ms var(--ease), box-shadow 200ms var(--ease);
+    /*
+     * 这里刻意不写 will-change：首页一屏十几张 tile，常驻 will-change 会让每张
+     * 都单独提升成合成层（各自一张 GPU 纹理），而这些变换只在鼠标悬停时才发生。
+     * 悬停时才提示浏览器，滚动/静止时保持普通图层。
+     */
+  }
+  .tile:hover .art {
     will-change: transform;
   }
   .tile:hover .art {

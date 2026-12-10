@@ -430,7 +430,8 @@
      * 视觉上几乎无差别，但没有每帧重新合成的成本。
      */
     background: rgba(15, 17, 22, 0.94);
-    box-shadow: 0 40px 100px rgba(0, 0, 0, 0.55);
+    /* 阴影只影响观感不影响布局：100px 模糊半径要栅格化一整圈大区域，收到 56px */
+    box-shadow: 0 24px 56px rgba(0, 0, 0, 0.55);
     overflow: hidden;
   }
 
@@ -521,7 +522,7 @@
     overflow: hidden;
     background: rgba(255, 255, 255, 0.04);
     color: var(--text-faint);
-    box-shadow: 0 28px 64px rgba(0, 0, 0, 0.6);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.6);
     transition: transform 220ms var(--ease), box-shadow 220ms var(--ease);
   }
   .artwork img {
@@ -602,14 +603,17 @@
     border-radius: var(--r-sm);
     padding: 2px 8px;
     opacity: 0.42;
-    filter: blur(0.3px);
+    /*
+     * 原来这里还有 filter: blur(0.3px)——每行歌词都要单独离屏栅格化一遍，
+     * 一屏几十行就是几十个栅格面。0.3px 的观感差异靠 opacity/字号已经足够，
+     * 直接去掉，顺带去掉 filter 的过渡。
+     */
     transition: color var(--t-base) var(--ease), font-size var(--t-base) var(--ease),
-      opacity var(--t-base) var(--ease), filter var(--t-base) var(--ease);
+      opacity var(--t-base) var(--ease);
   }
   .lyric-line:hover {
     color: #fff;
     opacity: 0.8;
-    filter: none;
   }
   .lyric-line.past {
     opacity: 0.26;

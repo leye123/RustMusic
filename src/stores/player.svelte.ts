@@ -21,7 +21,21 @@ class PlayerStore {
   connected = $state(false);
 
   update(next: PlayerState) {
-    this.state = next;
+    /*
+     * 后端每 250ms 推一次完整状态。以前这里无条件整体替换对象，
+     * 即使字段完全没变也会让所有读 state 的组件重新计算一遍。
+     * 先做一次浅比较：真的变了才替换（播放中 positionMs 一直在变，
+     * 所以这条路径不影响进度条；暂停/空闲时则完全不再触发更新）。
+     */
+    const cur = this.state;
+    let changed = false;
+    for (const key of Object.keys(next) as (keyof PlayerState)[]) {
+      if (cur[key] !== next[key]) {
+        changed = true;
+        break;
+      }
+    }
+    if (changed) this.state = next;
     this.connected = true;
   }
 }
