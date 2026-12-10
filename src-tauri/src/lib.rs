@@ -127,7 +127,12 @@ pub fn run() {
                 let recorded_id: Arc<std::sync::Mutex<Option<i64>>> =
                     Arc::new(std::sync::Mutex::new(None));
                 engine.start_state_events(Box::new(move |ps| {
-                    let _ = handle.emit("player-state", ps.clone());
+                    // 窗口隐藏时不推状态：每秒 4 次的 IPC 在隐藏页里会堆成队列，
+                    // 恢复可见时一次性冲刷，正是「隐藏十几分钟后回来卡死」的典型成因。
+                    // 可见性恢复时 lifecycle 会补推一帧最新状态，界面不会停在旧进度。
+                    if crate::system::lifecycle::main_window_visible() {
+                        let _ = handle.emit("player-state", ps.clone());
+                    }
                     // 统一同步到托盘 / 任务栏缩略图 / Windows SMTC（内部做差异与节流）
                     crate::system::state_sync::notify(ps.clone());
 

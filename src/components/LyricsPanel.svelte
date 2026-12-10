@@ -73,9 +73,14 @@
     void visualStore.load(ps.currentSongId ?? null);
   });
 
+  /// 重新可见时递增，让歌词/封面 effect 重跑（隐藏期间不拉）
+  let visibleTick = $state(0);
   $effect(() => {
+    void visibleTick;
     const id = ps.currentSongId;
     if (id === loadedFor) return;
+    // 隐藏时不读歌词：后台连播时每次切歌都要解析 LRC，没人看得见
+    if (typeof document !== 'undefined' && document.hidden) return;
     loadedFor = id;
     if (id === null || id === undefined) {
       lyrics = null;
@@ -88,8 +93,18 @@
   });
 
   $effect(() => {
+    const onVis = () => {
+      if (!document.hidden) visibleTick += 1;
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  });
+
+  $effect(() => {
+    void visibleTick;
     const id = ps.currentSongId;
     if (id === coverFor) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     coverFor = id;
     if (id === null || id === undefined) {
       cover = null;
