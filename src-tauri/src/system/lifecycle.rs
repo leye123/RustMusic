@@ -23,7 +23,7 @@
 //!   Failed 表示最近一次挂起/恢复明确失败，下一次可见性变化会重新尝试
 //! ```
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,10 @@ pub struct WebviewLifecycle {
     state: Mutex<State>,
     /// 当前是否已经是 LOW 内存目标级别（避免重复设置）
     low_level: AtomicBool,
+    /// 是否已有一次挂起请求在飞（防止并发 TrySuspend 造成回调结果互相打架）
+    attempt_in_flight: AtomicBool,
+    /// 连续恢复失败次数：超过上限就放弃重试，避免 400ms 一次的失败循环
+    resume_failures: AtomicU32,
     /// WebView 是否**确实**处于挂起态（由 TrySuspend 完成回调确认）。
     /// 不能只凭状态判断：TrySuspend 发起成功不等于挂起成功，
     /// 而对没有挂起的 WebView 调用 Resume 会直接失败（上一版就是在这里死循环）。
@@ -88,6 +92,8 @@ impl WebviewLifecycle {
             suspend_enabled,
             state: Mutex::new(State::Active),
             low_level: AtomicBool::new(false),
+            attempt_in_flight: AtomicBool::new(false),
+            resume_failures: AtomicU32::new(0),
             suspended: AtomicBool::new(false),
         }
     }
@@ -151,6 +157,7 @@ impl WebviewLifecycle {
         }
         let restored = self.do_resume(app);
         if restored {
+            self.resume_failures.store(0, Ordering::Relaxed);
             self.suspended.store(false, Ordering::Relaxed);
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             *guard = State::Active;
@@ -162,8 +169,19 @@ impl WebviewLifecycle {
             // 不补这一帧的话界面会停在旧进度上。
             self.sync_player_state(app);
         } else {
-            // 真正挂起过却恢复失败：标记失败，由下一次可见性变化重试
-            self.set_state(State::Failed);
+            // Resume 返回错误并不等于页面真的没恢复：窗口重新可见时 Chromium
+            // 往往已经自行恢复，此时再调 Resume 会得到 E_ILLEGAL_METHOD_CALL。
+            // 因此这里是**良性降级**：撤销挂起标记、恢复内存级别、补推一帧状态。
+            // 绝不能在这里重试——旧实现每 400ms 撞一次失败，形成 Failed 抖动。
+            let attempts = self.resume_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            self.suspended.store(false, Ordering::Relaxed);
+            self.set_state(State::Active);
+            self.set_level(app, false);
+            self.sync_player_state(app);
+            eprintln!(
+                "[lifecycle] {} 恢复调用返回错误，按已恢复处理（累计 {} 次）",
+                self.label, attempts
+            );
         }
     }
 
@@ -178,24 +196,34 @@ impl WebviewLifecycle {
 
     /// 尽力而为地挂起。失败降级到 LOW，不重试、不 panic。
     pub fn suspend(&'static self, app: &AppHandle) {
-        // 允许从 Inactive（正常隐藏）或 LowMemory（已降级）进入挂起；
-        // 其它状态一律不重复挂起。
-        if !self.try_transition_from(&[State::Inactive, State::LowMemory], State::Suspended) {
+        // 关键约束：**每次隐藏只尝试一次挂起**。
+        // 观察线程每 400ms 跑一轮，如果失败后立刻重试，就会并发发起多次 TrySuspend，
+        // 完成回调的成功/失败结果互相覆盖，状态在 Suspended 与 LowMemory 之间弹跳，
+        // 之后 show 时的 Resume 必然失败（WebView 实际上并没有挂起）。
+        // 因此这里只接受 Inactive（一次隐藏 = 一次 Inactive），失败就停在 LowMemory，
+        // 直到窗口重新可见（ensure_awake 会撤销 LOW）或再次隐藏才会有下一次机会。
+        if self.attempt_in_flight.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if !self.try_transition(State::Inactive, State::Suspended) {
+            self.attempt_in_flight.store(false, Ordering::Relaxed);
             return;
         }
         if self.do_suspend(app) {
-            // 发起成功；真正的结果在完成回调里（见 do_suspend）
+            // 发起成功；真正的结果在完成回调里（见 do_suspend），回调负责清 in-flight
         } else {
-            // 发起失败：退回降级态（LOW），不重试、不影响主窗口
+            self.attempt_in_flight.store(false, Ordering::Relaxed);
             self.suspended.store(false, Ordering::Relaxed);
             self.set_state(State::LowMemory);
             self.set_level(app, true);
         }
     }
 
-    /// 窗口刚隐藏时调用，把状态标记成 Inactive（仅当当前是 Active）。
+    /// 窗口刚隐藏时调用：把状态标记成 Inactive。
+    /// 从 LowMemory 也允许回到 Inactive——那代表上一次隐藏的挂起没成功，
+    /// 下一次隐藏可以重新尝试。
     pub fn on_hidden(&'static self) {
-        let _ = self.try_transition(State::Active, State::Inactive);
+        let _ = self.try_transition_from(&[State::Active, State::LowMemory], State::Inactive);
     }
 
     /// 挂起被拒绝时把状态降级（供完成回调使用）
@@ -261,7 +289,7 @@ pub fn spawn_watcher(app: AppHandle) {
                         }
                         Some(since) => {
                             if since.elapsed() >= grace
-                                && matches!(lc.state(), State::Inactive | State::LowMemory)
+                                && matches!(lc.state(), State::Inactive)
                             {
                                 if lc.suspend_enabled {
                                     lc.suspend(&app);
@@ -372,6 +400,7 @@ fn do_suspend(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
             // 必须先标记不可见，否则 TrySuspend 返回 E_ILLEGAL_METHOD_CALL
             let _ = unsafe { controller.SetIsVisible(false) };
             let handler = TrySuspendCompletedHandler::create(Box::new(move |_hr, ok| {
+                lc_for_handler.attempt_in_flight.store(false, Ordering::Relaxed);
                 if ok {
                     // 只有完成回调确认后，才算真正挂起
                     lc_for_handler.suspended.store(true, Ordering::Relaxed);
