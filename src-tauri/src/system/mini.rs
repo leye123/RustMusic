@@ -70,6 +70,10 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
     // 关键：悬浮面板不能抢走当前应用的焦点
     #[cfg(target_os = "windows")]
     set_no_activate(&win);
+
+    // 迷你面板是低频使用的辅助 WebView，这里把 Chromium 的内存目标级别降到 LOW：
+    // 它是 Microsoft 对这类窗口的推荐策略，只影响内部缓存/预留，不影响播放状态同步。
+    crate::system::suspend::set_memory_target_level(app, LABEL, true);
     Ok(())
 }
 

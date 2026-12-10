@@ -62,6 +62,55 @@ pub fn spawn_watcher(app: AppHandle) {
         .ok();
 }
 
+/// 把指定 WebView 的内存目标级别设为 LOW / NORMAL。
+///
+/// 这是 Microsoft 对「长期隐藏或低频使用的辅助 WebView」推荐的做法：
+/// 降低 Chromium 内部缓存与预留，代价是极端情况下可能掉帧。
+/// 需要 ICoreWebView2_19（本机 WebView2 运行时 158.0.4370.61 满足要求）。
+/// 设置失败只记录日志——这是优化提示，不是功能依赖。
+#[cfg(windows)]
+pub fn set_memory_target_level(app: &AppHandle, label: &str, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows::core::Interface;
+
+    let label_owned = label.to_string();
+    let label_in = label_owned.clone();
+    let Some(win) = app.get_webview_window(label) else {
+        return;
+    };
+    let result = win.with_webview(move |wv| {
+        let controller = wv.controller();
+        let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+            return;
+        };
+        let Ok(core19) = core.cast::<ICoreWebView2_19>() else {
+            eprintln!("[mem] {label_in} 的 WebView2 不支持 ICoreWebView2_19，跳过内存目标级别");
+            return;
+        };
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        match unsafe { core19.SetMemoryUsageTargetLevel(level) } {
+            Ok(()) => eprintln!(
+                "[mem] {label_in} 内存目标级别 -> {}",
+                if low { "LOW" } else { "NORMAL" }
+            ),
+            Err(e) => eprintln!("[mem] {label_in} 设置内存目标级别失败: {e:?}"),
+        }
+    });
+    if let Err(e) = result {
+        eprintln!("[mem] 无法访问 {label_owned} 的 WebView2: {e}");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_memory_target_level(_app: &AppHandle, _label: &str, _low: bool) {}
+
 /// 直接查询 Win32 的窗口可见性，避免依赖框架缓存的状态。
 #[cfg(windows)]
 fn is_window_visible(win: &tauri::WebviewWindow) -> bool {
