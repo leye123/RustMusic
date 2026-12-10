@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     X, Music2, Disc3, Play, Pause, SkipBack, SkipForward, Heart, Check,
     Shuffle, Repeat, Repeat1, ArrowRightLeft,
@@ -9,6 +9,8 @@
   import { visualStore } from '../stores/visual.svelte';
   import { mediaApi } from '../services/media';
   import { visualApi } from '../services/visual';
+  import AudioVisualizer from './visualizer/AudioVisualizer.svelte';
+  import type { SpectrumMode } from '../types/visualizer';
   import { playerApi } from '../services/player';
   import { manageApi } from '../services/manage';
   import { playerStore } from '../stores/player.svelte';
@@ -23,6 +25,27 @@
 
   /// 艺术模式（大封面）与歌词模式（全屏歌词）
   let mode = $state<'art' | 'lyrics'>('art');
+
+  // ---- 频谱模式（可独立切换，持久化） ----
+  const VIZ_MODES: { id: SpectrumMode; label: string }[] = [
+    { id: 'bars', label: '柱状' },
+    { id: 'circular', label: '环形' },
+    { id: 'fluid', label: '流体' },
+    { id: 'bands', label: '多频段' },
+  ];
+  let vizMode = $state<SpectrumMode>('bars');
+
+  onMount(() => {
+    const saved = localStorage.getItem('rustmusic-spectrum-mode');
+    if (saved && VIZ_MODES.some((m) => m.id === saved)) {
+      vizMode = saved as SpectrumMode;
+    }
+  });
+
+  function setVizMode(m: SpectrumMode) {
+    vizMode = m;
+    localStorage.setItem('rustmusic-spectrum-mode', m);
+  }
 
   let lyrics = $state<Lyrics | null>(null);
   let loadedFor = $state<number | null>(null);
@@ -373,8 +396,24 @@
       {/if}
     </div>
 
-    <!-- 底部：控制 + 进度 -->
+    <!-- 底部：频谱 + 控制 + 进度 -->
     <footer class="card-foot">
+      {#if mode === 'art'}
+        <div class="viz-head">
+          <span class="viz-title">实时频谱</span>
+          <div class="viz-modes" role="tablist" aria-label="频谱模式">
+            {#each VIZ_MODES as m (m.id)}
+              <button
+                role="tab"
+                aria-selected={vizMode === m.id}
+                class:active={vizMode === m.id}
+                onclick={() => setVizMode(m.id)}
+              >{m.label}</button>
+            {/each}
+          </div>
+        </div>
+        <AudioVisualizer mode={vizMode} height={54} />
+      {/if}
       <div class="controls">
         <button class="icon-btn" onclick={cycleMode} title={modeTitle} aria-label={modeTitle}>
           <ModeIcon size={17} />
@@ -663,6 +702,40 @@
     flex-direction: column;
     gap: 10px;
     padding: 0 44px 20px;
+  }
+  .viz-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .viz-title {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.42);
+  }
+  .viz-modes {
+    margin-left: auto;
+    display: flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--r-full);
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .viz-modes button {
+    padding: 3px 10px;
+    border: none;
+    border-radius: var(--r-full);
+    background: transparent;
+    color: rgba(255, 255, 255, 0.5);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .viz-modes button.active {
+    background: rgba(255, 255, 255, 0.14);
+    color: #fff;
   }
   .controls {
     display: flex;

@@ -30,6 +30,8 @@ tracing = "0.1"
 # Phase 3: 音频播放引擎
 symphonia = { version = "0.6", features = ["all"] }
 cpal = "0.18"
+# 实时频谱分析：FFT 在独立线程里跑，不在音频回调中
+rustfft = "6.4"
 
 # Phase 5: 歌词与封面
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

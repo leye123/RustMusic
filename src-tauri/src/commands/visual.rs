@@ -113,6 +113,18 @@ pub async fn get_album_visual(state: State<'_, AppState>, song_id: i64) -> Resul
     Ok(visual)
 }
 
+/// 开关实时频谱：关闭后分析线程停止计算、也不再发送频谱事件。
+#[tauri::command]
+pub fn set_spectrum_enabled(enabled: bool) {
+    crate::visualizer::analyzer::set_enabled(enabled);
+}
+
+/// 频谱是否开启（前端初始化时对齐状态用）。
+#[tauri::command]
+pub fn is_spectrum_enabled() -> bool {
+    crate::visualizer::analyzer::is_enabled()
+}
+
 /// 当前输出电平（RMS，0..≈1）。前端每帧读取，用于驱动波形柱跳动。
 #[tauri::command]
 pub fn get_audio_level(state: State<'_, AppState>) -> f32 {

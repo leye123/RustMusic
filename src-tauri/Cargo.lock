@@ -3531,6 +3531,7 @@ dependencies = [
  "rand",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustfft",
  "serde",
  "serde_json",
  "sha1",

@@ -7,6 +7,7 @@ pub mod error;
 pub mod library;
 pub mod lyrics;
 pub mod visual;
+pub mod visualizer;
 pub mod providers;
 pub mod services;
 pub mod state;
@@ -107,6 +108,8 @@ pub fn run() {
             if let Err(e) = app.asset_protocol_scope().allow_directory(&data_dir, true) {
                 eprintln!("[asset] 无法把数据目录加入资源协议 scope：{}", e);
             }
+            // 频谱分析线程：全进程唯一一条，切歌不重建；关闭频谱时只休眠不计算
+            crate::visualizer::analyzer::spawn(app.handle().clone());
             let state = AppState::new(Arc::new(db), &data_dir);
             // 恢复上次的队列 / 音量 / 播放模式（不自动播放）
             crate::services::playback_state::restore(&state);
@@ -299,6 +302,8 @@ pub fn run() {
             crate::commands::visual::get_album_visual,
             crate::commands::visual::get_waveform,
             crate::commands::visual::get_audio_level,
+            crate::commands::visual::set_spectrum_enabled,
+            crate::commands::visual::is_spectrum_enabled,
             provider_commands::list_providers,
             provider_commands::get_provider_status,
             provider_commands::provider_login,

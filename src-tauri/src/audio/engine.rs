@@ -509,6 +509,14 @@ fn audio_callback_f32(data: &mut [f32], ring: &PcmRingBuffer, state: &PlayerStat
     }
     let rms = if n > 0 { (sum / n as f32).sqrt() } else { 0.0 };
     state.level.store(rms.to_bits(), Ordering::Relaxed);
+
+    // 采样给频谱分析器：只做无锁位写入，零分配、不等待、不做 FFT。
+    // 关闭频谱时分析线程自己停工，这里的写入开销可以忽略。
+    crate::visualizer::analyzer::tap().push(
+        &data[..n],
+        state.sample_rate.load(Ordering::Relaxed),
+        state.channels.load(Ordering::Relaxed) as usize,
+    );
 }
 
 /// 音量步进：夹在 0..=100，避免快捷键连按溢出或越界。
