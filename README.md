@@ -199,3 +199,12 @@ pnpm tauri build      # 打包 NSIS 安装程序
   修复音量"改完又变回去"；版本号统一升级。
 - **0.1.0**：本地音乐库、音频引擎、歌词封面、酷狗登录/同步/在线播放、
   UI 全面重构（深/浅主题、云母、三栏布局）、NSIS 打包。
+
+## 许可
+
+本项目采用 [Apache License 2.0](LICENSE)。
+
+部分实现参考了 [LingyunStudio/RustMusic](https://github.com/LingyunStudio/RustMusic)（同为 Apache-2.0），
+相关派生文件会在文件头注明来源与修改，汇总见 [NOTICE](NOTICE)。
+
+移植评估与路线见 [docs/MIGRATION-REFERENCE.md](docs/MIGRATION-REFERENCE.md)。
