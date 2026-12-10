@@ -248,20 +248,23 @@
     <!-- 主体：艺术模式 / 歌词模式 -->
     <div class="card-body" class:is-lyrics={mode === 'lyrics'}>
       {#if mode === 'art'}
-        <div
-          class="artwork"
-          class:vinyl={visualStore.vinyl}
-          role="img"
-          aria-label={ps.currentSongTitle ? `${ps.currentSongTitle} 的专辑封面` : '专辑封面'}
-          onmousemove={onArtMove}
-          onmouseleave={onArtLeave}
-          style="transform: perspective(900px) rotateX({tiltX}deg) rotateY({tiltY}deg)"
-        >
-          {#if cover}
-            <img src={cover} alt="专辑封面" />
-          {:else}
-            <Music2 size={56} strokeWidth={1.2} />
-          {/if}
+        <!-- 封面槽：容器查询的参照物，尺寸由布局决定（宽 = 列宽，高 = 卡片剩余高度） -->
+        <div class="art-slot">
+          <div
+            class="artwork"
+            class:vinyl={visualStore.vinyl}
+            role="img"
+            aria-label={ps.currentSongTitle ? `${ps.currentSongTitle} 的专辑封面` : '专辑封面'}
+            onmousemove={onArtMove}
+            onmouseleave={onArtLeave}
+            style="transform: perspective(900px) rotateX({tiltX}deg) rotateY({tiltY}deg)"
+          >
+            {#if cover}
+              <img src={cover} alt="专辑封面" />
+            {:else}
+              <Music2 size={56} strokeWidth={1.2} />
+            {/if}
+          </div>
         </div>
         <div class="meta">
           <h1 class="song-title">{ps.currentSongTitle || '暂无播放'}</h1>
@@ -465,16 +468,37 @@
     padding: 12px 0 0;
   }
 
+  /*
+   * 封面槽：容器查询的参照物。
+   * 它自己不猜尺寸，宽高都由布局给定（宽 = 列宽，高 = 卡片扣掉头尾后的剩余高度），
+   * 所以里面的封面可以用 cqh 知道「这一列到底还剩多少空间」。
+   */
+  .art-slot {
+    align-self: stretch;
+    justify-self: stretch;
+    min-width: 0;
+    min-height: 0;
+    display: grid;
+    place-items: center;
+    container-type: size;
+  }
+
   .artwork {
     /*
-     * 封面必须始终是正方形，否则 object-fit: cover 会把画面裁掉。
-     * 只设 max-height 不够：宽度仍按列宽算，高度被压扁后容器变成长方形，
-     * 结果就是「封面显示不全」。这里用 min() 让宽高同时受 40vh 与列宽约束。
+     * 封面必须始终是正方形，否则画面一定被裁。
+     * 三条约束同时成立才是安全写法：
+     *   - 100cqh：载体高度（解决「窗口不高时封面撑破卡片被裁」）；
+     *   - 100%：列宽（解决「窗口很窄时正方形横向溢出」）；
+     *   - 380px：视觉上限。
+     * min() 取三者最小，再由 aspect-ratio 反推另一边，比例永远成立。
+     * 千万不要再写成 height + max-height：浏览器会让 max-height 直接覆盖
+     * aspect-ratio，得到宽 380、高 230 的横长方形——这正是前两次「封面被裁」的根因。
      */
-    width: min(380px, 100%, 40vh);
+    width: min(100%, 380px, 100cqh);
     aspect-ratio: 1;
-    max-height: 100%;
-    justify-self: center;
+    /* 极端矮窗口下允许被压到很小：宁可小，也不要撑破卡片后被 overflow: hidden 裁掉 */
+    min-width: 0;
+    min-height: 0;
     display: grid;
     place-items: center;
     border-radius: 16px;
@@ -487,7 +511,11 @@
   .artwork img {
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    /*
+     * contain 而不是 cover：正方形源图在正方形框里两者完全等价，
+     * 但万一源图不是正方形，contain 只会留白，绝不会把画面裁掉。
+     */
+    object-fit: contain;
     display: block;
   }
   .artwork.vinyl {
@@ -746,6 +774,21 @@
     color: rgba(255, 255, 255, 0.45);
   }
 
+  /*
+   * 矮窗口（常见笔记本 1366x768 去掉标题栏与播放条后就落在这个区间）：
+   * 底部一行规格标签和上面的控件信息完全重复，优先把高度让给封面，
+   * 否则封面会被压到一百多像素，观感比裁切还糟。
+   */
+  @media (max-height: 820px) {
+    .card-foot {
+      gap: 8px;
+      padding-bottom: 12px;
+    }
+    .specs {
+      display: none;
+    }
+  }
+
   /* 窄窗口：改为上下堆叠，保证封面与信息都不被压扁 */
   @media (max-width: 860px) {
     .card-body {
@@ -754,8 +797,18 @@
       padding: 20px 24px;
       justify-items: center;
     }
+    /*
+     * 上下堆叠时行高是 auto，「剩余高度」无从谈起，改成显式的视口高度：
+     * 载体自己先定一个宽高，封面再取二者的较小值，仍是正方形。
+     */
+    .art-slot {
+      align-self: center;
+      width: min(70%, 260px);
+      height: clamp(140px, 26vh, 260px);
+      container-type: size;
+    }
     .artwork {
-      width: min(260px, 70%, 32vh);
+      width: min(100%, 100cqh);
     }
     .meta {
       text-align: center;

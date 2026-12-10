@@ -70,7 +70,11 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const pulse = latest?.beatPulse ?? 0;
+    // 还没收到任何频谱帧（暂停 / 尚未播放）：直接留空。
+    // 否则 48 根 2px 的最小柱会连成一条蓝线，看起来像「频谱坏了」。
+    if (!latest) return;
+
+    const pulse = latest.beatPulse ?? 0;
 
     if (mode === 'bars') {
       const gap = 2;
