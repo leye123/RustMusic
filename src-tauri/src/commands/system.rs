@@ -13,6 +13,8 @@ pub struct AppSettings {
     pub theme: String,
     pub exit_behavior: String,
     pub minimize_to_tray: bool,
+    /// 窗口隐藏时是否挂起 WebView2（省内存，默认关闭）
+    pub suspend_on_hide: bool,
 }
 
 fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
@@ -21,6 +23,7 @@ fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
         theme: settings_repo::get_or(&conn, "theme", "system").map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
         exit_behavior: settings_repo::get_or(&conn, "exit_behavior", "quit").map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
         minimize_to_tray: settings_repo::get_or(&conn, "minimize_to_tray", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
+        suspend_on_hide: settings_repo::get_or(&conn, "suspend_on_hide", "false").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
     })
 }
 
@@ -39,6 +42,23 @@ pub fn set_theme(state: State<'_, AppState>, theme: String) -> Result<(), AppErr
 pub fn set_exit_behavior(state: State<'_, AppState>, behavior: String) -> Result<(), AppError> {
     let conn = state.db.conn.lock().map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
     settings_repo::set(&conn, "exit_behavior", &behavior).map_err(|e| AppError::new("DB_ERROR", e.to_string()))
+}
+
+/// 窗口隐藏时挂起 WebView2：写库 + 立即切换运行时开关（无需重启）。
+#[tauri::command]
+pub fn set_suspend_on_hide(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), AppError> {
+    {
+        let conn = state.db.conn.lock().map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+        settings_repo::set(&conn, "suspend_on_hide", if enabled { "true" } else { "false" })
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    }
+    let _ = app; // 目前不需要额外广播，前端已自行更新本地状态
+    crate::system::lifecycle::set_suspend_enabled(crate::system::lifecycle::MAIN, enabled);
+    Ok(())
 }
 
 #[tauri::command]

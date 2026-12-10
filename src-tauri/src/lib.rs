@@ -316,6 +316,7 @@ pub fn run() {
             system_commands::set_theme,
             system_commands::set_exit_behavior,
             system_commands::set_minimize_to_tray,
+            system_commands::set_suspend_on_hide,
             system_commands::save_window_state,
             system_commands::minimize_to_tray,
             auth_commands::get_community_login_enabled,

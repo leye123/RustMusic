@@ -113,6 +113,14 @@
     try { await systemApi.setMinimizeToTray(enabled); flashSaved(); } catch (e) { error = String(e); }
   }
 
+  /// 隐藏时挂起 WebView2：能省下渲染进程/GPU 侧内存，但恢复瞬间可能有一帧空白，
+  /// 所以默认关闭，由用户自己决定要不要用。
+  async function toggleSuspend(enabled: boolean) {
+    if (!settings) return;
+    settings.suspendOnHide = enabled;
+    try { await systemApi.setSuspendOnHide(enabled); flashSaved(); } catch (e) { error = String(e); }
+  }
+
   onMount(() => {
     void load();
     void loadStorage();
@@ -239,6 +247,29 @@
       <div class="options inline">
         <button class="option" class:active={settings?.minimizeToTray === true} onclick={() => toggleMinimize(true)}>最小化到托盘</button>
         <button class="option" class:active={settings?.minimizeToTray === false} onclick={() => toggleMinimize(false)}>直接退出</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">隐藏时挂起界面（省内存）</p>
+        <p class="muted">
+          窗口收进托盘后让 WebView2 挂起，实测可释放渲染进程与 GPU 侧缓存；恢复时有一帧空白。
+          音频播放、托盘与系统媒体控制不受影响。默认关闭。
+        </p>
+      </div>
+      <div class="options inline">
+        <button
+          class="option"
+          class:active={settings?.suspendOnHide === true}
+          onclick={() => toggleSuspend(true)}
+          aria-label="隐藏时挂起界面：开启"
+        >开启</button>
+        <button
+          class="option"
+          class:active={settings?.suspendOnHide !== true}
+          onclick={() => toggleSuspend(false)}
+          aria-label="隐藏时挂起界面：关闭"
+        >关闭</button>
       </div>
     </div>
     <div class="setting-row">

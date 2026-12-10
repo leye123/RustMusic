@@ -30,7 +30,9 @@ pub fn init(app: &AppHandle) {
         media_controls::init(app);
     }
 
-    // 统一的生命周期观察线程：隐藏挂起 / 可见恢复，主窗口与迷你面板共用一套状态
+    // 统一的生命周期观察线程：隐藏挂起 / 可见恢复，主窗口与迷你面板共用一套状态。
+    // 挂起能力先按设置项初始化（默认关闭）。
+    lifecycle::load_from_settings(app);
     lifecycle::spawn_watcher(app.clone());
 
     // 状态同步线程最后起来，后续系统模块的更新都经由它分发

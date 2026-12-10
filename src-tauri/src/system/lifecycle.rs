@@ -58,10 +58,11 @@ const POLL: Duration = Duration::from_millis(400);
 
 pub struct WebviewLifecycle {
     label: &'static str,
-    /// 是否允许挂起。主窗口为 true；迷你面板为 false——
-    /// 实测它的渲染进程只有 ~11 MB，挂起没有可测收益，却要承担
-    /// 「Resume 失败导致面板空白 / 状态机重试风暴」的风险，因此只用 LOW 级别。
-    suspend_enabled: bool,
+    /// 是否允许挂起（运行时可改）。主窗口由设置项 `suspend_on_hide` 控制，
+    /// **默认关闭**：Resume 在该 WebView2 运行时上出现过返回错误的情况，
+    /// 虽然已做良性降级，但发布前先让用户显式选择。
+    /// 迷你面板恒为 false——实测它的渲染进程只有 ~11 MB，挂起没有可测收益。
+    suspend_enabled: AtomicBool,
     state: Mutex<State>,
     /// 当前是否已经是 LOW 内存目标级别（避免重复设置）
     low_level: AtomicBool,
@@ -89,12 +90,29 @@ impl WebviewLifecycle {
     const fn new(label: &'static str, suspend_enabled: bool) -> Self {
         Self {
             label,
-            suspend_enabled,
+            suspend_enabled: AtomicBool::new(suspend_enabled),
             state: Mutex::new(State::Active),
             low_level: AtomicBool::new(false),
             attempt_in_flight: AtomicBool::new(false),
             resume_failures: AtomicU32::new(0),
             suspended: AtomicBool::new(false),
+        }
+    }
+
+    pub fn can_suspend(&self) -> bool {
+        self.suspend_enabled.load(Ordering::Relaxed)
+    }
+
+    /// 运行时开关挂起能力（设置项变化时调用）。
+    pub fn set_suspend_enabled(&self, on: bool) {
+        self.suspend_enabled.store(on, Ordering::Relaxed);
+        if !on {
+            // 关掉时如果正挂着，立刻恢复到可用状态，避免窗口留在挂起态
+            self.suspended.store(false, Ordering::Relaxed);
+            let current = self.state();
+            if matches!(current, State::Suspended | State::Failed) {
+                self.set_state(State::Inactive);
+            }
         }
     }
 
@@ -255,6 +273,29 @@ impl WebviewLifecycle {
     }
 }
 
+/// 按设置项初始化挂起能力（启动时调用一次）。
+/// 默认关闭：只有用户显式在设置里开启，主窗口才会在隐藏后挂起。
+pub fn load_from_settings(app: &AppHandle) {
+    let enabled = app
+        .try_state::<crate::state::AppState>()
+        .and_then(|state| {
+            let conn = state.db.conn.lock().ok()?;
+            crate::database::repositories::settings_repo::get_or(&conn, "suspend_on_hide", "false").ok()
+        })
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    of(MAIN).set_suspend_enabled(enabled);
+    eprintln!(
+        "[lifecycle] 主窗口隐藏挂起：{}",
+        if enabled { "开启" } else { "关闭（默认）" }
+    );
+}
+
+/// 设置项变化时切换主窗口的挂起能力。
+pub fn set_suspend_enabled(label: &str, on: bool) {
+    of(label).set_suspend_enabled(on);
+}
+
 /// 可见性观察线程：主窗口与迷你面板共用一条线程，避免两套休眠状态。
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::Builder::new()
@@ -291,7 +332,7 @@ pub fn spawn_watcher(app: AppHandle) {
                             if since.elapsed() >= grace
                                 && matches!(lc.state(), State::Inactive)
                             {
-                                if lc.suspend_enabled {
+                                if lc.can_suspend() {
                                     lc.suspend(&app);
                                 } else if lc.state() == State::Inactive {
                                     // 不挂起的窗口（迷你面板）：隐藏后只降内存级别
