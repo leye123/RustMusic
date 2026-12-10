@@ -8,8 +8,20 @@ use crate::domain::song::{Song, SourceType};
 use crate::providers::kugou::playback;
 use crate::state::AppState;
 
+/// 推送播放状态：主窗口可见就广播（两个窗口都收到）；
+/// 主窗口隐藏但迷你面板正显示，就只推给面板——否则面板的进度/歌名会完全停更。
+/// 隐藏的主窗口一律不推：4Hz 的 IPC 在隐藏页里会堆成队列，恢复可见时一次性
+/// 冲刷，正是「隐藏十几分钟后回来卡死」的成因。
+fn emit_player_state(app: &AppHandle, ps: PlayerState) {
+    if crate::system::lifecycle::main_window_visible() {
+        let _ = app.emit("player-state", ps);
+    } else if crate::system::mini::is_visible(app) {
+        let _ = app.emit_to(crate::system::mini::LABEL, "player-state", ps);
+    }
+}
+
 fn emit_state(app: &AppHandle, state: &AppState) {
-    let _ = app.emit("player-state", state.player_state());
+    emit_player_state(app, state.player_state());
 }
 
 /// 播放全部歌曲（从第一首开始）
@@ -72,19 +84,31 @@ pub fn stop(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, S
 }
 
 #[tauri::command]
-pub fn next(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
-    state.send_audio_sync(PlayerCommand::Next)?;
+pub async fn next(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    send_change_track(app.clone(), PlayerCommand::Next, "切歌").await?;
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)
 }
 
 #[tauri::command]
-pub fn previous(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
-    state.send_audio_sync(PlayerCommand::Previous)?;
+pub async fn previous(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    send_change_track(app.clone(), PlayerCommand::Previous, "上一首").await?;
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)
+}
+
+/// 上/下一首这类命令会把控制线程占住数秒（云端歌曲要现场解析并缓存），
+/// 而 `send_sync` 最多等 10s。同步命令跑在主线程上，等于整个界面跟着冻住——
+/// 「点下一首卡一下」就是这么来的。和 seek 一样丢到阻塞线程池。
+async fn send_change_track(app: AppHandle, cmd: PlayerCommand, what: &str) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.send_audio_sync(cmd)
+    })
+    .await
+    .map_err(|e| format!("{what}下发失败：{e}"))?
 }
 
 #[tauri::command]
@@ -111,7 +135,7 @@ pub fn set_volume(app: AppHandle, state: State<'_, AppState>, volume: u32) -> Re
     // 乐观返回：立刻把用户设定的值回给前端，避免滑杆被旧状态拽回。
     let mut ps = state.player_state();
     ps.volume = volume;
-    let _ = app.emit("player-state", ps.clone());
+    emit_player_state(&app, ps.clone());
     Ok(ps)
 }
 

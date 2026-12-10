@@ -132,6 +132,13 @@ pub fn run() {
                     // 可见性恢复时 lifecycle 会补推一帧最新状态，界面不会停在旧进度。
                     if crate::system::lifecycle::main_window_visible() {
                         let _ = handle.emit("player-state", ps.clone());
+                    } else if crate::system::mini::is_visible(&handle) {
+                        // 主窗口隐藏、迷你面板正在显示：只推给面板。
+                        // 没有这一支，面板的进度条/歌名/播放态会在主窗口隐藏期间
+                        // 完全停更（实测隐藏 4 秒 0 次事件）——点「下一首」看起来
+                        // 就像永远加载不出来，进度条也一格不动。
+                        // 仍然不推给隐藏的主窗口：那正是「隐藏十几分钟后回来卡死」的成因。
+                        let _ = handle.emit_to(crate::system::mini::LABEL, "player-state", ps.clone());
                     }
                     // 统一同步到托盘 / 任务栏缩略图 / Windows SMTC（内部做差异与节流）
                     crate::system::state_sync::notify(ps.clone());

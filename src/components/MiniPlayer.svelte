@@ -16,6 +16,11 @@
   /// 拖动进度条期间用本地值渲染，避免被 4Hz 的状态事件打回去
   let dragging = $state(false);
   let dragValue = $state(0);
+  /// 有一次拖动还没提交。不能拿 `dragging` 当这个标记：
+  /// 实测 range 的事件顺序是 pointerup → change（同一帧内），
+  /// 而 window 上的 pointerup 兜底会先把 dragging 置回 false，
+  /// 于是 change 里再判断 dragging 就永远提前返回 —— 松手后不跳转。
+  let pendingSeek = false;
 
   async function interact(value: boolean) {
     try {
@@ -27,6 +32,7 @@
 
   function startDrag() {
     dragging = true;
+    pendingSeek = true;
     dragValue = Math.floor(positionSec);
     void interact(true);
   }
@@ -35,15 +41,21 @@
     dragValue = Number((e.currentTarget as HTMLInputElement).value);
   }
 
+  /// 提交拖动结果：既由 input 的 change 触发，也由 pointerup 兜底触发
+  /// （拖到面板外松手不会产生 change）。谁先到谁提交，靠 pendingSeek 保证只提交一次。
   async function commitDrag() {
-    if (!dragging) return;
-    dragging = false;
+    if (!pendingSeek) return;
+    pendingSeek = false;
+    const target = Math.max(0, Math.round(dragValue));
+    void interact(false);
     try {
-      playerStore.update(await playerApi.seek(dragValue));
+      playerStore.update(await playerApi.seek(target));
     } catch {
       /* 无音频引擎时忽略 */
+    } finally {
+      // 等 seek 结果回来再交还渲染权，避免滑杆先弹回旧进度再跳到新位置
+      dragging = false;
     }
-    void interact(false);
   }
 
   async function toggle() {
@@ -80,6 +92,11 @@
 
     // 在窗口外松手也要退出"交互中"，否则面板不会自动隐藏
     const stop = () => {
+      // 在面板外松手不会触发 change，这里兜底走同一条提交路径
+      if (pendingSeek) {
+        void commitDrag();
+        return;
+      }
       if (dragging) {
         dragging = false;
         void interact(false);
