@@ -5,7 +5,7 @@
 //! 点击或拖动进度条。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
@@ -22,12 +22,38 @@ pub struct MiniPanel {
     interacting: Arc<AtomicBool>,
 }
 
-/// 创建隐藏的迷你窗口（启动时调用一次）
-pub fn create(app: &AppHandle) -> tauri::Result<()> {
+/// 建窗互斥：托盘 Enter 可能连发，保证只建一个窗口。
+static CREATING: Mutex<bool> = Mutex::new(false);
+
+/// 懒创建：第一次真正需要面板时才建窗口。
+///
+/// 旧实现是启动就建一个 `visible(false)` 的窗口，等于为「鼠标移入托盘」这种
+/// 低频交互常驻一个完整 WebView：实测多一个渲染进程、约 26 MB 私有内存。
+/// 现在改为首次悬停时创建，创建完立刻显示。
+pub fn ensure_created(app: &AppHandle) -> tauri::Result<()> {
     if app.get_webview_window(LABEL).is_some() {
+        ensure_state(app);
         return Ok(());
     }
 
+    let Ok(mut creating) = CREATING.lock() else {
+        return Ok(());
+    };
+    if *creating {
+        return Ok(());
+    }
+    *creating = true;
+    let built = build(app);
+    *creating = false;
+
+    if built.is_ok() {
+        ensure_state(app);
+        spawn_watcher(app.clone());
+    }
+    built
+}
+
+fn build(app: &AppHandle) -> tauri::Result<()> {
     let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("mini.html".into()))
         .title("RustMusic Mini")
         .inner_size(WIDTH, HEIGHT)
@@ -44,13 +70,18 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     // 关键：悬浮面板不能抢走当前应用的焦点
     #[cfg(target_os = "windows")]
     set_no_activate(&win);
+    Ok(())
+}
 
+/// 状态只托管一次；懒创建路径可能被重复进入。
+fn ensure_state(app: &AppHandle) {
+    if app.try_state::<MiniPanel>().is_some() {
+        return;
+    }
     app.manage(MiniPanel {
         visible: Arc::new(AtomicBool::new(false)),
         interacting: Arc::new(AtomicBool::new(false)),
     });
-    spawn_watcher(app.clone());
-    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -72,8 +103,27 @@ fn set_no_activate(win: &tauri::WebviewWindow) {
     }
 }
 
-/// 在托盘图标正上方显示面板
+/// 在托盘图标正上方显示面板；首次调用时才建窗口。
 pub fn show_at_cursor(app: &AppHandle) {
+    if app.get_webview_window(LABEL).is_none() {
+        // WebView2 初始化要几百毫秒，放后台线程，别卡住托盘事件所在的 UI 线程。
+        let handle = app.clone();
+        std::thread::Builder::new()
+            .name("rustmusic-mini-first".into())
+            .spawn(move || {
+                if let Err(e) = ensure_created(&handle) {
+                    eprintln!("[mini] 懒创建迷你播放器失败: {e}");
+                    return;
+                }
+                show_at_cursor_now(&handle);
+            })
+            .ok();
+        return;
+    }
+    show_at_cursor_now(app);
+}
+
+fn show_at_cursor_now(app: &AppHandle) {
     let Some(win) = app.get_webview_window(LABEL) else {
         return;
     };

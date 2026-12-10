@@ -215,10 +215,8 @@ pub fn run() {
                 });
             }
 
-            // 迷你播放器窗口（托盘图标悬浮时显示）
-            if let Err(e) = crate::system::mini::create(app.handle()) {
-                eprintln!("[mini] 创建迷你播放器窗口失败: {}", e);
-            }
+            // 迷你播放器窗口改为懒创建：第一次悬停托盘图标时才建（见 system::mini）。
+            // 启动就建一个隐藏 WebView 等于常驻一个渲染进程，实测多约 26 MB 私有内存。
 
             // 创建系统托盘 + 注册全局快捷键
             let _ = tray::setup_tray(app.handle());

@@ -6,7 +6,7 @@
   } from '@lucide/svelte';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import AlbumBackdrop from './AlbumBackdrop.svelte';
-  import { visualStore } from '../stores/visual.svelte';
+  import { visualStore, QUALITY_LABEL } from '../stores/visual.svelte';
   import { mediaApi } from '../services/media';
 
   import AudioVisualizer from './visualizer/AudioVisualizer.svelte';
@@ -102,8 +102,16 @@
   });
 
   // 3D 封面：鼠标悬停轻微倾斜（CSS Transform，默认不持续计算）
+  // 性能档位不是「高清」时不挂这个效果：3D 变换会给封面单独开一个合成层。
+  const artTilt = $derived(visualStore.quality === 'high');
   let tiltX = $state(0);
   let tiltY = $state(0);
+  $effect(() => {
+    if (!artTilt) {
+      tiltX = 0;
+      tiltY = 0;
+    }
+  });
   function onArtMove(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     tiltY = ((e.clientX - r.left) / r.width - 0.5) * 12;
@@ -255,9 +263,11 @@
             class:vinyl={visualStore.vinyl}
             role="img"
             aria-label={ps.currentSongTitle ? `${ps.currentSongTitle} 的专辑封面` : '专辑封面'}
-            onmousemove={onArtMove}
-            onmouseleave={onArtLeave}
-            style="transform: perspective(900px) rotateX({tiltX}deg) rotateY({tiltY}deg)"
+            onmousemove={artTilt ? onArtMove : null}
+            onmouseleave={artTilt ? onArtLeave : null}
+            style={artTilt
+              ? `transform: perspective(900px) rotateX(${tiltX}deg) rotateY(${tiltY}deg)`
+              : ''}
           >
             {#if cover}
               <img src={cover} alt="专辑封面" />
@@ -317,6 +327,12 @@
               >{m.label}</button>
             {/each}
           </div>
+          <button
+            class="quality"
+            title="性能模式：{QUALITY_LABEL[visualStore.quality]}（点击切换 高清 / 均衡 / 省电）"
+            aria-label="性能模式：{QUALITY_LABEL[visualStore.quality]}，点击切换"
+            onclick={() => visualStore.cycleQuality()}
+          >{QUALITY_LABEL[visualStore.quality]}</button>
         </div>
         <AudioVisualizer mode={vizMode} height={54} />
       {/if}
@@ -667,6 +683,21 @@
   }
   .viz-modes button.active {
     background: rgba(255, 255, 255, 0.14);
+    color: #fff;
+  }
+  /* 性能模式：和频谱模式同一行，独立成一个胶囊，避免和模式切换混淆 */
+  .quality {
+    padding: 3px 10px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: var(--r-full);
+    background: transparent;
+    color: rgba(255, 255, 255, 0.5);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .quality:hover {
+    border-color: rgba(255, 255, 255, 0.24);
     color: #fff;
   }
   .controls {

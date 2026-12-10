@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import type { SpectrumFrame, SpectrumMode } from '../../types/visualizer';
+  import { visualStore, QUALITY_FRAME_MS } from '../../stores/visual.svelte';
 
   interface Props {
     mode?: SpectrumMode;
@@ -22,27 +23,88 @@
   let latest: SpectrumFrame | null = null;
   const displayed = new Float32Array(BANDS);
   let raf = 0;
+  let running = false;
   let visible = true;
+  /** 最近一次收到后端频谱帧的时刻（与 rAF 同一时间轴） */
+  let lastFrameAt = 0;
+  /** 最近一次真正绘制的时刻，用于按性能档位限帧 */
+  let lastDrawAt = 0;
+
+  /** 多久没有新帧就认为播放已停：开始收尾并停掉循环 */
+  const IDLE_MS = 900;
 
   function onFrame(e: { payload: SpectrumFrame }) {
     latest = e.payload;
+    lastFrameAt = performance.now();
+    start();
   }
 
-  function tick() {
+  function start() {
+    if (running) return;
+    running = true;
     raf = requestAnimationFrame(tick);
-    if (!enabled || !visible || !canvas) return;
+  }
+
+  function stop() {
+    running = false;
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+  }
+
+  function flat() {
+    for (let i = 0; i < BANDS; i++) if (displayed[i] > 0.004) return false;
+    return true;
+  }
+
+  function clearCanvas() {
+    const c = canvas;
+    const ctx = c?.getContext('2d');
+    if (!c || !ctx) return;
+    const dpr = window.devicePixelRatio || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, c.clientWidth, c.clientHeight);
+  }
+
+  function tick(ts: number) {
+    raf = 0;
+    if (!enabled || !visible || !canvas) {
+      running = false;
+      return;
+    }
+
+    /*
+     * 后端停止发射（暂停 / 停止播放）后，前端若继续按 60Hz 跑 rAF，
+     * 每一帧都是一次无意义的合成——实测暂停态白烧约 1% 单核。
+     * 这里把残留柱子衰减干净就彻底停掉，收到新帧时由 onFrame 重新拉起。
+     */
+    if (lastFrameAt === 0 || ts - lastFrameAt > IDLE_MS) {
+      for (let i = 0; i < BANDS; i++) displayed[i] *= 0.82;
+      draw();
+      if (lastFrameAt === 0 || flat()) {
+        clearCanvas();
+        running = false;
+        return;
+      }
+      raf = requestAnimationFrame(tick);
+      return;
+    }
+
+    // 按视觉档位限帧：高清不限、均衡 30fps、省电 20fps
+    const minGap = QUALITY_FRAME_MS[visualStore.quality];
+    if (minGap > 0 && lastDrawAt > 0 && ts - lastDrawAt < minGap) {
+      raf = requestAnimationFrame(tick);
+      return;
+    }
+    lastDrawAt = ts;
 
     // 前端插值：后端 30 FPS 发射，这里每帧向前逼近，
     // 让 60Hz 屏幕上也是连续的（文档：UI 可以通过插值平滑显示最新的频谱帧）。
-    if (latest) {
-      for (let i = 0; i < BANDS; i++) {
-        const target = latest.bandLevels[i] ?? 0;
-        displayed[i] += (target - displayed[i]) * 0.35;
-      }
-    } else {
-      for (let i = 0; i < BANDS; i++) displayed[i] *= 0.92;
+    for (let i = 0; i < BANDS; i++) {
+      const target = latest ? (latest.bandLevels[i] ?? 0) : 0;
+      displayed[i] += (target - displayed[i]) * 0.35;
     }
     draw();
+    raf = requestAnimationFrame(tick);
   }
 
   function palette(bandIndex: number) {
@@ -153,6 +215,7 @@
   onMount(() => {
     const onVis = () => {
       visible = document.visibilityState === 'visible';
+      if (visible) start();
     };
     document.addEventListener('visibilitychange', onVis);
 
@@ -163,7 +226,7 @@
 
     // 组件挂载即开启分析；卸载时关闭，避免后台空转
     invoke('set_spectrum_enabled', { enabled: true }).catch(() => {});
-    raf = requestAnimationFrame(tick);
+    start();
 
     return () => {
       document.removeEventListener('visibilitychange', onVis);
@@ -172,7 +235,7 @@
   });
 
   onDestroy(() => {
-    cancelAnimationFrame(raf);
+    stop();
     invoke('set_spectrum_enabled', { enabled: false }).catch(() => {});
   });
 </script>
