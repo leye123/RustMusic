@@ -150,6 +150,13 @@ pub fn spawn(app: AppHandle) {
                 ref_peak = 1e-6;
                 continue;
             }
+            // 主窗口不可见时不做 FFT、不发帧：长时间最小化到托盘时，
+            // 旧实现仍以 30 FPS 计算并 emit 事件，纯属后台空转。
+            if !crate::system::lifecycle::main_window_visible() {
+                smoother.reset();
+                rhythm.reset();
+                continue;
+            }
             let tap = tap();
             let sr = tap.sample_rate();
             let ch = tap.channels();

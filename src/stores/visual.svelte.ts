@@ -48,6 +48,8 @@ class VisualStore {
   vinyl = $state(false);
   /** 视觉性能档位 */
   quality = $state<VisualQuality>('high');
+  /** 隐藏期间被跳过的歌曲 id，重新可见时补加载 */
+  private pending: number | null = null;
 
   constructor() {
     if (typeof localStorage !== 'undefined') {
@@ -55,6 +57,16 @@ class VisualStore {
       this.vinyl = localStorage.getItem(KEY_VINYL) === '1';
       const q = localStorage.getItem(KEY_QUALITY);
       if (q === 'high' || q === 'balanced' || q === 'low') this.quality = q;
+    }
+    // 重新可见时补上隐藏期间跳过的专辑氛围
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden || this.pending === null) return;
+        const id = this.pending;
+        this.pending = null;
+        this.forSong = undefined as unknown as number | null;
+        void this.load(id);
+      });
     }
   }
 
@@ -82,6 +94,16 @@ class VisualStore {
 
   async load(songId: number | null) {
     if (songId === this.forSong) return;
+    /*
+     * 窗口不可见时先不拉：切歌会触发一次 get_album_visual（读封面、算配色、
+     * 生成 64x64 模糊图），而隐藏状态下这些结果没人看得见。
+     * 长时间后台播放时这属于纯浪费；记下待加载的歌曲，重新可见时再补。
+     */
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.pending = songId;
+      return;
+    }
+    this.pending = null;
     this.forSong = songId;
     if (songId === null || !this.backdrop) {
       this.current = null;

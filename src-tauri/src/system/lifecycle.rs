@@ -82,6 +82,14 @@ pub struct WebviewLifecycle {
     suspended: AtomicBool,
 }
 
+/// 主窗口当前是否可见（供频谱分析线程等后台工作判断「有没有人在看」）
+static MAIN_VISIBLE: AtomicBool = AtomicBool::new(true);
+
+/// 主窗口是否可见。隐藏时后台工作应当停工，避免长时间后台空转。
+pub fn main_window_visible() -> bool {
+    MAIN_VISIBLE.load(Ordering::Relaxed)
+}
+
 static MAIN_LC: OnceLock<WebviewLifecycle> = OnceLock::new();
 static MINI_LC: OnceLock<WebviewLifecycle> = OnceLock::new();
 
@@ -358,7 +366,11 @@ pub fn spawn_watcher(app: AppHandle) {
                     // - Win32 IsWindowVisible 能发现「被系统层面隐藏」，但个别子窗口会误报为可见；
                     // - Tauri 的 is_visible() 反映框架的 show/hide，但对系统层面的隐藏不敏感。
                     // 取交集后两种情况都不会误判，隐藏就一定会挂起、显示就一定会唤醒。
-                    if win.is_visible().unwrap_or(true) && is_window_visible(&win) {
+                    let visible_now = win.is_visible().unwrap_or(true) && is_window_visible(&win);
+                    if label == MAIN {
+                        MAIN_VISIBLE.store(visible_now, Ordering::Relaxed);
+                    }
+                    if visible_now {
                         *hidden_at = None;
                         lc.ensure_awake(&app);
                         continue;

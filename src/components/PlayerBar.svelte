@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     Play, Pause, SkipBack, SkipForward, Volume2, Volume1, VolumeX,
     Repeat, Repeat1, Shuffle, ArrowRightLeft, ListMusic, Mic2, X, Loader2, Heart, Check,
@@ -37,10 +37,24 @@
   // ---- 封面 ----
   let coverUrl = $state<string | null>(null);
   let coverFor = $state<number | null>(null);
+  /// 重新可见时递增，让封面 effect 重跑（隐藏期间不拉封面）
+  let visibleTick = $state(0);
+
+  onMount(() => {
+    const onVis = () => {
+      if (!document.hidden) visibleTick += 1;
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  });
 
   $effect(() => {
+    void visibleTick;
     const id = ps.currentSongId;
     if (id === coverFor) return;
+    // 窗口隐藏时不拉封面：长时间后台播放会切很多歌，每次都读文件+解码毫无意义。
+    // 不写 coverFor，重新可见时 visibleTick 变化会让这里重跑并补上当前封面。
+    if (typeof document !== 'undefined' && document.hidden) return;
     coverFor = id;
     if (id === null || id === undefined) {
       coverUrl = null;
