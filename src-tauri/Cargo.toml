@@ -53,6 +53,9 @@ num-bigint = "0.4"
 # 迷你播放器窗口：设置 WS_EX_NOACTIVATE，避免悬浮面板抢焦点（Windows）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+# 窗口隐藏时挂起 WebView2（ICoreWebView2_3::TrySuspend / Resume）。
+# 版本必须与 tauri 依赖的 webview2-com 一致，否则 COM 接口类型不是同一个。
+webview2-com = "0.39"
 # 任务栏缩略图工具栏（ITaskbarList3）与 Windows SMTC（WinRT）
 windows = { version = "0.62", features = [
     "Win32_Foundation",

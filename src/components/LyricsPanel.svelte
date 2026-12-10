@@ -483,6 +483,26 @@
   .card-body.is-lyrics {
     grid-template-columns: 1fr;
     padding: 12px 0 0;
+    position: relative;
+  }
+  /* 上下淡出：用覆盖层替代 mask-image，避免整块歌词区失去图块化能力 */
+  .card-body.is-lyrics::before,
+  .card-body.is-lyrics::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 46px;
+    z-index: 1;
+    pointer-events: none;
+  }
+  .card-body.is-lyrics::before {
+    top: 12px;
+    background: linear-gradient(to bottom, rgba(15, 17, 22, 0.96), rgba(15, 17, 22, 0));
+  }
+  .card-body.is-lyrics::after {
+    bottom: 0;
+    background: linear-gradient(to top, rgba(15, 17, 22, 0.96), rgba(15, 17, 22, 0));
   }
 
   /*
@@ -581,7 +601,13 @@
     height: 100%;
     overflow-y: auto;
     padding: 8px 40px 24px;
-    mask-image: linear-gradient(to bottom, transparent, #000 10%, #000 88%, transparent);
+    /*
+     * 这里原来用 mask-image 做上下淡出，实测是个性能陷阱：
+     * 遮罩会让整块歌词区变成一个不可分块栅格化的图层，
+     * 任何一次重绘都要重画整张卡片（1200x760 @DPR1.25 ≈ 4.4 MB/帧）。
+     * 改成在容器上加两条渐变覆盖层（见 .card-body.is-lyrics::before/::after），
+     * 视觉一致，但内容可以正常按图块栅格化。
+     */
   }
   .lyric-lines {
     display: flex;
@@ -604,12 +630,13 @@
     padding: 2px 8px;
     opacity: 0.42;
     /*
-     * 原来这里还有 filter: blur(0.3px)——每行歌词都要单独离屏栅格化一遍，
-     * 一屏几十行就是几十个栅格面。0.3px 的观感差异靠 opacity/字号已经足够，
-     * 直接去掉，顺带去掉 filter 的过渡。
+     * 这里刻意不写 transition：
+     * - 原来有 font-size 的过渡（17px → 当前行 24px），字号动画每帧都要重排重绘，
+     *   叠加当时歌词区的 mask-image，会把整张卡片逐帧重栅格化，
+     *   实测切到歌词后 GPU 进程内存从 114 MB 一路涨到 829 MB 才停住。
+     * - 歌词本来就是「跳到当前行」，瞬时切换反而更跟手。
+     * 只保留 opacity 的静态取值（下面 .past / .active）。
      */
-    transition: color var(--t-base) var(--ease), font-size var(--t-base) var(--ease),
-      opacity var(--t-base) var(--ease);
   }
   .lyric-line:hover {
     color: #fff;
@@ -620,6 +647,7 @@
   }
   .lyric-line.active {
     color: #fff;
+    /* 一次性重排，不做过渡动画 */
     font-size: 24px;
     font-weight: 650;
     opacity: 1;
