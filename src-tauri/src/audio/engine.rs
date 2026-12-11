@@ -1362,10 +1362,21 @@ fn open_with_skip(
                 if let Some(song) = queue.current_song() {
                     let msg = match &block {
                         Some(block) => format!("{}，已自动跳过", block.user_message(&song.title)),
-                        None => format!(
-                            "「{}」无法播放（本地文件缺失或格式不支持），已自动跳过",
-                            song.title
-                        ),
+                        // 云端歌曲的"本地文件"其实是下载缓存：措辞要区分，
+                        // 否则用户会以为自己的音乐文件坏了
+                        None => {
+                            if song.remote_id.is_some() {
+                                format!(
+                                    "「{}」无法播放（云端缓存异常，下次播放会自动重新缓存），已自动跳过",
+                                    song.title
+                                )
+                            } else {
+                                format!(
+                                    "「{}」无法播放（本地文件缺失或格式不支持），已自动跳过",
+                                    song.title
+                                )
+                            }
+                        }
                     };
                     eprintln!("[audio] {}", msg);
                     if let Ok(slot) = error_cb.lock() {

@@ -84,6 +84,15 @@ fn audio_file_is_valid(path: &Path) -> bool {
     !looks_like_error_page(&buf[..n])
 }
 
+/// 缓存文件是否能真的解码出声音。
+///
+/// 浅校验（体积 + 开头）挡不住半截下载、以空白开头的错误页、以及当前解码器不支持的编码。
+/// 这类文件如果留在缓存里，这首歌会**永久**「损坏」：每次开曲都失败、每次都被自动跳过，
+/// 而且不会触发重新下载。命中缓存后真解一次，几十毫秒的成本换来自愈。
+fn cached_audio_is_decodable(path: &Path) -> bool {
+    crate::audio::decoder::StreamDecoder::open(path).is_ok()
+}
+
 /// 响应体开头是否是错误页（HTML / JSON），而不是音频数据
 fn looks_like_error_page(head: &[u8]) -> bool {
     head.starts_with(b"<") || head.starts_with(b"<!DOCTYPE") || head.starts_with(b"{")
@@ -864,7 +873,15 @@ pub async fn ensure_cached_audio_async(
     // 旧实现每次播放都要先解析直链（resolve_audio_id / resolve_song_url），
     // 即使文件早已缓存也要联网；直链有时效性，离线时会把已缓存的歌也判成不可播。
     if let Some(hit) = take_valid_cached_audio(cache_root, &stem) {
-        return Ok(hit);
+        if cached_audio_is_decodable(&hit) {
+            return Ok(hit);
+        }
+        // 能通过浅校验但解不出来：删掉重新下载，否则这首歌永远播不出来
+        eprintln!(
+            "[cache] 缓存文件无法解码，删除后重新下载：{}",
+            hit.display()
+        );
+        let _ = std::fs::remove_file(&hit);
     }
     let album_audio_id = {
         let conn = db
@@ -901,6 +918,14 @@ pub async fn ensure_cached_audio_async(
 
     let file = cache_root.join(format!("{}.{}", stem, ext));
     download_audio(&url, &file).await?;
+    // 下载成功不等于能播：服务端偶尔会用 200 返回一段不可解码的内容。
+    // 这里真解一次，坏文件直接丢弃并报错，避免把坏缓存留给下一次开曲。
+    if !cached_audio_is_decodable(&file) {
+        let _ = std::fs::remove_file(&file);
+        return Err(ProviderError::Other(
+            "下载到的音频无法解码，已丢弃".to_string(),
+        ));
+    }
     // 下载成功后做一次容量淘汰，避免缓存目录只增不减
     enforce_audio_cache_limit(cache_root, &file, MAX_AUDIO_CACHE_BYTES);
     Ok(file)
@@ -1614,5 +1639,51 @@ mod live_diag {
             }
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod decodable_probe_tests {
+    use super::cached_audio_is_decodable;
+
+    /// 8000 Hz / 8-bit / 单声道的最小可解码 WAV
+    fn tiny_wav() -> Vec<u8> {
+        let samples: Vec<u8> = (0..800).map(|i| (i % 64) as u8).collect();
+        let data_len = samples.len() as u32;
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        v.extend_from_slice(&1u16.to_le_bytes()); // 单声道
+        v.extend_from_slice(&8000u32.to_le_bytes());
+        v.extend_from_slice(&8000u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&8u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_len.to_le_bytes());
+        v.extend_from_slice(&samples);
+        v
+    }
+
+    #[test]
+    fn probe_rejects_garbage_and_accepts_wav() {
+        let dir = std::env::temp_dir().join(format!("rm-probe-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 体积够大、开头也不是 HTML/JSON —— 浅校验会放行，但它根本解不出声
+        let bad = dir.join("bad.mp3");
+        std::fs::write(&bad, vec![b'A'; 8192]).unwrap();
+        assert!(!cached_audio_is_decodable(&bad), "垃圾文件必须探测失败");
+
+        let good = dir.join("good.wav");
+        std::fs::write(&good, tiny_wav()).unwrap();
+        assert!(cached_audio_is_decodable(&good), "正常 WAV 必须探测通过");
+
+        // 不存在的文件同样算不可用
+        assert!(!cached_audio_is_decodable(&dir.join("missing.mp3")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
