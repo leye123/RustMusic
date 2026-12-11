@@ -39,6 +39,42 @@ pub fn play_all(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerStat
     Ok(ps)
 }
 
+/// 续播：明确点播某一首时，如果上次听到一半，跳回上次的位置。
+///
+/// 只用于"点开某一首"的场景；自动连播与下一首不恢复（那是"听下一首"，不是"继续听"）。
+/// 阈值：至少听过 30 秒才恢复；离结尾不到 15 秒则按从头播处理，并清掉旧记录。
+fn restore_position(state: &AppState, song: &Song) {
+    let enabled = {
+        let Ok(conn) = state.db.conn.lock() else { return };
+        crate::database::repositories::settings_repo::get_or(&conn, "resume_position", "true")
+            .map(|v| v == "true")
+            .unwrap_or(true)
+    };
+    if !enabled {
+        return;
+    }
+    let stored = {
+        let Ok(conn) = state.db.conn.lock() else { return };
+        crate::database::repositories::track_position_repo::get(&conn, song.id)
+            .ok()
+            .flatten()
+    };
+    let Some(position_ms) = stored else { return };
+    if position_ms < 30_000 {
+        return;
+    }
+    let duration_ms =
+        crate::domain::song::normalize_duration_secs(song.duration as u64) * 1000;
+    if duration_ms > 0 && position_ms + 15_000 >= duration_ms {
+        if let Ok(conn) = state.db.conn.lock() {
+            let _ = crate::database::repositories::track_position_repo::clear(&conn, song.id);
+        }
+        return;
+    }
+    // 与 PlayQueue 同批入队：控制线程会先打开解码器，再按顺序执行这条 Seek
+    let _ = state.send_audio(PlayerCommand::Seek(position_ms as f64 / 1000.0));
+}
+
 /// 播放指定歌曲（在给定歌曲列表中定位）
 #[tauri::command]
 pub fn play_song(
@@ -51,9 +87,13 @@ pub fn play_song(
         song_repo::query_songs(&conn, None, 10000, 0).map_err(|e| e.to_string())?
     };
     let start = songs.iter().position(|s| s.id == song_id).unwrap_or(0);
+    let target = songs.get(start).cloned();
     state.set_queue(songs.clone());
     state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
     state.send_audio_sync(PlayerCommand::Play)?;
+    if let Some(song) = &target {
+        restore_position(&state, song);
+    }
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)
@@ -347,9 +387,13 @@ pub fn play_playlist(
     let start = start_song_id
         .and_then(|id| songs.iter().position(|s| s.id == id))
         .unwrap_or(0);
+    let target = songs.get(start).cloned();
     state.set_queue(songs.clone());
     state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
     state.send_audio_sync(PlayerCommand::Play)?;
+    if let Some(song) = &target {
+        restore_position(&state, song);
+    }
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)
@@ -369,9 +413,13 @@ pub fn play_local_ids(
     if songs.is_empty() {
         return Err("没有可播放的歌曲".to_string());
     }
+    let target = songs.first().cloned();
     state.set_queue(songs.clone());
     state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: 0 })?;
     state.send_audio_sync(PlayerCommand::Play)?;
+    if let Some(song) = &target {
+        restore_position(&state, song);
+    }
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)
@@ -436,8 +484,12 @@ pub fn play_index(
     state: State<'_, AppState>,
     index: usize,
 ) -> Result<PlayerState, String> {
+    let target = state.queue().get(index).cloned();
     state.send_audio_sync(PlayerCommand::PlayIndex(index))?;
     state.send_audio_sync(PlayerCommand::Play)?;
+    if let Some(song) = &target {
+        restore_position(&state, song);
+    }
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)

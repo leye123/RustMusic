@@ -6,9 +6,34 @@ export interface AppSettings {
   minimizeToTray: boolean;
   /** 窗口隐藏时是否挂起 WebView2（省内存，默认关闭） */
   suspendOnHide: boolean;
+  /** 音乐目录变化时是否自动增量扫描（默认开启） */
+  watchMusicDirs: boolean;
+  /** 点播某一首时是否恢复上次进度（默认开启） */
+  resumePosition: boolean;
+}
+
+export interface EqSettings {
+  enabled: boolean;
+  /** 10 段增益（dB），顺序与 EqMeta.bands 一致 */
+  gains: number[];
+}
+
+export interface EqMeta {
+  bands: number[];
+  maxGainDb: number;
 }
 
 export const systemApi = {
+  async getEqMeta(): Promise<EqMeta> {
+    return invoke('get_eq_meta');
+  },
+  async getEqSettings(): Promise<EqSettings> {
+    return invoke('get_eq_settings');
+  },
+  /** 保存并立即生效，返回后端规整后的实际值 */
+  async setEqSettings(settings: EqSettings): Promise<EqSettings> {
+    return invoke('set_eq_settings', { settings });
+  },
   async getSettings(): Promise<AppSettings> {
     return invoke('get_app_settings');
   },
@@ -23,6 +48,12 @@ export const systemApi = {
   },
   async setSuspendOnHide(enabled: boolean): Promise<void> {
     return invoke('set_suspend_on_hide', { enabled });
+  },
+  async setWatchMusicDirs(enabled: boolean): Promise<void> {
+    return invoke('set_watch_music_dirs', { enabled });
+  },
+  async setResumePosition(enabled: boolean): Promise<void> {
+    return invoke('set_resume_position', { enabled });
   },
   async minimizeToTray(): Promise<void> {
     return invoke('minimize_to_tray');

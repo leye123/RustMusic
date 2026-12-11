@@ -16,6 +16,22 @@ export interface Song {
   createdAt: number;
 }
 
+/** 专辑聚合（本地歌曲） */
+export interface AlbumSummary {
+  album: string;
+  artist: string;
+  songCount: number;
+  coverPath: string | null;
+  firstSongId: number;
+}
+
+/** 艺术家聚合（本地歌曲） */
+export interface ArtistSummary {
+  artist: string;
+  songCount: number;
+  albumCount: number;
+}
+
 export interface SongPage {
   songs: Song[];
   total: number;

@@ -1,3 +1,4 @@
+pub mod eq;
 pub mod ring_buffer;
 pub mod decoder;
 pub mod queue;

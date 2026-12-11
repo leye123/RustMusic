@@ -131,6 +131,9 @@ pub fn run() {
                 // 避免"播放整个队列"时把尚未听过的歌瞬间写进最近播放。
                 let recorded_id: Arc<std::sync::Mutex<Option<i64>>> =
                     Arc::new(std::sync::Mutex::new(None));
+                // (song_id, 最新位置, 上次落库时间)：续播用的进度，5 秒节流
+                let saved_pos: Arc<std::sync::Mutex<(Option<i64>, u64, std::time::Instant)>> =
+                    Arc::new(std::sync::Mutex::new((None, 0, std::time::Instant::now())));
                 engine.start_state_events(Box::new(move |ps| {
                     // 窗口隐藏时不推状态：每秒 4 次的 IPC 在隐藏页里会堆成队列，
                     // 恢复可见时一次性冲刷，正是「隐藏十几分钟后回来卡死」的典型成因。
@@ -147,6 +150,42 @@ pub fn run() {
                     }
                     // 统一同步到托盘 / 任务栏缩略图 / Windows SMTC（内部做差异与节流）
                     crate::system::state_sync::notify(ps.clone());
+
+                    // ---- 每曲播放位置（续播用）----
+                    // 播放中每 5 秒落一次；切歌时把上一首的最终位置补存一次。
+                    // 放在"记播放历史（满 5 秒）"之前：短音频也要留下进度。
+                    if let Some(id) = ps.current_song_id {
+                        if let Ok(mut slot) = saved_pos.lock() {
+                            let (last_id, last_pos, last_at) = &mut *slot;
+                            if *last_id == Some(id) {
+                                *last_pos = ps.position_ms;
+                                if ps.playing
+                                    && ps.position_ms > 3_000
+                                    && last_at.elapsed() >= std::time::Duration::from_secs(5)
+                                {
+                                    *last_at = std::time::Instant::now();
+                                    if let Ok(conn) = history_db.conn.lock() {
+                                        let _ = crate::database::repositories::track_position_repo::save(
+                                            &conn, id, ps.position_ms,
+                                        );
+                                    }
+                                }
+                            } else {
+                                if let Some(prev) = *last_id {
+                                    if *last_pos > 3_000 {
+                                        if let Ok(conn) = history_db.conn.lock() {
+                                            let _ = crate::database::repositories::track_position_repo::save(
+                                                &conn, prev, *last_pos,
+                                            );
+                                        }
+                                    }
+                                }
+                                *last_id = Some(id);
+                                *last_pos = ps.position_ms;
+                                *last_at = std::time::Instant::now();
+                            }
+                        }
+                    }
 
                     let Some(id) = ps.current_song_id else { return; };
                     if ps.position_ms < 5_000 {
@@ -201,6 +240,22 @@ pub fn run() {
 
             app.manage(state);
 
+            // 恢复上次的均衡器设置（增益 + 开关）：晚一步会在启动瞬间用默认值播一小段
+            if let Some(s) = app.try_state::<AppState>() {
+                if let Some(engine) = &s.audio {
+                    let stored = s
+                        .db
+                        .conn
+                        .lock()
+                        .ok()
+                        .and_then(|conn| settings_repo::get_or(&conn, "eq_settings", "").ok())
+                        .filter(|v| !v.is_empty())
+                        .and_then(|v| serde_json::from_str::<crate::audio::eq::EqSettings>(&v).ok())
+                        .unwrap_or_default();
+                    engine.set_eq(stored);
+                }
+            }
+
             // 恢复窗口状态
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(s) = app.try_state::<AppState>() {
@@ -242,6 +297,9 @@ pub fn run() {
             // 系统级控制入口：状态同步（托盘/SMTC/任务栏）、任务栏缩略图按钮、系统媒体控制
             crate::system::init(app.handle());
 
+            // 音乐目录监听：文件变化 3 秒去抖后自动增量扫描（设置项可关闭）
+            crate::library::watcher::start(app.handle().clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -254,6 +312,10 @@ pub fn run() {
             library_commands::query_songs,
             library_commands::recently_added,
             library_commands::song_count,
+            library_commands::list_albums,
+            library_commands::list_artists,
+            library_commands::songs_in_album,
+            library_commands::songs_by_artist,
             player_commands::play_all,
             player_commands::play_song,
             player_commands::play_remote_song,
@@ -335,12 +397,17 @@ pub fn run() {
             system_commands::set_theme,
             system_commands::set_exit_behavior,
             system_commands::set_minimize_to_tray,
+            system_commands::set_watch_music_dirs,
+            system_commands::set_resume_position,
             system_commands::set_suspend_on_hide,
             system_commands::set_sleep_timer,
             system_commands::get_sleep_timer,
             system_commands::save_window_state,
             system_commands::minimize_to_tray,
             system_commands::show_main_window,
+            system_commands::get_eq_meta,
+            system_commands::get_eq_settings,
+            system_commands::set_eq_settings,
             auth_commands::get_community_login_enabled,
             auth_commands::set_community_login_enabled,
             auth_commands::get_login_session,
@@ -355,9 +422,23 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building RustMusic")
-        .run(|_app, event| {
+        .run(|app, event| {
             // 退出前释放 COM 与系统事件订阅
             if let tauri::RunEvent::Exit = event {
+                // 顺手把当前进度落库：直接退出（不走暂停）时续播才准确
+                if let Some(state) = app.try_state::<AppState>() {
+                    let ps = state.player_state();
+                    if let (Some(id), pos) = (ps.current_song_id, ps.position_ms) {
+                        if pos > 3_000 {
+                            if let Ok(conn) = state.db.conn.lock() {
+                                let _ =
+                                    crate::database::repositories::track_position_repo::save(
+                                        &conn, id, pos,
+                                    );
+                            }
+                        }
+                    }
+                }
                 crate::system::shutdown();
             }
         });

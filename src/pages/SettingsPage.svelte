@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer } from '@lucide/svelte';
+  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal } from '@lucide/svelte';
   import { listen } from '@tauri-apps/api/event';
   import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
@@ -8,6 +8,55 @@
   let settings = $state<AppSettings | null>(null);
   let error = $state<string | null>(null);
   let saved = $state(false);
+
+  // ---- 均衡器 ----
+  let eqEnabled = $state(false);
+  let eqGains = $state<number[]>(new Array(10).fill(0));
+  let eqBands = $state<number[]>([31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]);
+  let eqMax = $state(12);
+  let eqTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /// 预设只是增益数组；点选时顺带打开均衡器，符合"选了就等于要用"的预期
+  const EQ_PRESETS: { name: string; gains: number[] }[] = [
+    { name: '平直', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    { name: '流行', gains: [-1, 0, 2, 4, 4, 2, 0, -1, -1, -2] },
+    { name: '摇滚', gains: [4, 3, 1, -1, -1, 1, 3, 4, 4, 4] },
+    { name: '古典', gains: [3, 2, 1, 0, -1, -1, 0, 2, 3, 4] },
+    { name: '爵士', gains: [3, 2, 1, 2, -1, -1, 0, 1, 2, 3] },
+    { name: '低音增强', gains: [6, 5, 4, 2, 0, 0, 0, 0, 0, 0] },
+    { name: '人声', gains: [-2, -1, 0, 2, 4, 4, 3, 1, 0, -1] },
+    { name: '电子', gains: [5, 4, 1, 0, -2, -1, 1, 3, 4, 5] },
+  ];
+
+  function formatEqFreq(hz: number): string {
+    return hz >= 1000 ? `${hz / 1000}k` : `${hz}`;
+  }
+
+  /// 拖动时只改本地状态，停手 250ms 再下发，避免每个 input 事件都跑一次滤波重算 + 写库
+  function saveEq() {
+    if (eqTimer) clearTimeout(eqTimer);
+    eqTimer = setTimeout(() => {
+      systemApi
+        .setEqSettings({ enabled: eqEnabled, gains: [...eqGains] })
+        .catch((e) => (error = String(e)));
+    }, 250);
+  }
+
+  function setEqGain(index: number, value: number) {
+    eqGains = eqGains.map((g, i) => (i === index ? value : g));
+    saveEq();
+  }
+
+  function setEqEnabled(on: boolean) {
+    eqEnabled = on;
+    saveEq();
+  }
+
+  function applyEqPreset(gains: number[]) {
+    eqGains = [...gains];
+    eqEnabled = true;
+    saveEq();
+  }
 
   // ---- 睡眠定时器 ----
   /// 剩余秒数；0 表示未启用。后端到点会暂停播放并发一条事件回来。
@@ -31,6 +80,20 @@
   }
 
   onMount(() => {
+    systemApi
+      .getEqMeta()
+      .then((m) => {
+        if (m.bands.length) eqBands = m.bands;
+        eqMax = m.maxGainDb;
+      })
+      .catch(() => {});
+    systemApi
+      .getEqSettings()
+      .then((s) => {
+        eqEnabled = s.enabled;
+        eqGains = [...s.gains];
+      })
+      .catch(() => {});
     // 启动时可能已经有一个在跑的定时器（设置页关掉再打开）
     systemApi.getSleepTimer().then((s) => (sleepRemaining = s)).catch(() => {});
     // 本地每秒递减；后端到点会发事件把剩余时间归零，两者不会打架
@@ -157,6 +220,28 @@
 
   /// 隐藏时挂起 WebView2：能省下渲染进程/GPU 侧内存，但恢复瞬间可能有一帧空白，
   /// 所以默认关闭，由用户自己决定要不要用。
+  async function toggleWatch(enabled: boolean) {
+    if (!settings) return;
+    settings.watchMusicDirs = enabled;
+    try {
+      await systemApi.setWatchMusicDirs(enabled);
+      flashSaved();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function toggleResume(enabled: boolean) {
+    if (!settings) return;
+    settings.resumePosition = enabled;
+    try {
+      await systemApi.setResumePosition(enabled);
+      flashSaved();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   async function toggleSuspend(enabled: boolean) {
     if (!settings) return;
     settings.suspendOnHide = enabled;
@@ -327,6 +412,90 @@
   </section>
 
   <section class="card">
+    <div class="head"><FolderOpen size={18} /><h3>音乐库</h3></div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">目录变化自动扫描</p>
+        <p class="muted">
+          监听已添加的音乐目录，文件增删改后 3 秒自动增量扫描（一次复制会合并成一次扫描）。
+          关闭后只能手动点「扫描音乐」。
+        </p>
+      </div>
+      <div class="options inline">
+        <button
+          class="option"
+          class:active={settings?.watchMusicDirs === true}
+          onclick={() => toggleWatch(true)}
+        >开启</button>
+        <button
+          class="option"
+          class:active={settings?.watchMusicDirs === false}
+          onclick={() => toggleWatch(false)}
+        >关闭</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">续播上次进度</p>
+        <p class="muted">
+          点播某一首时跳回上次听到的位置（听过 30 秒以上才生效，离结尾不到 15 秒按从头播）。
+          自动连播与「下一首」不受影响。
+        </p>
+      </div>
+      <div class="options inline">
+        <button class="option" class:active={settings?.resumePosition === true} onclick={() => toggleResume(true)}>开启</button>
+        <button class="option" class:active={settings?.resumePosition === false} onclick={() => toggleResume(false)}>关闭</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="head"><SlidersHorizontal size={18} /><h3>均衡器</h3></div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">10 段均衡（RBJ 峰值滤波）</p>
+        <p class="muted">
+          在音频回调里逐样本滤波，零分配、零加锁。提升频段时会自动整体预衰减同等量，避免削波；
+          关闭即旁路，不参与任何运算。
+        </p>
+      </div>
+      <div class="options inline">
+        <button class="option" class:active={eqEnabled} onclick={() => setEqEnabled(true)}>启用</button>
+        <button class="option" class:active={!eqEnabled} onclick={() => setEqEnabled(false)}>旁路</button>
+      </div>
+    </div>
+    <div class="eq-presets">
+      {#each EQ_PRESETS as preset (preset.name)}
+        <button
+          class="option"
+          class:active={eqEnabled && eqGains.every((g, i) => g === preset.gains[i])}
+          onclick={() => applyEqPreset(preset.gains)}
+        >{preset.name}</button>
+      {/each}
+      <button class="option" onclick={() => applyEqPreset(new Array(10).fill(0))}>重置</button>
+    </div>
+    <div class="eq-bands" class:bypassed={!eqEnabled}>
+      {#each eqBands as band, i (band)}
+        <div class="eq-band">
+          <span class="eq-db">{(eqGains[i] ?? 0) > 0 ? '+' : ''}{(eqGains[i] ?? 0).toFixed(0)}</span>
+          <div class="eq-slider">
+            <input
+              type="range"
+              min={-eqMax}
+              max={eqMax}
+              step="1"
+              value={eqGains[i] ?? 0}
+              aria-label={`${formatEqFreq(band)} 赫兹增益`}
+              oninput={(e) => setEqGain(i, Number((e.currentTarget as HTMLInputElement).value))}
+            />
+          </div>
+          <span class="eq-freq">{formatEqFreq(band)}</span>
+        </div>
+      {/each}
+    </div>
+  </section>
+
+  <section class="card">
     <div class="head"><Timer size={18} /><h3>睡眠定时器</h3></div>
     <div class="setting-row">
       <div>
@@ -417,4 +586,32 @@
   .hint code { background: var(--panel-hover); padding: 1px 5px; border-radius: 4px; }
   .error { padding: 10px 14px; border-radius: 8px; background: #fee2e2; color: #991b1b; font-size: 12px; }
   .saved { display: flex; align-items: center; gap: 6px; padding: 10px 14px; border-radius: 8px; background: #dcfce7; color: #166534; font-size: 12px; }
+
+  /* 均衡器：10 段竖排滑块（旋转 90°，避免依赖各浏览器对垂直 range 的支持差异） */
+  .eq-presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }
+  .eq-bands { display: flex; justify-content: space-between; gap: 4px; padding: 6px 4px 0; }
+  .eq-bands.bypassed { opacity: 0.55; }
+  .eq-band { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 30px; }
+  .eq-db { font-size: 10.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .eq-freq { font-size: 10px; color: var(--text-muted); }
+  .eq-slider { width: 30px; height: 120px; display: grid; place-items: center; }
+  .eq-slider input {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 120px;
+    height: 4px;
+    transform: rotate(-90deg);
+    background: var(--border);
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  .eq-slider input::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  }
 </style>

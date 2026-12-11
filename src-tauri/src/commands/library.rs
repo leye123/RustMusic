@@ -103,3 +103,53 @@ pub fn song_count(state: State<'_, AppState>) -> Result<i64, String> {
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
     song_repo::count_local_songs(&conn, None).map_err(|e| e.to_string())
 }
+
+/// 专辑列表（只聚合本地歌曲）
+#[tauri::command]
+pub fn list_albums(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<song_repo::AlbumSummary>, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    song_repo::list_albums(
+        &conn,
+        limit.unwrap_or(500).clamp(1, 2000),
+        offset.unwrap_or(0).max(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 艺术家列表（只聚合本地歌曲）
+#[tauri::command]
+pub fn list_artists(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<song_repo::ArtistSummary>, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    song_repo::list_artists(
+        &conn,
+        limit.unwrap_or(500).clamp(1, 2000),
+        offset.unwrap_or(0).max(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 某张专辑下的歌曲
+#[tauri::command]
+pub fn songs_in_album(
+    state: State<'_, AppState>,
+    album: String,
+    artist: String,
+) -> Result<Vec<Song>, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    song_repo::songs_in_album(&conn, &album, &artist).map_err(|e| e.to_string())
+}
+
+/// 某个艺术家下的歌曲
+#[tauri::command]
+pub fn songs_by_artist(state: State<'_, AppState>, artist: String) -> Result<Vec<Song>, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    song_repo::songs_by_artist(&conn, &artist).map_err(|e| e.to_string())
+}

@@ -2,15 +2,19 @@
   import { onMount, onDestroy } from 'svelte';
   import {
     FolderPlus, RefreshCw, Search, Trash2, Folder, LoaderCircle, X, Music2,
-    ListChecks, Play, CheckCheck, ListPlus, Heart, ListMusic as ListMusicIcon
+    ListChecks, Play, CheckCheck, ListPlus, Heart, ListMusic as ListMusicIcon,
+    Disc3, User
   } from '@lucide/svelte';
+  import { convertFileSrc } from '@tauri-apps/api/core';
   import { libraryApi } from '../services/library';
   import { mediaApi } from '../services/media';
   import { playerApi } from '../services/player';
   import SongList from '../components/music/SongList.svelte';
   import PlaylistPicker from '../components/music/PlaylistPicker.svelte';
   import { manageApi } from '../services/manage';
-  import type { MusicDirectory, ScanProgress, ScanResult, Song } from '../types/music';
+  import type {
+    AlbumSummary, ArtistSummary, MusicDirectory, ScanProgress, ScanResult, Song
+  } from '../types/music';
 
   let directories = $state<MusicDirectory[]>([]);
   let songs = $state<Song[]>([]);
@@ -30,7 +34,112 @@
   let notice = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let pickerSongs = $state<Song[] | null>(null);
   let unlisten: (() => void) | null = null;
+  let unlistenChanged: (() => void) | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // ---- 视图切换：歌曲 / 专辑 / 艺术家 ----
+  type View = 'songs' | 'albums' | 'artists';
+  let view = $state<View>('songs');
+  let albums = $state<AlbumSummary[]>([]);
+  let artists = $state<ArtistSummary[]>([]);
+  let viewQuery = $state('');
+  let albumsLoading = $state(false);
+  /// 当前列表是不是被"某张专辑/某个艺术家"筛过
+  let filter = $state<{ kind: 'album' | 'artist'; label: string; artist?: string } | null>(null);
+
+  const filteredAlbums = $derived.by(() => {
+    const q = viewQuery.trim().toLowerCase();
+    if (!q) return albums;
+    return albums.filter(
+      (a) => a.album.toLowerCase().includes(q) || a.artist.toLowerCase().includes(q),
+    );
+  });
+  const filteredArtists = $derived.by(() => {
+    const q = viewQuery.trim().toLowerCase();
+    if (!q) return artists;
+    return artists.filter((a) => a.artist.toLowerCase().includes(q));
+  });
+
+  async function loadAlbums() {
+    albumsLoading = true;
+    try {
+      albums = await libraryApi.listAlbums();
+      void hydrateAlbumCovers();
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      albumsLoading = false;
+    }
+  }
+
+  async function loadArtists() {
+    albumsLoading = true;
+    try {
+      artists = await libraryApi.listArtists();
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      albumsLoading = false;
+    }
+  }
+
+  /// 没有数据库封面的专辑：用该专辑第一首歌现场提取，最多 4 并发
+  async function hydrateAlbumCovers() {
+    const targets = albums.filter((a) => !a.coverPath).slice(0, 48);
+    if (targets.length === 0) return;
+    let cursor = 0;
+    const workers = Array.from({ length: 4 }, async () => {
+      while (cursor < targets.length) {
+        const item = targets[cursor++];
+        try {
+          const path = await mediaApi.getCover(item.firstSongId);
+          if (path) {
+            albums = albums.map((a) =>
+              a.album === item.album && a.artist === item.artist ? { ...a, coverPath: path } : a,
+            );
+          }
+        } catch {
+          /* 没封面就显示占位 */
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  function switchView(next: View) {
+    view = next;
+    viewQuery = '';
+    if (next === 'songs') {
+      if (filter) {
+        filter = null;
+        page = 0;
+        loadSongs();
+      }
+      return;
+    }
+    if (next === 'albums' && albums.length === 0) void loadAlbums();
+    if (next === 'artists' && artists.length === 0) void loadArtists();
+  }
+
+  function openAlbum(item: AlbumSummary) {
+    filter = { kind: 'album', label: item.album, artist: item.artist };
+    view = 'songs';
+    page = 0;
+    loadSongs();
+  }
+
+  function openArtist(item: ArtistSummary) {
+    filter = { kind: 'artist', label: item.artist };
+    view = 'songs';
+    page = 0;
+    loadSongs();
+  }
+
+  function clearFilter() {
+    filter = null;
+    page = 0;
+    loadSongs();
+  }
 
   async function loadDirectories() {
     try {
@@ -43,10 +152,20 @@
   async function loadSongs() {
     loading = true;
     try {
-      const q = query.trim() || null;
-      const pageData = await libraryApi.querySongs(q, pageSize, page * pageSize);
-      songs = pageData.songs;
-      total = pageData.total;
+      if (filter) {
+        // 专辑/艺术家详情：一次取全，不分页（单张专辑通常十几首）
+        const list =
+          filter.kind === 'album'
+            ? await libraryApi.songsInAlbum(filter.label, filter.artist ?? '')
+            : await libraryApi.songsByArtist(filter.label);
+        songs = list;
+        total = list.length;
+      } else {
+        const q = query.trim() || null;
+        const pageData = await libraryApi.querySongs(q, pageSize, page * pageSize);
+        songs = pageData.songs;
+        total = pageData.total;
+      }
       // 翻页/搜索后清空选择，保证「已选 N 首」与批量操作范围一致
       selectedIds = new Set();
       // 后台提取封面缩略图（不阻塞列表）
@@ -246,11 +365,20 @@
     unlisten = await libraryApi.onScanProgress((p) => {
       scanProgress = p;
     });
+    // 目录监听触发的自动扫描完成后刷新当前视图
+    unlistenChanged = await libraryApi.onChange(() => {
+      albums = [];
+      artists = [];
+      if (view === 'albums') void loadAlbums();
+      if (view === 'artists') void loadArtists();
+      void loadSongs();
+    });
     await Promise.all([loadDirectories(), loadSongs()]);
   });
 
   onDestroy(() => {
     if (unlisten) unlisten();
+    if (unlistenChanged) unlistenChanged();
     if (searchTimer) clearTimeout(searchTimer);
   });
 </script>
@@ -259,6 +387,13 @@
   <!-- 顶部统计：顶栏已显示页面标题，这里只放动态数字 -->
   <div class="page-info">
     当前列表共 {total} 首 · {directories.length} 个音乐目录
+  </div>
+
+  <!-- 视图切换：歌曲 / 专辑 / 艺术家 -->
+  <div class="view-tabs" role="tablist" aria-label="本地音乐视图">
+    <button role="tab" aria-selected={view === 'songs'} class:active={view === 'songs'} onclick={() => switchView('songs')}>歌曲</button>
+    <button role="tab" aria-selected={view === 'albums'} class:active={view === 'albums'} onclick={() => switchView('albums')}>专辑</button>
+    <button role="tab" aria-selected={view === 'artists'} class:active={view === 'artists'} onclick={() => switchView('artists')}>艺术家</button>
   </div>
 
   {#if errorMsg}
@@ -338,14 +473,18 @@
     {/if}
   </section>
 
+  {#if view === 'songs'}
   <!-- 歌曲列表 -->
   <section class="songs-section">
     <div class="list-toolbar">
       <div class="list-title">
-        <Music2 size={17} />
-        <span>全部歌曲</span>
+        {#if filter?.kind === 'album'}<Disc3 size={17} />{:else if filter?.kind === 'artist'}<User size={17} />{:else}<Music2 size={17} />{/if}
+        <span>{filter ? filter.label : '全部歌曲'}</span>
         <span class="count-badge">{total}</span>
       </div>
+      {#if filter}
+        <button class="btn" onclick={clearFilter}><X size={14} /> 返回全部歌曲</button>
+      {/if}
       {#if selectMode}
         <div class="select-actions">
           <span class="muted">已选 {selectedIds.size} 首</span>
@@ -368,6 +507,7 @@
       <button class="btn" class:active={selectMode} onclick={toggleSelectMode}>
         <ListChecks size={14} /> {selectMode ? '退出多选' : '批量选择'}
       </button>
+      {#if !filter}
       <div class="search-box">
         <Search size={15} />
         <input
@@ -382,6 +522,7 @@
           </button>
         {/if}
       </div>
+      {/if}
     </div>
 
     <SongList
@@ -395,7 +536,7 @@
       onqueue={(song) => playerApi.queueAddLocal([song.id]).catch((e) => (errorMsg = String(e)))}
     />
 
-    {#if total > pageSize}
+    {#if !filter && total > pageSize}
       <div class="pagination">
         <button class="btn" onclick={prevPage} disabled={page === 0}>上一页</button>
         <span>第 {page + 1} / {Math.ceil(total / pageSize)} 页</span>
@@ -403,6 +544,73 @@
       </div>
     {/if}
   </section>
+
+  {:else if view === 'albums'}
+  <section class="songs-section">
+    <div class="list-toolbar">
+      <div class="list-title">
+        <Disc3 size={17} />
+        <span>专辑</span>
+        <span class="count-badge">{filteredAlbums.length}</span>
+      </div>
+      <div class="search-box">
+        <Search size={15} />
+        <input type="text" placeholder="搜索专辑或艺术家" bind:value={viewQuery} />
+      </div>
+    </div>
+    {#if albumsLoading}
+      <p class="muted">加载中…</p>
+    {:else if filteredAlbums.length === 0}
+      <div class="empty-hint">还没有带专辑信息的本地歌曲。补齐标签后重新扫描即可。</div>
+    {:else}
+      <div class="album-grid">
+        {#each filteredAlbums as item (item.album + '::' + item.artist)}
+          <button class="album-card" onclick={() => openAlbum(item)} title={item.album + ' · ' + item.artist}>
+            <div class="album-cover">
+              {#if item.coverPath}
+                <img src={convertFileSrc(item.coverPath)} alt="" loading="lazy" />
+              {:else}
+                <Disc3 size={24} strokeWidth={1.4} />
+              {/if}
+            </div>
+            <div class="album-name">{item.album}</div>
+            <div class="album-meta">{item.artist || '未知艺术家'} · {item.songCount} 首</div>
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
+  {:else}
+  <section class="songs-section">
+    <div class="list-toolbar">
+      <div class="list-title">
+        <User size={17} />
+        <span>艺术家</span>
+        <span class="count-badge">{filteredArtists.length}</span>
+      </div>
+      <div class="search-box">
+        <Search size={15} />
+        <input type="text" placeholder="搜索艺术家" bind:value={viewQuery} />
+      </div>
+    </div>
+    {#if albumsLoading}
+      <p class="muted">加载中…</p>
+    {:else if filteredArtists.length === 0}
+      <div class="empty-hint">还没有带艺术家信息的本地歌曲。</div>
+    {:else}
+      <div class="artist-list">
+        {#each filteredArtists as item (item.artist)}
+          <button class="artist-row" onclick={() => openArtist(item)}>
+            <span class="artist-avatar">{item.artist.slice(0, 1).toUpperCase()}</span>
+            <span class="artist-name">{item.artist}</span>
+            <span class="artist-meta">{item.songCount} 首 · {item.albumCount} 张专辑</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </section>
+  {/if}
 </div>
 
 {#if pickerSongs}
@@ -415,6 +623,45 @@
 
 <style>
   .local-music { display: flex; flex-direction: column; gap: 20px; max-width: 1100px; margin: 0 auto; }
+
+  /* 视图切换 */
+  .view-tabs { display: flex; gap: 4px; padding: 3px; border-radius: var(--r-full); background: var(--panel-hover); width: fit-content; }
+  .view-tabs button {
+    padding: 5px 16px; border: none; border-radius: var(--r-full); background: transparent;
+    color: var(--text-muted); font-size: 12.5px; cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .view-tabs button.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+
+  /* 专辑网格 */
+  .album-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; padding: 4px 0 8px; }
+  .album-card { display: flex; flex-direction: column; gap: 6px; padding: 0; border: none; background: transparent; text-align: left; cursor: pointer; }
+  .album-cover {
+    aspect-ratio: 1 / 1; width: 100%; border-radius: 12px; overflow: hidden;
+    display: grid; place-items: center; background: var(--panel-hover); color: var(--text-muted);
+    transition: transform var(--t-fast) var(--ease);
+  }
+  .album-card:hover .album-cover { transform: translateY(-2px); }
+  .album-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .album-name { font-size: 12.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .album-meta { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* 艺术家列表 */
+  .artist-list { display: flex; flex-direction: column; }
+  .artist-row {
+    display: flex; align-items: center; gap: 12px; padding: 9px 6px;
+    border: none; border-bottom: 1px solid var(--border); background: transparent;
+    text-align: left; cursor: pointer; color: var(--text);
+  }
+  .artist-row:last-child { border-bottom: none; }
+  .artist-row:hover { background: var(--panel-hover); }
+  .artist-avatar {
+    width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--accent-soft); color: var(--accent); font-size: 14px; font-weight: 600;
+  }
+  .artist-name { flex: 1; font-size: 13px; }
+  .artist-meta { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .empty-hint { padding: 28px 4px; color: var(--text-muted); font-size: 12.5px; }
   .notice-banner {
     display: flex; align-items: center; justify-content: space-between;
     gap: 12px; padding: 9px 13px; border-radius: 10px; font-size: 12.5px;

@@ -664,3 +664,187 @@ mod tests {
         assert_eq!(count_songs(&conn, None).unwrap(), 1);
     }
 }
+
+// ===================== 专辑 / 艺术家聚合 =====================
+// 口径：只看本地歌曲（source_type='local'），与「本地音乐」列表一致；
+// 物化进 songs 表的云端歌曲不应出现在本地专辑视图里。
+
+/// 专辑聚合结果（封面取该专辑下第一首有封面的歌）
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumSummary {
+    pub album: String,
+    pub artist: String,
+    pub song_count: i64,
+    pub cover_path: Option<String>,
+    pub first_song_id: i64,
+}
+
+/// 艺术家聚合结果
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistSummary {
+    pub artist: String,
+    pub song_count: i64,
+    pub album_count: i64,
+}
+
+/// 专辑列表：同名专辑按艺术家分开（不同歌手的同名专辑不是同一张）
+pub fn list_albums(
+    conn: &Connection,
+    limit: i64,
+    offset: i64,
+) -> rusqlite::Result<Vec<AlbumSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.album AS album,
+                s.artist AS artist,
+                COUNT(*) AS song_count,
+                MIN(s.id) AS first_song_id,
+                (SELECT s2.cover_path FROM songs s2
+                  WHERE s2.source_type = 'local'
+                    AND s2.album = s.album AND s2.artist = s.artist
+                    AND s2.cover_path IS NOT NULL AND s2.cover_path <> ''
+                  LIMIT 1) AS cover_path
+           FROM songs s
+          WHERE s.source_type = 'local' AND s.album <> ''
+          GROUP BY s.album, s.artist
+          ORDER BY s.album COLLATE NOCASE, s.artist COLLATE NOCASE
+          LIMIT ?1 OFFSET ?2",
+    )?;
+    let rows = stmt.query_map(params![limit, offset], |r| {
+        Ok(AlbumSummary {
+            album: r.get("album")?,
+            artist: r.get("artist")?,
+            song_count: r.get("song_count")?,
+            first_song_id: r.get("first_song_id")?,
+            cover_path: r.get("cover_path")?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 艺术家列表
+pub fn list_artists(
+    conn: &Connection,
+    limit: i64,
+    offset: i64,
+) -> rusqlite::Result<Vec<ArtistSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT artist,
+                COUNT(*) AS song_count,
+                COUNT(DISTINCT album) AS album_count
+           FROM songs
+          WHERE source_type = 'local' AND artist <> ''
+          GROUP BY artist
+          ORDER BY artist COLLATE NOCASE
+          LIMIT ?1 OFFSET ?2",
+    )?;
+    let rows = stmt.query_map(params![limit, offset], |r| {
+        Ok(ArtistSummary {
+            artist: r.get("artist")?,
+            song_count: r.get("song_count")?,
+            album_count: r.get("album_count")?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 某张专辑下的本地歌曲（按 id 排序，保持入库顺序＝文件顺序）
+pub fn songs_in_album(
+    conn: &Connection,
+    album: &str,
+    artist: &str,
+) -> rusqlite::Result<Vec<Song>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM songs
+          WHERE source_type = 'local' AND album = ?1 AND artist = ?2
+          ORDER BY id",
+        SONG_COLUMNS
+    ))?;
+    let rows = stmt.query_map(params![album, artist], row_to_song)?;
+    rows.collect()
+}
+
+/// 某个艺术家下的本地歌曲（按专辑名、id 排序）
+pub fn songs_by_artist(conn: &Connection, artist: &str) -> rusqlite::Result<Vec<Song>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM songs
+          WHERE source_type = 'local' AND artist = ?1
+          ORDER BY album COLLATE NOCASE, id",
+        SONG_COLUMNS
+    ))?;
+    let rows = stmt.query_map(params![artist], row_to_song)?;
+    rows.collect()
+}
+
+#[cfg(test)]
+mod album_aggregate_tests {
+    use super::*;
+    use crate::database::connection::Db;
+
+    fn insert(conn: &Connection, title: &str, artist: &str, album: &str, source: &str) {
+        conn.execute(
+            "INSERT INTO songs (title, artist, album, duration, source_type, created_at)
+             VALUES (?1, ?2, ?3, 200, ?4, 0)",
+            params![title, artist, album, source],
+        )
+        .unwrap();
+    }
+
+    /// 同名专辑按艺术家分开；只看本地歌曲，空专辑名不进列表
+    #[test]
+    fn albums_group_by_album_and_artist() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        insert(&conn, "a1", "歌手A", "同名专辑", "local");
+        insert(&conn, "a2", "歌手A", "同名专辑", "local");
+        insert(&conn, "b1", "歌手B", "同名专辑", "local");
+        insert(&conn, "c1", "歌手A", "另一张", "local");
+        insert(&conn, "d1", "歌手C", "", "local");
+        insert(&conn, "e1", "歌手D", "云端专辑", "remote");
+
+        let albums = list_albums(&conn, 100, 0).unwrap();
+        // 同名专辑(歌手A/B) + 另一张(歌手A) = 3 张；空专辑名与云端歌曲不计入
+        assert_eq!(albums.len(), 3, "同名不同歌手算两张，空专辑名与云端歌曲不计入");
+        let same = albums.iter().find(|a| a.album == "同名专辑" && a.artist == "歌手A").unwrap();
+        assert_eq!(same.song_count, 2);
+        let other = albums.iter().find(|a| a.album == "同名专辑" && a.artist == "歌手B").unwrap();
+        assert_eq!(other.song_count, 1);
+    }
+
+    #[test]
+    fn artists_count_distinct_albums() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        insert(&conn, "a1", "歌手A", "专辑1", "local");
+        insert(&conn, "a2", "歌手A", "专辑1", "local");
+        insert(&conn, "a3", "歌手A", "专辑2", "local");
+        insert(&conn, "b1", "歌手B", "", "local");
+        insert(&conn, "r1", "歌手C", "云端", "remote");
+        insert(&conn, "x1", "", "", "local");
+
+        let artists = list_artists(&conn, 100, 0).unwrap();
+        assert_eq!(artists.len(), 2, "空艺术家与云端歌曲不计入");
+        let a = artists.iter().find(|x| x.artist == "歌手A").unwrap();
+        assert_eq!(a.song_count, 3);
+        assert_eq!(a.album_count, 2, "同一张专辑的两首歌只算一张专辑");
+    }
+
+    #[test]
+    fn songs_in_album_and_by_artist() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        insert(&conn, "a1", "歌手A", "专辑1", "local");
+        insert(&conn, "a2", "歌手A", "专辑1", "local");
+        insert(&conn, "b1", "歌手A", "专辑2", "local");
+        insert(&conn, "c1", "歌手B", "专辑1", "local");
+
+        let in_album = songs_in_album(&conn, "专辑1", "歌手A").unwrap();
+        assert_eq!(in_album.len(), 2, "只看该歌手这张专辑");
+        assert!(in_album.iter().all(|s| s.album == "专辑1" && s.artist == "歌手A"));
+
+        let by_artist = songs_by_artist(&conn, "歌手A").unwrap();
+        assert_eq!(by_artist.len(), 3);
+        assert_eq!(by_artist[0].album, "专辑1", "按专辑名排序");
+    }
+}

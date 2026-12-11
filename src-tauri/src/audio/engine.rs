@@ -14,6 +14,7 @@ use serde::Serialize;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use super::decoder::{DecodeOutcome, StreamDecoder};
+use super::eq::{EqProcessor, EqSettings, EqShared};
 use super::queue::{PlayMode, PlayQueue};
 use super::resampler::Resampler;
 use super::ring_buffer::PcmRingBuffer;
@@ -149,6 +150,10 @@ pub type RemoteResolver =
 
 pub struct AudioEngine {
     ring: Arc<PcmRingBuffer>,
+    /// 均衡器系数（无锁发布给音频回调）
+    eq: Arc<EqShared>,
+    /// 当前均衡器设置（写库与回读用；只在命令线程访问）
+    eq_settings: std::sync::Mutex<EqSettings>,
     state: Arc<PlayerStateInner>,
     cmd_tx: Sender<CommandEnvelope>,
     /// 保存标题/艺术家（非原子，用 Mutex；仅低频访问，不在音频回调中）
@@ -188,8 +193,17 @@ impl AudioEngine {
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
             Arc::new(std::sync::Mutex::new(None));
 
+        // 均衡器：系数无锁发布给回调，设置本身由命令线程持有
+        let eq = Arc::new(EqShared::new());
+        eq.publish(&EqSettings::default(), state.sample_rate.load(Ordering::Relaxed) as f32);
+
         // 构建 CPAL 输出流
-        let stream = Self::build_output_stream(ring.clone(), state.clone(), error_cb.clone())?;
+        let stream = Self::build_output_stream(
+            ring.clone(),
+            state.clone(),
+            error_cb.clone(),
+            eq.clone(),
+        )?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<CommandEnvelope>();
 
@@ -207,6 +221,8 @@ impl AudioEngine {
 
         Ok(Self {
             ring,
+            eq,
+            eq_settings: std::sync::Mutex::new(EqSettings::default()),
             state,
             cmd_tx,
             meta,
@@ -258,6 +274,7 @@ impl AudioEngine {
         ring: Arc<PcmRingBuffer>,
         state: Arc<PlayerStateInner>,
         error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
+        eq: Arc<EqShared>,
     ) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
         let device = host
@@ -277,10 +294,12 @@ impl AudioEngine {
             cpal::SampleFormat::F32 => {
                 let r = ring.clone();
                 let s = state.clone();
+                let e = eq.clone();
+                let mut filter = EqProcessor::new(channels as usize);
                 device.build_output_stream(
                     stream_config,
                     move |data: &mut [f32], _| {
-                        audio_callback_f32(data, &r, &s);
+                        audio_callback_f32(data, &r, &s, &mut filter, &e);
                     },
                     Self::stream_error_handler(state.clone(), error_cb.clone()),
                     None,
@@ -289,11 +308,13 @@ impl AudioEngine {
             cpal::SampleFormat::I16 => {
                 let r = ring.clone();
                 let s = state.clone();
+                let e = eq.clone();
+                let mut filter = EqProcessor::new(channels as usize);
                 device.build_output_stream(
                     stream_config,
                     move |data: &mut [i16], _| {
                         let mut buf = vec![0.0f32; data.len()];
-                        audio_callback_f32(&mut buf, &r, &s);
+                        audio_callback_f32(&mut buf, &r, &s, &mut filter, &e);
                         for (out, sample) in data.iter_mut().zip(buf.iter()) {
                             *out = (*sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
                         }
@@ -305,11 +326,13 @@ impl AudioEngine {
             cpal::SampleFormat::U16 => {
                 let r = ring.clone();
                 let s = state.clone();
+                let e = eq.clone();
+                let mut filter = EqProcessor::new(channels as usize);
                 device.build_output_stream(
                     stream_config,
                     move |data: &mut [u16], _| {
                         let mut buf = vec![0.0f32; data.len()];
-                        audio_callback_f32(&mut buf, &r, &s);
+                        audio_callback_f32(&mut buf, &r, &s, &mut filter, &e);
                         for (out, sample) in data.iter_mut().zip(buf.iter()) {
                             *out = ((*sample + 1.0) * 32767.5).clamp(0.0, 65535.0) as u16;
                         }
@@ -463,6 +486,22 @@ impl AudioEngine {
     pub fn ring(&self) -> &PcmRingBuffer {
         &self.ring
     }
+
+    /// 应用均衡器设置：算好系数后无锁发布给音频回调。
+    /// 采样率取当前输出流的真实采样率。
+    pub fn set_eq(&self, settings: EqSettings) {
+        let settings = settings.sanitized();
+        let sample_rate = self.state.sample_rate.load(Ordering::Relaxed).max(8_000) as f32;
+        self.eq.publish(&settings, sample_rate);
+        if let Ok(mut slot) = self.eq_settings.lock() {
+            *slot = settings;
+        }
+    }
+
+    /// 当前生效的均衡器设置
+    pub fn eq_settings(&self) -> EqSettings {
+        self.eq_settings.lock().map(|s| s.clone()).unwrap_or_default()
+    }
 }
 
 impl Drop for AudioEngine {
@@ -472,7 +511,13 @@ impl Drop for AudioEngine {
 }
 
 /// CPAL 音频回调：无锁读取 + 音量应用，绝不执行 I/O / DB / 等待锁
-fn audio_callback_f32(data: &mut [f32], ring: &PcmRingBuffer, state: &PlayerStateInner) {
+fn audio_callback_f32(
+    data: &mut [f32],
+    ring: &PcmRingBuffer,
+    state: &PlayerStateInner,
+    eq: &mut EqProcessor,
+    eq_shared: &EqShared,
+) {
     // 暂停时输出静音且不消费缓冲：这样 consumed_samples 冻结（进度不再推进），
     // 且已缓冲的音频保留，恢复播放时能从暂停点无缝继续。
     if !state.playing.load(Ordering::Relaxed) {
@@ -490,6 +535,9 @@ fn audio_callback_f32(data: &mut [f32], ring: &PcmRingBuffer, state: &PlayerStat
             *s = 0.0;
         }
     }
+    // 均衡器：只处理真正读到的样本；bypass 时内部直接返回
+    eq.process(&mut data[..n], eq_shared);
+
     let muted = state.muted.load(Ordering::Relaxed);
     let gain = if muted {
         0.0
@@ -1252,14 +1300,18 @@ mod tests {
         ring.push(&[0.5f32; 32]);
         let before = ring.consumed_samples();
         let mut out = vec![1.0f32; 16];
-        audio_callback_f32(&mut out, &ring, &state);
+        let mut filter = EqProcessor::new(2);
+        let eq_shared = EqShared::new();
+        audio_callback_f32(&mut out, &ring, &state, &mut filter, &eq_shared);
         assert!(out.iter().all(|s| *s == 0.0), "暂停时应输出静音");
         assert_eq!(ring.consumed_samples(), before, "暂停时不应消费缓冲（进度冻结）");
         assert_eq!(ring.available(), 32, "暂停时缓冲应保留，供恢复后续播");
 
         // 恢复播放后应正常消费
         state.playing.store(true, Ordering::Relaxed);
-        audio_callback_f32(&mut out, &ring, &state);
+        let mut filter = EqProcessor::new(2);
+        let eq_shared = EqShared::new();
+        audio_callback_f32(&mut out, &ring, &state, &mut filter, &eq_shared);
         assert_eq!(ring.consumed_samples(), before + 16, "恢复后应继续消费");
     }
 
@@ -1297,7 +1349,9 @@ mod tests {
         });
         ring.push(&[0.5f32; 32]);
         let mut out = vec![0.0f32; 16];
-        audio_callback_f32(&mut out, &ring, &state);
+        let mut filter = EqProcessor::new(2);
+        let eq_shared = EqShared::new();
+        audio_callback_f32(&mut out, &ring, &state, &mut filter, &eq_shared);
         let level = f32::from_bits(state.level.load(Ordering::Relaxed));
         assert!(
             (level - 0.5).abs() < 0.05,
@@ -1327,7 +1381,9 @@ mod tests {
         });
         ring.push(&[0.5f32; 32]);
         let mut out = vec![0.0f32; 16];
-        audio_callback_f32(&mut out, &ring, &state);
+        let mut filter = EqProcessor::new(2);
+        let eq_shared = EqShared::new();
+        audio_callback_f32(&mut out, &ring, &state, &mut filter, &eq_shared);
         assert_eq!(
             f32::from_bits(state.level.load(Ordering::Relaxed)),
             0.0,

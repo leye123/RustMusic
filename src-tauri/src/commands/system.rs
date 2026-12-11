@@ -2,6 +2,7 @@
 
 use tauri::{Manager, State};
 
+use crate::audio::eq::{EqSettings, BANDS_HZ, MAX_GAIN_DB};
 use crate::database::repositories::settings_repo;
 use crate::error::AppError;
 use crate::state::AppState;
@@ -15,6 +16,10 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     /// 窗口隐藏时是否挂起 WebView2（省内存，默认关闭）
     pub suspend_on_hide: bool,
+    /// 音乐目录变化时是否自动增量扫描（默认开启）
+    pub watch_music_dirs: bool,
+    /// 点播某一首时是否恢复上次进度（默认开启）
+    pub resume_position: bool,
 }
 
 fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
@@ -24,6 +29,8 @@ fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
         exit_behavior: settings_repo::get_or(&conn, "exit_behavior", "quit").map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
         minimize_to_tray: settings_repo::get_or(&conn, "minimize_to_tray", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         suspend_on_hide: settings_repo::get_or(&conn, "suspend_on_hide", "false").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
+        watch_music_dirs: settings_repo::get_or(&conn, "watch_music_dirs", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
+        resume_position: settings_repo::get_or(&conn, "resume_position", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
     })
 }
 
@@ -61,6 +68,22 @@ pub fn set_suspend_on_hide(
     Ok(())
 }
 
+/// 目录变化自动扫描开关（监听线程 10 秒内自行生效，不需要重启）
+#[tauri::command]
+pub fn set_watch_music_dirs(state: State<'_, AppState>, enabled: bool) -> Result<(), AppError> {
+    let conn = state.db.conn.lock().map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+    settings_repo::set(&conn, "watch_music_dirs", if enabled { "true" } else { "false" })
+        .map_err(|e| AppError::new("DB_ERROR", e.to_string()))
+}
+
+/// 续播开关：点播某一首时是否跳回上次进度
+#[tauri::command]
+pub fn set_resume_position(state: State<'_, AppState>, enabled: bool) -> Result<(), AppError> {
+    let conn = state.db.conn.lock().map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+    settings_repo::set(&conn, "resume_position", if enabled { "true" } else { "false" })
+        .map_err(|e| AppError::new("DB_ERROR", e.to_string()))
+}
+
 #[tauri::command]
 pub fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), AppError> {
     let conn = state.db.conn.lock().map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
@@ -73,6 +96,53 @@ pub fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result
 pub fn save_window_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), AppError> {
     save_main_window(&app, &state);
     Ok(())
+}
+
+/// 均衡器的频段中心频率与最大增益（前端画滑块时用，避免两边各写一份常量）
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqMeta {
+    pub bands: Vec<f32>,
+    pub max_gain_db: f32,
+}
+
+#[tauri::command]
+pub fn get_eq_meta() -> EqMeta {
+    EqMeta { bands: BANDS_HZ.to_vec(), max_gain_db: MAX_GAIN_DB }
+}
+
+/// 当前均衡器设置
+#[tauri::command]
+pub fn get_eq_settings(state: State<'_, AppState>) -> Result<EqSettings, AppError> {
+    Ok(state
+        .audio
+        .as_ref()
+        .map(|e| e.eq_settings())
+        .unwrap_or_default())
+}
+
+/// 保存并立即应用均衡器设置（含开关），返回规整后的实际值
+#[tauri::command]
+pub fn set_eq_settings(
+    state: State<'_, AppState>,
+    settings: EqSettings,
+) -> Result<EqSettings, AppError> {
+    let settings = settings.sanitized();
+    {
+        let conn = state
+            .db
+            .conn
+            .lock()
+            .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+        let text = serde_json::to_string(&settings)
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+        settings_repo::set(&conn, "eq_settings", &text)
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    }
+    if let Some(engine) = &state.audio {
+        engine.set_eq(settings.clone());
+    }
+    Ok(settings)
 }
 
 /// 显示主窗口：迷你面板双击、托盘菜单共用同一路径（挂起态会先唤醒再显示）

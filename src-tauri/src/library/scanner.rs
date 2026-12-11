@@ -44,6 +44,17 @@ pub struct ScanResult {
 pub struct Scanner {
     db: Arc<Db>,
     cancel: Arc<AtomicBool>,
+    /// 是否已有扫描在跑：手动扫描与目录监听触发的自动扫描共用这一个标记
+    busy: Arc<AtomicBool>,
+}
+
+/// 扫描期间持有，Drop 时复位（任何返回路径都不会把 busy 卡死）
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Scanner {
@@ -51,7 +62,13 @@ impl Scanner {
         Self {
             db,
             cancel: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 是否有扫描正在进行（目录监听据此避免并发扫描）
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 
     /// 获取取消标志的句柄，供命令层取消扫描
@@ -69,6 +86,11 @@ impl Scanner {
     where
         F: FnMut(ScanProgress) + Send,
     {
+        // 同一时刻只允许一个扫描：两个扫描线程会互相把对方刚写入的行判成"已删除"
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err("已有扫描正在进行，请稍后再试".to_string());
+        }
+        let _busy_guard = BusyGuard(self.busy.clone());
         self.cancel.store(false, Ordering::SeqCst);
 
         let (dirs, fingerprints) = {
