@@ -5,7 +5,7 @@
 提供托盘、任务栏缩略图与 Windows 系统媒体控制（SMTC）三套系统级入口，
 隐藏主窗口后仍可完整控制播放。
 
-- 版本：**0.6.3**
+- 版本：**0.6.4**
 - 平台：Windows 10 / 11（x64）
 - 许可：仅供学习与研究使用（酷狗接口为社区接口，非官方授权）
 
@@ -96,7 +96,7 @@
 | 元数据 | lofty |
 | 文件监听 | notify（音乐目录变化自动扫描） |
 | 网络 | reqwest + AES / RSA / MD5 / SHA1（酷狗社区接口） |
-| Windows 集成 | windows 0.62（ITaskbarList3、WinRT SMTC）+ windows-sys（窗口样式） |
+| Windows 集成 | windows 0.62（ITaskbarList3、WinRT SMTC）+ windows-sys（窗口样式与圆角裁剪） |
 
 分层：Presentation（Svelte）/ Application（commands、services）/ Domain / Infrastructure / Provider。
 
@@ -104,7 +104,7 @@
 
 ## 安装
 
-1. 下载 `RustMusic_0.6.3_x64-setup.exe`；
+1. 从 Releases 下载最新的 `RustMusic_<版本>_x64-setup.exe`；
 2. 双击安装（安装到 `%LOCALAPPDATA%\RustMusic`，无需管理员权限）；
 3. 首次运行若被 SmartScreen 拦截：右键安装包 → 属性 → 勾选「解除锁定」，
    或在提示框中点「更多信息 → 仍要运行」。
@@ -130,7 +130,7 @@ cargo test            # 在 src-tauri 下运行 Rust 测试
 pnpm tauri build      # 打包 NSIS 安装程序
 ```
 
-产物：`src-tauri/target/release/bundle/nsis/RustMusic_0.6.3_x64-setup.exe`。
+产物：`src-tauri/target/release/bundle/nsis/RustMusic_<版本>_x64-setup.exe`。
 
 持续集成：`.github/workflows/ci.yml` 在 Windows runner 上依次执行 `pnpm check`、`pnpm build`、
 `cargo clippy --all-targets` 与 `cargo test`（后端任务会先构建前端，因为 `generate_context!`
@@ -192,6 +192,8 @@ pnpm tauri build      # 打包 NSIS 安装程序
 
 ## 版本记录
 
+- **0.6.4**：视觉与窗口——发丝线 + 层级替代全站实色描边；自绘标题栏（去掉原生装饰，顺带修掉
+  窗口权限缺失导致三枚按钮与拖拽全部失效）；窗口圆角（Win11 走 DWM 原生圆角，Win10 退化为区域裁剪）。
 - **0.6.3**：云端歌单操作不再依赖展开——播放/入队/存到歌单按需拉取曲目后直接执行，
   空歌单在按钮上禁用并给出说明。
 - **0.6.2**：云平台收藏按歌单维度分组展示——同名歌单按 `remote_id` 独立、空歌单与映射缺失明确提示、

@@ -3,7 +3,7 @@
 本文档记录 RustMusic 从初版到当前版本的功能演进、关键实现决策与已知限制。
 接口细节、UI 规范、依赖清单等零散文档已合并到此，项目只维护这一份更新记录。
 
-- 当前版本：**0.6.3**
+- 当前版本：**0.6.4**
 - 技术栈：Rust（Tauri 2）+ Svelte 5（runes）+ TypeScript + Vite + Tailwind + CPAL/Symphonia
 - 支持平台：Windows 10 / 11（x64）
 
@@ -25,10 +25,11 @@
 | 0.6.1 | 数据口径统一 | 本地收藏/最近添加/本地音乐/歌单收藏源统一只读本地歌曲；清理历史云端收藏行 |
 | 0.6.2 | 云歌单分组 | 云平台收藏按云端歌单分组展示，处理同名/空歌单/重复歌曲/映射缺失 |
 | 0.6.3 | 歌单操作免展开 | 云端歌单的播放/入队/存到歌单按需加载曲目，无需先展开 |
+| 0.6.4 | 视觉与窗口 | 发丝线与层级替代全站实色描边；自绘标题栏（去原生装饰 + 窗口 ACL 修复）；圆角窗口 |
 
 ---
 
-## 优化轮次（基线 0.6.3 之后，尚未发布版本号）
+## 优化轮次（0.6.3 之后的改动，随 v0.6.4 发布）
 
 以「代码审查 → 分阶段修复」推进：全部改动叠在 0.6.3 之上，**没有新增依赖、
 没有数据库结构变更、没有删除任何已有功能**，每个阶段单独提交。
@@ -1499,3 +1500,49 @@ src/
   托盘图标也无法被 UIA 抓取；需要手动拖一次标题栏、看一次窗口边缘确认。
 - 没有原生非客户区按钮，Windows 11「悬停最大化按钮弹出分屏布局」不会出现；
   拖到屏幕边缘的 Aero Snap 由系统移动循环负责，仍然有效。
+
+---
+
+## 16. 圆角窗口与版本号 0.6.4
+
+### 需求
+
+自绘标题栏之后窗口还是方角，跟内部「发丝线 + 大圆角」的语言脱节。
+
+### 实现
+
+| 平台 | 做法 | 效果 |
+| --- | --- | --- |
+| Windows 11 | `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)` | 系统原生圆角，抗锯齿平滑，最大化/还原由 DWM 收放 |
+| Windows 10 | `CreateRoundRectRgn` + `SetWindowRgn` | 没有 DWM 圆角属性（调用返回 `E_INVALIDARG`），用窗口区域裁掉四角；二值裁剪无抗锯齿，半径取 10 逻辑像素 |
+
+- 新模块 `src-tauri/src/system/window_shape.rs`；`windows-sys` 增开 `Win32_Graphics_Dwm` / `Win32_Graphics_Gdi` 两个 feature，**没有新增 crate**。
+- 首次调用探测一次能力，结果缓存在 `AtomicU8`：DWM 设成功就永久走系统路径，失败就永久走区域裁剪。
+- 半径随 DPI 缩放（1.0 → 10、1.25 → 13、2.0 → 20），夹在 1–48 px；非有限缩放值退回默认半径。
+  这里被单测抓到一次：直接 `as i32` 会把 NaN 变成 0 半径，`CreateRoundRectRgn` 于是画出直角，圆角静默消失。
+- 最大化 / 全屏清掉区域恢复直角，否则会把屏幕边角裁圆；`Resized` / `ScaleFactorChanged` 里幂等重算，
+  尺寸没变直接返回，拖拽缩放不会每帧重建区域。
+- `SetWindowRgn` 成功后区域归系统所有不能再释放，失败时必须自己 `DeleteObject`，否则句柄泄漏。
+
+### 验证（Windows 10 19045 / 125% DPI）
+
+| 项 | 方法 | 结果 |
+| --- | --- | --- |
+| 四个角被裁 | `GetWindowRgn` + `PtInRegion` | `COMPLEXREGION`；(2,2)、(w-3,2)、(2,h-3)、(w-3,h-3) 全部 `inside=False`，上边缘中心与窗口中心 `inside=True` |
+| 最大化恢复直角 | 点最大化后重测 | `zoomed=True` 时 `GetWindowRgn` 返回 `ERROR`（无区域），还原后重新变回圆角 |
+| 缩放不受影响 | `WM_NCHITTEST` | 左右上下仍 `HTLEFT`/`HTRIGHT`/`HTTOP`/`HTBOTTOM`，最角点仍是 `HTTOPLEFT` |
+| 单测 | `cargo test --lib` | 259 passed；新增 2 项（DPI 缩放、脏值夹取） |
+| 观感 | 截屏放大 6 倍 | 四角圆弧有 1px 级阶梯（Win10 二值裁剪的必然结果），1:1 下呈现为圆角 |
+
+### 版本号
+
+0.6.3 → 0.6.4：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处同步；
+侧边栏版本号读的是 Tauri `getVersion()`，界面直接显示 `v0.6.4`，前端不用改。
+README 的安装说明改成不绑版本号（`RustMusic_<版本>_x64-setup.exe`），避免以后每次升版本都要动文档。
+
+### 已知限制
+
+- Windows 10 的圆角是二值裁剪、**没有抗锯齿**；要平滑只能开透明窗口 + CSS 圆角（迷你面板就是这条路），
+  但主窗口透明会影响整个渲染管线与系统阴影，收益不抵风险，所以没走。
+- Windows 11 的 DWM 分支本机无法验证（这台机器是 19045），只确认了 `DwmSetWindowAttribute` 被拒绝后能正确降级。
+

@@ -335,12 +335,27 @@ pub fn run() {
                 if let Some(s) = app.try_state::<AppState>() {
                     window_state::restore_window_state(&window, &s);
                 }
+                // 圆角要在恢复尺寸之后应用：区域按窗口实际尺寸算，
+                // 顺序反了会先按默认尺寸裁一刀再重算。
+                #[cfg(windows)]
+                crate::system::window_shape::apply(&window);
                 // 关闭按钮：按设置最小化到托盘或退出。
                 // 每次关闭都重新读设置：旧实现只在启动时读一次，
                 // 在设置页改完「关闭按钮行为」必须重启应用才生效。
                 let window_clone = window.clone();
                 let app_handle = app.handle().clone();
                 window.on_window_event(move |event| {
+                    // 尺寸/DPI 变了要重算圆角区域；最大化与全屏要恢复直角
+                    #[cfg(windows)]
+                    {
+                        if matches!(
+                            event,
+                            tauri::WindowEvent::Resized(_)
+                                | tauri::WindowEvent::ScaleFactorChanged { .. }
+                        ) {
+                            crate::system::window_shape::apply(&window_clone);
+                        }
+                    }
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         let minimize = app_handle
                             .try_state::<AppState>()

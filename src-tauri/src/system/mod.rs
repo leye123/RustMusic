@@ -17,6 +17,8 @@ pub mod window;
 pub mod media_controls;
 #[cfg(windows)]
 pub mod taskbar;
+#[cfg(windows)]
+pub mod window_shape;
 
 pub use tray::show_window;
 

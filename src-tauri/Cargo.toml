@@ -1,6 +1,6 @@
 [package]
 name = "rustmusic"
-version = "0.6.3"
+version = "0.6.4"
 description = "RustMusic - 轻量级桌面音乐播放器"
 authors = ["RustMusic"]
 edition = "2021"
@@ -59,6 +59,9 @@ num-bigint = "0.4"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    # 窗口圆角：DWM 属性（Win11）与区域裁剪（GDI，Win10）
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     # DPAPI：登录会话落盘前加密（CryptProtectData / CryptUnprotectData）
     "Win32_Security_Cryptography",
 ] }
