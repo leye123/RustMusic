@@ -93,11 +93,14 @@ impl Scanner {
         let _busy_guard = BusyGuard(self.busy.clone());
         self.cancel.store(false, Ordering::SeqCst);
 
-        let (dirs, fingerprints) = {
+        let (dirs, fingerprints, hidden) = {
             let conn = self.db.conn.lock().map_err(|e| e.to_string())?;
             (
                 directory_repo::list_directories(&conn).map_err(|e| e.to_string())?,
                 song_repo::all_local_fingerprints(&conn).map_err(|e| e.to_string())?,
+                // 用户主动从音乐库移除、但保留了文件的路径：扫描时直接跳过
+                crate::database::repositories::hidden_path_repo::all_paths(&conn)
+                    .unwrap_or_default(),
             )
         };
         let roots: Vec<String> = dirs.into_iter().filter(|d| d.enabled).map(|d| d.path).collect();
@@ -145,10 +148,13 @@ impl Scanner {
                     continue;
                 }
 
-                progress.current_path = entry.path().to_string_lossy().to_string();
+                let path_str = entry.path().to_string_lossy().to_string();
+                // 被用户移除过的路径不再自动导入（否则目录监听/下次扫描会把歌加回来）
+                if hidden.contains(&path_str) {
+                    continue;
+                }
+                progress.current_path = path_str.clone();
                 progress.scanned += 1;
-
-                let path_str = progress.current_path.clone();
                 seen_paths.insert(path_str.clone());
 
                 // 读取文件指纹（mtime + size）

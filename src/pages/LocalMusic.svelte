@@ -33,6 +33,10 @@
   /// 批量操作反馈（收藏/加入歌单）
   let notice = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let pickerSongs = $state<Song[] | null>(null);
+  /// 待删除的歌曲（null = 没有打开确认框）
+  let deleteTargets = $state<Song[] | null>(null);
+  let deleting = $state(false);
+  let deleteError = $state<string | null>(null);
   let unlisten: (() => void) | null = null;
   let unlistenChanged: (() => void) | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -227,6 +231,39 @@
   /// 当前页选中的歌曲对象（跨页会随分页清空，避免误操作）
   function selectedSongs(): Song[] {
     return songs.filter((s) => selectedIds.has(s.id));
+  }
+
+  function openDelete(list: Song[]) {
+    if (list.length === 0) return;
+    deleteError = null;
+    deleteTargets = list;
+  }
+
+  /// 从音乐库移除：alsoFiles=true 时连磁盘文件一起删（后端还会校验路径是否在音乐目录内）
+  async function confirmDelete(alsoFiles: boolean) {
+    const targets = deleteTargets;
+    if (!targets || targets.length === 0) return;
+    deleting = true;
+    deleteError = null;
+    try {
+      const res = await libraryApi.deleteSongs(
+        targets.map((s) => s.id),
+        alsoFiles,
+      );
+      deleteTargets = null;
+      selectedIds = new Set();
+      albums = [];
+      artists = [];
+      await loadSongs();
+      const parts = [`已移除 ${res.removed} 首`];
+      if (alsoFiles) parts.push(`删除文件 ${res.filesDeleted} 个`);
+      if (res.failed.length > 0) parts.push(`${res.failed.length} 个文件未删除`);
+      notice = { kind: res.failed.length > 0 ? 'err' : 'ok', text: parts.join('，') };
+    } catch (e) {
+      deleteError = String(e);
+    } finally {
+      deleting = false;
+    }
   }
 
   async function favoriteSelected() {
@@ -499,6 +536,9 @@
           <button class="btn" onclick={queueSelected} disabled={selectedIds.size === 0}>
             <ListPlus size={14} /> 加入队列
           </button>
+          <button class="btn" onclick={() => openDelete(selectedSongs())} disabled={selectedIds.size === 0}>
+            <Trash2 size={14} /> 从音乐库移除
+          </button>
           <button class="btn primary" onclick={playSelected} disabled={selectedIds.size === 0}>
             <Play size={14} fill="currentColor" /> 播放选中
           </button>
@@ -534,6 +574,7 @@
       emptyText={query ? '没有匹配的歌曲' : '还没有歌曲，请先添加目录并扫描'}
       onplay={(song) => playerApi.playSong(song.id).catch((e) => (errorMsg = String(e)))}
       onqueue={(song) => playerApi.queueAddLocal([song.id]).catch((e) => (errorMsg = String(e)))}
+      onremove={(song) => openDelete([song])}
     />
 
     {#if !filter && total > pageSize}
@@ -613,6 +654,29 @@
   {/if}
 </div>
 
+{#if deleteTargets}
+  <div class="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="从音乐库移除歌曲">
+      <h3>从音乐库移除 {deleteTargets.length} 首歌？</h3>
+      <p class="muted">
+        「仅移除记录」只清掉音乐库里的条目，磁盘文件原样保留；
+        「同时删除文件」会把源文件一并删除（不进回收站，不可恢复）。
+      </p>
+      {#if deleteTargets.length === 1}
+        <p class="muted target">{deleteTargets[0].title} · {deleteTargets[0].artist || '未知艺术家'}</p>
+      {/if}
+      {#if deleteError}
+        <p class="err">{deleteError}</p>
+      {/if}
+      <div class="modal-actions">
+        <button class="btn" onclick={() => (deleteTargets = null)} disabled={deleting}>取消</button>
+        <button class="btn" onclick={() => confirmDelete(false)} disabled={deleting}>仅移除记录</button>
+        <button class="btn danger" onclick={() => confirmDelete(true)} disabled={deleting}>同时删除文件</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 {#if pickerSongs}
   <PlaylistPicker
     songs={pickerSongs}
@@ -623,6 +687,25 @@
 
 <style>
   .local-music { display: flex; flex-direction: column; gap: 20px; max-width: 1100px; margin: 0 auto; }
+
+  /* 删除确认弹窗 */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 60; display: grid; place-items: center;
+    background: rgba(0, 0, 0, 0.45);
+  }
+  .modal {
+    width: min(440px, calc(100vw - 40px)); padding: 18px 20px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.3);
+  }
+  .modal h3 { margin: 0 0 10px; font-size: 14px; color: var(--text); }
+  .modal .muted { margin: 0 0 10px; font-size: 12px; line-height: 1.6; color: var(--text-muted); }
+  .modal .muted.target { color: var(--text); font-weight: 600; }
+  .modal .err { margin: 0 0 10px; font-size: 12px; color: #b91c1c; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  .modal-actions .btn { margin-top: 0; }
+  .btn.danger { background: #dc2626; border-color: transparent; color: #fff; }
+  .btn.danger:hover:not(:disabled) { background: #b91c1c; }
 
   /* 视图切换 */
   .view-tabs { display: flex; gap: 4px; padding: 3px; border-radius: var(--r-full); background: var(--panel-hover); width: fit-content; }

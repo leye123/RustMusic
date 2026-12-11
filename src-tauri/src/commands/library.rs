@@ -2,7 +2,7 @@ use tauri::{AppHandle, State};
 use tauri::Emitter;
 
 use crate::database::repositories::{directory_repo, song_repo};
-use crate::domain::song::Song;
+use crate::domain::song::{Song, SourceType};
 use crate::library::scanner::{ScanProgress, ScanResult};
 use crate::state::AppState;
 
@@ -97,6 +97,134 @@ pub fn recently_added(
     song_repo::recently_added_local(&conn, limit.clamp(1, 500)).map_err(|e| e.to_string())
 }
 
+/// 删除歌曲结果
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSongsResult {
+    /// 从音乐库移除的记录数
+    pub removed: usize,
+    /// 真正删掉的磁盘文件数（仅在 delete_files=true 时可能大于 0）
+    pub files_deleted: usize,
+    /// 没能删除的文件（不在音乐目录内 / 权限不足 / 文件已不存在）
+    pub failed: Vec<String>,
+}
+
+/// 从音乐库删除歌曲（可同时删除磁盘文件）。
+///
+/// 安全约束：
+/// - 只删数据库里登记过的 local_path，且路径必须落在已添加的音乐目录内；
+/// - 目录边界用规范化路径比较，/music 不会误伤 /music2；
+/// - 删除记录走事务，连带清掉歌单/收藏/播放历史（外键级联）与续播位置、歌词偏移。
+#[tauri::command]
+pub fn delete_songs(
+    state: State<'_, AppState>,
+    song_ids: Vec<i64>,
+    delete_files: bool,
+) -> Result<DeleteSongsResult, String> {
+    if song_ids.is_empty() {
+        return Ok(DeleteSongsResult { removed: 0, files_deleted: 0, failed: Vec::new() });
+    }
+
+    let songs = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        song_repo::get_by_ids(&conn, &song_ids).map_err(|e| e.to_string())?
+    };
+
+    let mut files_deleted = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    // 想删但没删掉的文件：也要记住，否则下次扫描又会被导回音乐库
+    let mut failed_paths: Vec<String> = Vec::new();
+
+    if delete_files {
+        let roots: Vec<std::path::PathBuf> = {
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            directory_repo::list_directories(&conn)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|d| d.enabled)
+                .map(|d| std::path::PathBuf::from(d.path))
+                .collect()
+        };
+        for song in songs.iter().filter(|s| s.source_type == SourceType::Local) {
+            let Some(path) = song.local_path.as_deref() else { continue };
+            let candidate = std::path::Path::new(path);
+            if !candidate.is_file() {
+                continue; // 文件已不在，不算失败
+            }
+            if !crate::library::path_within_roots(candidate, &roots) {
+                failed.push(format!("{}：不在已添加的音乐目录内，已跳过", path));
+                continue;
+            }
+            match std::fs::remove_file(candidate) {
+                Ok(_) => files_deleted += 1,
+                Err(e) => {
+                    failed.push(format!("{}：{}", path, e));
+                    failed_paths.push(path.to_string());
+                }
+            }
+        }
+    }
+
+    // 只删记录、保留文件时，把路径记进 hidden_paths：
+    // 否则下次扫描（手动或目录监听触发）会把同一首歌重新导入，用户会觉得"删了又回来"。
+    // 「同时删文件」但没删掉的，同样要记住，不然它下一次扫描还会回来。
+    if delete_files {
+        if !failed_paths.is_empty() {
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            for path in &failed_paths {
+                let _ = crate::database::repositories::hidden_path_repo::hide(&conn, path);
+            }
+        }
+    } else {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        for song in songs.iter().filter(|s| s.source_type == SourceType::Local) {
+            if let Some(path) = song.local_path.as_deref() {
+                let _ = crate::database::repositories::hidden_path_repo::hide(&conn, path);
+            }
+        }
+    }
+
+    let removed = {
+        let mut conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let removed =
+            song_repo::delete_songs_and_orphans(&tx, &song_ids).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        removed
+    };
+
+    // 队列同步：删掉的歌可能还在队列里，甚至正在播放
+    let deleted: std::collections::HashSet<i64> = song_ids.iter().copied().collect();
+    let queue = state.queue();
+    let current = state.player_state().current_song_id;
+    let current_deleted = current.map(|id| deleted.contains(&id)).unwrap_or(false);
+    if current_deleted {
+        let _ = state.send_audio(crate::audio::PlayerCommand::Stop);
+    }
+    let kept: Vec<Song> = queue.iter().filter(|s| !deleted.contains(&s.id)).cloned().collect();
+    if kept.len() != queue.len() {
+        state.set_queue(kept.clone());
+        let _ = state.send_audio(crate::audio::PlayerCommand::ReplaceQueue {
+            songs: kept,
+            keep_current: !current_deleted,
+        });
+    }
+
+    Ok(DeleteSongsResult { removed, files_deleted, failed })
+}
+/// 被隐藏（移除但保留文件）的路径数量
+#[tauri::command]
+pub fn count_hidden_paths(state: State<'_, AppState>) -> Result<i64, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    crate::database::repositories::hidden_path_repo::count(&conn).map_err(|e| e.to_string())
+}
+
+/// 清空隐藏列表：这些文件下次扫描会被重新导入
+#[tauri::command]
+pub fn clear_hidden_paths(state: State<'_, AppState>) -> Result<usize, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    crate::database::repositories::hidden_path_repo::clear(&conn).map_err(|e| e.to_string())
+}
 /// 歌曲总数统计
 #[tauri::command]
 pub fn song_count(state: State<'_, AppState>) -> Result<i64, String> {

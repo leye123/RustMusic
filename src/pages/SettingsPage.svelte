@@ -4,10 +4,38 @@
   import { listen } from '@tauri-apps/api/event';
   import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
+  import { libraryApi } from '../services/library';
 
   let settings = $state<AppSettings | null>(null);
   let error = $state<string | null>(null);
   let saved = $state(false);
+
+  // ---- 已隐藏的文件（移除但保留磁盘文件）----
+  let hiddenCount = $state(0);
+  let restoring = $state(false);
+
+  async function loadHidden() {
+    try {
+      hiddenCount = await libraryApi.countHiddenPaths();
+    } catch {
+      /* 忽略：只是个计数 */
+    }
+  }
+
+  async function restoreHidden() {
+    restoring = true;
+    try {
+      await libraryApi.clearHiddenPaths();
+      hiddenCount = 0;
+      await libraryApi.scan();
+      await loadHidden();
+      flashSaved();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      restoring = false;
+    }
+  }
 
   // ---- 均衡器 ----
   let eqEnabled = $state(false);
@@ -80,6 +108,7 @@
   }
 
   onMount(() => {
+    void loadHidden();
     systemApi
       .getEqMeta()
       .then((m) => {
@@ -446,6 +475,18 @@
         <button class="option" class:active={settings?.resumePosition === true} onclick={() => toggleResume(true)}>开启</button>
         <button class="option" class:active={settings?.resumePosition === false} onclick={() => toggleResume(false)}>关闭</button>
       </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">已隐藏的文件</p>
+        <p class="muted">
+          从音乐库移除但保留了磁盘文件的路径（共 {hiddenCount} 个），扫描时会跳过。
+          恢复后这些文件会被重新导入。
+        </p>
+      </div>
+      <button class="btn" onclick={restoreHidden} disabled={restoring || hiddenCount === 0}>
+        {restoring ? '恢复中…' : '恢复并重新扫描'}
+      </button>
     </div>
   </section>
 

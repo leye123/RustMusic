@@ -319,6 +319,29 @@ pub fn list_local_paths_in_dirs(
     Ok(result)
 }
 
+/// 删除歌曲并清理没有外键约束的附属表（续播位置、歌词偏移）。
+///
+/// 歌单/收藏/播放历史由外键 ON DELETE CASCADE 自动清掉；
+/// 这两张表是后加的、没有外键，必须显式删，否则会随删除次数累积垃圾行。
+pub fn delete_songs_and_orphans(conn: &Connection, ids: &[i64]) -> rusqlite::Result<usize> {
+    let removed = delete_songs_by_ids(conn, ids)?;
+    if ids.is_empty() {
+        return Ok(removed);
+    }
+    let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
+    let in_clause = placeholders.join(",");
+    let refs: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
+    conn.execute(
+        &format!("DELETE FROM track_positions WHERE song_id IN ({in_clause})"),
+        refs.as_slice(),
+    )?;
+    conn.execute(
+        &format!("DELETE FROM lyric_offsets WHERE song_id IN ({in_clause})"),
+        refs.as_slice(),
+    )?;
+    Ok(removed)
+}
+
 /// 按 id 批量删除歌曲
 pub fn delete_songs_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<usize> {
     if ids.is_empty() {
@@ -846,5 +869,68 @@ mod album_aggregate_tests {
         let by_artist = songs_by_artist(&conn, "歌手A").unwrap();
         assert_eq!(by_artist.len(), 3);
         assert_eq!(by_artist[0].album, "专辑1", "按专辑名排序");
+    }
+}
+
+#[cfg(test)]
+mod delete_cascade_tests {
+    use super::*;
+    use crate::database::connection::Db;
+
+    /// 删歌必须连带清掉歌单、收藏、播放历史（外键级联）以及续播位置、歌词偏移（手写清理）
+    #[test]
+    fn delete_cleans_relations_and_orphans() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO songs (id, title, artist, album, duration, source_type, created_at)
+             VALUES (1, 't', 'a', 'al', 200, 'local', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO playlists (id, name, created_at) VALUES (1, 'p', 0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO playlist_songs (playlist_id, song_id, position) VALUES (1, 1, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO favorites (song_id, source_type, created_at) VALUES (1, 'local', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recent_plays (song_id, play_count, last_played) VALUES (1, 3, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO track_positions (song_id, position_ms, updated_at) VALUES (1, 42000, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lyric_offsets (song_id, offset_ms) VALUES (1, 500)",
+            [],
+        )
+        .unwrap();
+
+        let removed = delete_songs_and_orphans(&conn, &[1]).unwrap();
+        assert_eq!(removed, 1);
+        for (table, sql) in [
+            ("songs", "SELECT COUNT(*) FROM songs"),
+            ("playlist_songs", "SELECT COUNT(*) FROM playlist_songs"),
+            ("favorites", "SELECT COUNT(*) FROM favorites"),
+            ("recent_plays", "SELECT COUNT(*) FROM recent_plays"),
+            ("track_positions", "SELECT COUNT(*) FROM track_positions"),
+            ("lyric_offsets", "SELECT COUNT(*) FROM lyric_offsets"),
+        ] {
+            let left: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(left, 0, "{table} 应被清空");
+        }
+        // 歌单本身不能被误删
+        let lists: i64 = conn.query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0)).unwrap();
+        assert_eq!(lists, 1);
     }
 }

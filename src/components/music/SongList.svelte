@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { Music2, Loader2, Play, ListPlus, Heart, HeartOff, ListMusic } from '@lucide/svelte';
+  import { Music2, Loader2, Play, ListPlus, Heart, HeartOff, ListMusic, Trash2 } from '@lucide/svelte';
   import SongRow from './SongRow.svelte';
   import SongContextMenu, { type MenuItem } from './SongContextMenu.svelte';
   import PlaylistPicker from './PlaylistPicker.svelte';
@@ -24,6 +24,8 @@
     onselect?: (song: Song) => void;
     onfavorite?: (song: Song) => void;
     onunfavorite?: (song: Song) => void;
+    /// 提供时在右键菜单里出现「从音乐库移除」；具体怎么删由页面决定（会弹确认框）
+    onremove?: (song: Song) => void;
     /// 收藏列表里不需要再显示「添加到收藏」
     hideAddFavorite?: boolean;
   }
@@ -43,6 +45,7 @@
     onselect,
     onfavorite,
     onunfavorite,
+    onremove,
     hideAddFavorite = false,
   }: Props = $props();
 
@@ -152,6 +155,15 @@
         icon: HeartOff,
         danger: true,
         run: () => onunfavorite(song),
+      });
+    }
+    if (onremove) {
+      items.push({
+        id: 'remove',
+        label: '从音乐库移除…',
+        icon: Trash2,
+        danger: true,
+        run: () => onremove(song),
       });
     }
     return items;

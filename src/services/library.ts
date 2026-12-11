@@ -39,6 +39,24 @@ export const libraryApi = {
     return invoke('recently_added', { limit });
   },
 
+  /** 从音乐库删除歌曲；deleteFiles=true 时同时删除磁盘文件（仅限音乐目录内） */
+  async deleteSongs(
+    songIds: number[],
+    deleteFiles: boolean,
+  ): Promise<{ removed: number; filesDeleted: number; failed: string[] }> {
+    return invoke('delete_songs', { songIds, deleteFiles });
+  },
+
+  /** 被隐藏（移除但保留文件）的路径数量 */
+  async countHiddenPaths(): Promise<number> {
+    return invoke('count_hidden_paths');
+  },
+
+  /** 清空隐藏列表，返回被解除的数量（这些文件下次扫描会重新导入） */
+  async clearHiddenPaths(): Promise<number> {
+    return invoke('clear_hidden_paths');
+  },
+
   async listAlbums(limit = 500, offset = 0): Promise<AlbumSummary[]> {
     return invoke('list_albums', { limit, offset });
   },

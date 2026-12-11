@@ -1,7 +1,7 @@
 use rusqlite::{Connection, Result};
 
 /// 数据库 schema 版本。后续变更在此追加并提升版本号。
-pub const SCHEMA_VERSION: i32 = 6;
+pub const SCHEMA_VERSION: i32 = 7;
 
 /// 创建全部表与索引。使用 IF NOT EXISTS 保证幂等与版本迁移安全。
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -182,6 +182,12 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             error        TEXT
         );
 
+        -- 用户主动从音乐库移除、但保留了磁盘文件的路径：扫描时跳过，避免又被加回来
+        CREATE TABLE IF NOT EXISTS hidden_paths (
+            path      TEXT PRIMARY KEY,
+            hidden_at INTEGER NOT NULL
+        );
+
         -- 每首歌的上次播放位置（长音频/有声书续播；普通单曲也记着，续播有阈值保护）
         CREATE TABLE IF NOT EXISTS track_positions (
             song_id     INTEGER PRIMARY KEY,
@@ -262,8 +268,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        // 16 张业务表 + schema_meta = 17
-        assert_eq!(count, 17, "expected 17 tables, got {}", count);
+        // 17 张业务表 + schema_meta = 18
+        assert_eq!(count, 18, "expected 18 tables, got {}", count);
     }
 
     #[test]
