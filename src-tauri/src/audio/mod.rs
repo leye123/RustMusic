@@ -6,4 +6,4 @@ pub mod resampler;
 pub mod engine;
 
 pub use queue::PlayMode;
-pub use engine::{AudioEngine, PlayerState, PlayerCommand, RemoteResolver};
+pub use engine::{AudioEngine, OutputDevice, PlayerState, PlayerCommand, RemoteResolver};

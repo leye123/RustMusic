@@ -10,6 +10,14 @@ export interface AppSettings {
   watchMusicDirs: boolean;
   /** 点播某一首时是否恢复上次进度（默认开启） */
   resumePosition: boolean;
+  /** 选中的输出设备 id（空串 = 系统默认） */
+  outputDevice: string;
+}
+
+export interface OutputDevice {
+  id: string;
+  name: string;
+  isDefault: boolean;
 }
 
 export interface EqSettings {
@@ -54,6 +62,18 @@ export const systemApi = {
   },
   async setResumePosition(enabled: boolean): Promise<void> {
     return invoke('set_resume_position', { enabled });
+  },
+  /** 可用的音频输出设备（默认设备排在最前） */
+  async listOutputDevices(): Promise<OutputDevice[]> {
+    return invoke('list_output_devices');
+  },
+  /** 当前实际生效的输出设备 */
+  async getOutputDevice(): Promise<OutputDevice> {
+    return invoke('get_output_device');
+  },
+  /** 切换输出设备（id 传 null 表示系统默认），返回实际生效的设备 */
+  async setOutputDevice(id: string | null): Promise<OutputDevice> {
+    return invoke('set_output_device', { id });
   },
   async minimizeToTray(): Promise<void> {
     return invoke('minimize_to_tray');

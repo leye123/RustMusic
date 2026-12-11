@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal } from '@lucide/svelte';
+  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2 } from '@lucide/svelte';
   import { listen } from '@tauri-apps/api/event';
   import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
@@ -9,6 +9,34 @@
   let settings = $state<AppSettings | null>(null);
   let error = $state<string | null>(null);
   let saved = $state(false);
+
+  // ---- 音频输出设备 ----
+  let devices = $state<{ id: string; name: string; isDefault: boolean }[]>([]);
+  let currentDeviceId = $state('');
+  let deviceError = $state<string | null>(null);
+
+  async function loadDevices() {
+    try {
+      devices = await systemApi.listOutputDevices();
+      // 以引擎实际生效的设备为准：保存的设备可能已经不在了（回退到默认）
+      const current = await systemApi.getOutputDevice().catch(() => null);
+      currentDeviceId = current?.id ?? settings?.outputDevice ?? '';
+    } catch (e) {
+      deviceError = String(e);
+    }
+  }
+
+  async function changeDevice(id: string) {
+    deviceError = null;
+    try {
+      const actual = await systemApi.setOutputDevice(id || null);
+      currentDeviceId = actual.id;
+      if (settings) settings.outputDevice = actual.id;
+      flashSaved();
+    } catch (e) {
+      deviceError = String(e);
+    }
+  }
 
   // ---- 已隐藏的文件（移除但保留磁盘文件）----
   let hiddenCount = $state(0);
@@ -109,6 +137,7 @@
 
   onMount(() => {
     void loadHidden();
+    void loadDevices();
     systemApi
       .getEqMeta()
       .then((m) => {
@@ -441,6 +470,31 @@
   </section>
 
   <section class="card">
+    <div class="head"><Volume2 size={18} /><h3>音频输出</h3></div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">输出设备</p>
+        <p class="muted">
+          切换播放会自动从原位置继续（不同设备的采样率不同，需要重开当前曲）。
+          设备被拔掉时自动回退到系统默认。
+        </p>
+      </div>
+      <select
+        class="device-select"
+        value={currentDeviceId}
+        onchange={(e) => changeDevice((e.currentTarget as HTMLSelectElement).value)}
+        aria-label="音频输出设备"
+      >
+        <option value="">系统默认</option>
+        {#each devices as device (device.id)}
+          <option value={device.id}>{device.name}{device.isDefault ? '（默认）' : ''}</option>
+        {/each}
+      </select>
+    </div>
+    {#if deviceError}<p class="err">{deviceError}</p>{/if}
+  </section>
+
+  <section class="card">
     <div class="head"><FolderOpen size={18} /><h3>音乐库</h3></div>
     <div class="setting-row">
       <div>
@@ -627,6 +681,11 @@
   .hint code { background: var(--panel-hover); padding: 1px 5px; border-radius: 4px; }
   .error { padding: 10px 14px; border-radius: 8px; background: #fee2e2; color: #991b1b; font-size: 12px; }
   .saved { display: flex; align-items: center; gap: 6px; padding: 10px 14px; border-radius: 8px; background: #dcfce7; color: #166534; font-size: 12px; }
+  .device-select {
+    min-width: 220px; max-width: 320px; padding: 7px 10px;
+    border: 1px solid var(--border); border-radius: 8px;
+    background: var(--panel); color: var(--text); font-size: 12.5px;
+  }
 
   /* 均衡器：10 段竖排滑块（旋转 90°，避免依赖各浏览器对垂直 range 的支持差异） */
   .eq-presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }

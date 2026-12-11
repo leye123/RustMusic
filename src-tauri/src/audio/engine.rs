@@ -160,7 +160,43 @@ pub struct AudioEngine {
     meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
     /// 播放错误回调（由上层注入，用于向 UI 推送"某首歌无法播放"）
     error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
-    _stream: Option<cpal::Stream>,
+    /// 输出流：换设备时整体替换，所以放在 Mutex 里
+    output: std::sync::Mutex<Option<cpal::Stream>>,
+    /// 当前实际使用的输出设备（回读给设置页）
+    current_device: std::sync::Mutex<OutputDevice>,
+}
+
+/// 可选的输出设备。
+///
+/// id 是 cpal 0.18 的 DeviceId 字符串（host:设备id），用来跨启动稳定地记住选择；
+/// name 只用于界面展示——设备名可能重复也可能带后缀，不适合当主键。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// 设备的稳定主键
+fn device_key(device: &cpal::Device) -> Option<String> {
+    device.id().ok().map(|id| id.to_string())
+}
+
+/// 设备名（拿不到描述时退回 Display）
+fn device_label(device: &cpal::Device) -> String {
+    device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| format!("{device}"))
+}
+
+fn describe(device: &cpal::Device, is_default: bool) -> OutputDevice {
+    OutputDevice {
+        id: device_key(device).unwrap_or_default(),
+        name: device_label(device),
+        is_default,
+    }
 }
 
 impl AudioEngine {
@@ -171,6 +207,14 @@ impl AudioEngine {
 
     /// 带云端解析器的引擎：队列里的远程歌曲会在播放时现场解析并缓存
     pub fn with_resolver(resolver: Option<RemoteResolver>) -> Result<Self, String> {
+        Self::with_resolver_and_device(resolver, None)
+    }
+
+    /// 同上，并指定首选输出设备（找不到就回退到系统默认）
+    pub fn with_resolver_and_device(
+        resolver: Option<RemoteResolver>,
+        device: Option<String>,
+    ) -> Result<Self, String> {
         const RING_SAMPLES: usize = 192_000; // 约 1 秒 @48kHz 立体声，有界
 
         let ring = Arc::new(PcmRingBuffer::new(RING_SAMPLES));
@@ -197,12 +241,13 @@ impl AudioEngine {
         let eq = Arc::new(EqShared::new());
         eq.publish(&EqSettings::default(), state.sample_rate.load(Ordering::Relaxed) as f32);
 
-        // 构建 CPAL 输出流
-        let stream = Self::build_output_stream(
+        // 构建 CPAL 输出流（指定设备不存在时自动回退到系统默认）
+        let (stream, actual_device) = Self::build_output_stream(
             ring.clone(),
             state.clone(),
             error_cb.clone(),
             eq.clone(),
+            device.as_deref(),
         )?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<CommandEnvelope>();
@@ -227,7 +272,8 @@ impl AudioEngine {
             cmd_tx,
             meta,
             error_cb,
-            _stream: Some(stream),
+            output: std::sync::Mutex::new(Some(stream)),
+            current_device: std::sync::Mutex::new(actual_device),
         })
     }
 
@@ -275,11 +321,35 @@ impl AudioEngine {
         state: Arc<PlayerStateInner>,
         error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
         eq: Arc<EqShared>,
-    ) -> Result<cpal::Stream, String> {
+        device_name: Option<&str>,
+    ) -> Result<(cpal::Stream, OutputDevice), String> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| "未找到默认音频输出设备".to_string())?;
+        let default_device = host.default_output_device();
+        let default_key = default_device.as_ref().and_then(device_key);
+        // 指定了设备就按 DeviceId 找（名字会重复、也可能变）；找不到 / 没指定都用系统默认
+        let wanted = device_name.filter(|s| !s.is_empty());
+        let mut resolved: Option<(cpal::Device, bool)> = None;
+        if let Some(key) = wanted {
+            if let Ok(devices) = host.output_devices() {
+                for d in devices {
+                    if device_key(&d).as_deref() == Some(key) {
+                        resolved = Some((d, false));
+                        break;
+                    }
+                }
+            }
+            if resolved.is_none() {
+                eprintln!("[audio] 找不到输出设备 {}，回退到系统默认", key);
+            }
+        }
+        let (device, is_default) = match resolved {
+            Some(found) => found,
+            None => (
+                default_device.ok_or_else(|| "未找到默认音频输出设备".to_string())?,
+                true,
+            ),
+        };
+        let actual = describe(&device, is_default || device_key(&device) == default_key);
         let supported = device
             .default_output_config()
             .map_err(|e| format!("获取音频输出配置失败: {}", e))?;
@@ -310,12 +380,16 @@ impl AudioEngine {
                 let s = state.clone();
                 let e = eq.clone();
                 let mut filter = EqProcessor::new(channels as usize);
+                // 回调里不能分配：缓冲提到闭包外，长度对上就不动它
+                let mut scratch: Vec<f32> = Vec::new();
                 device.build_output_stream(
                     stream_config,
                     move |data: &mut [i16], _| {
-                        let mut buf = vec![0.0f32; data.len()];
-                        audio_callback_f32(&mut buf, &r, &s, &mut filter, &e);
-                        for (out, sample) in data.iter_mut().zip(buf.iter()) {
+                        if scratch.len() != data.len() {
+                            scratch.resize(data.len(), 0.0);
+                        }
+                        audio_callback_f32(&mut scratch, &r, &s, &mut filter, &e);
+                        for (out, sample) in data.iter_mut().zip(scratch.iter()) {
                             *out = (*sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
                         }
                     },
@@ -328,12 +402,15 @@ impl AudioEngine {
                 let s = state.clone();
                 let e = eq.clone();
                 let mut filter = EqProcessor::new(channels as usize);
+                let mut scratch: Vec<f32> = Vec::new();
                 device.build_output_stream(
                     stream_config,
                     move |data: &mut [u16], _| {
-                        let mut buf = vec![0.0f32; data.len()];
-                        audio_callback_f32(&mut buf, &r, &s, &mut filter, &e);
-                        for (out, sample) in data.iter_mut().zip(buf.iter()) {
+                        if scratch.len() != data.len() {
+                            scratch.resize(data.len(), 0.0);
+                        }
+                        audio_callback_f32(&mut scratch, &r, &s, &mut filter, &e);
+                        for (out, sample) in data.iter_mut().zip(scratch.iter()) {
                             *out = ((*sample + 1.0) * 32767.5).clamp(0.0, 65535.0) as u16;
                         }
                     },
@@ -347,7 +424,7 @@ impl AudioEngine {
         let stream = build_result.map_err(|e| format!("创建音频输出流失败: {}", e))?;
         // 启动流（否则回调不会触发）
         stream.play().map_err(|e| format!("启动音频输出流失败: {}", e))?;
-        Ok(stream)
+        Ok((stream, actual))
     }
 
     /// 异步发送命令（不等待应用完成）。用于 Drop/Shutdown 等无需回读状态的场景。
@@ -498,6 +575,77 @@ impl AudioEngine {
         }
     }
 
+    /// 枚举可用的输出设备（默认设备标记出来，排在最前）
+    pub fn list_output_devices() -> Result<Vec<OutputDevice>, String> {
+        let host = cpal::default_host();
+        let default_key = host.default_output_device().as_ref().and_then(device_key);
+        let devices = host
+            .output_devices()
+            .map_err(|e| format!("枚举输出设备失败：{}", e))?;
+        let mut out = Vec::new();
+        for device in devices {
+            let key = device_key(&device).unwrap_or_default();
+            if key.is_empty() {
+                continue;
+            }
+            let is_default = default_key.as_deref() == Some(key.as_str());
+            out.push(describe(&device, is_default));
+        }
+        out.sort_by(|a, b| b.is_default.cmp(&a.is_default).then(a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    /// 当前实际使用的输出设备
+    pub fn current_output_device(&self) -> OutputDevice {
+        self.current_device.lock().map(|d| d.clone()).unwrap_or_default()
+    }
+
+    /// 切换输出设备（id = None 表示系统默认）。
+    ///
+    /// 先丢旧流再建新流：两个流同时消费同一个环形缓冲会把音频撕碎。
+    /// 新设备建不起来时退回系统默认，避免用户突然完全没声音。
+    pub fn set_output_device(&self, id: Option<String>) -> Result<OutputDevice, String> {
+        if let Ok(mut slot) = self.output.lock() {
+            *slot = None;
+        }
+        let wanted = id.filter(|s| !s.is_empty());
+        let built = Self::build_output_stream(
+            self.ring.clone(),
+            self.state.clone(),
+            self.error_cb.clone(),
+            self.eq.clone(),
+            wanted.as_deref(),
+        );
+        match built {
+            Ok((stream, actual)) => {
+                if let Ok(mut slot) = self.output.lock() {
+                    *slot = Some(stream);
+                }
+                if let Ok(mut slot) = self.current_device.lock() {
+                    *slot = actual.clone();
+                }
+                Ok(actual)
+            }
+            Err(e) => {
+                let fallback = Self::build_output_stream(
+                    self.ring.clone(),
+                    self.state.clone(),
+                    self.error_cb.clone(),
+                    self.eq.clone(),
+                    None,
+                );
+                if let Ok((stream, actual)) = fallback {
+                    if let Ok(mut slot) = self.output.lock() {
+                        *slot = Some(stream);
+                    }
+                    if let Ok(mut slot) = self.current_device.lock() {
+                        *slot = actual;
+                    }
+                }
+                Err(format!("切换输出设备失败：{}", e))
+            }
+        }
+    }
     /// 当前生效的均衡器设置
     pub fn eq_settings(&self) -> EqSettings {
         self.eq_settings.lock().map(|s| s.clone()).unwrap_or_default()
@@ -508,6 +656,15 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(CommandEnvelope { cmd: PlayerCommand::Shutdown, ack: None });
     }
+}
+
+/// 音量滑块值（0-100）→ 线性增益。
+///
+/// 用平方曲线（音频锥形近似）：50 约等于 -12dB，听感上才像"一半"。
+/// 线性映射在低音量段变化太猛——一格就能从"几乎听不见"跳到"太响"。
+fn volume_gain(volume: u32) -> f32 {
+    let v = volume.min(100) as f32 / 100.0;
+    v * v
 }
 
 /// CPAL 音频回调：无锁读取 + 音量应用，绝不执行 I/O / DB / 等待锁
@@ -542,7 +699,7 @@ fn audio_callback_f32(
     let gain = if muted {
         0.0
     } else {
-        state.volume.load(Ordering::Relaxed).min(100) as f32 / 100.0
+        volume_gain(state.volume.load(Ordering::Relaxed))
     };
     if gain < 1.0 {
         for s in data.iter_mut() {
@@ -2054,5 +2211,20 @@ mod tests {
 
         h.send(PlayerCommand::Shutdown);
         std::fs::remove_file(&wav).ok();
+    }
+}
+
+#[cfg(test)]
+mod volume_curve_tests {
+    use super::*;
+
+    #[test]
+    fn volume_curve_is_perceptual_and_monotonic() {
+        assert_eq!(volume_gain(0), 0.0, "0 应完全静音");
+        assert!((volume_gain(100) - 1.0).abs() < 1e-6, "100 应保持原始增益");
+        assert!((volume_gain(50) - 0.25).abs() < 1e-6, "50 应为 -12dB 左右（平方曲线）");
+        assert!(volume_gain(10) < volume_gain(20));
+        assert!(volume_gain(20) < volume_gain(50));
+        assert!(volume_gain(150) <= 1.0, "超过 100 要截断，不能放大");
     }
 }

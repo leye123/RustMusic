@@ -20,6 +20,8 @@ pub struct AppSettings {
     pub watch_music_dirs: bool,
     /// 点播某一首时是否恢复上次进度（默认开启）
     pub resume_position: bool,
+    /// 选中的输出设备 id（空串 = 系统默认）
+    pub output_device: String,
 }
 
 fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
@@ -31,6 +33,7 @@ fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
         suspend_on_hide: settings_repo::get_or(&conn, "suspend_on_hide", "false").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         watch_music_dirs: settings_repo::get_or(&conn, "watch_music_dirs", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         resume_position: settings_repo::get_or(&conn, "resume_position", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
+        output_device: settings_repo::get_or(&conn, "output_device", "").map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
     })
 }
 
@@ -145,6 +148,74 @@ pub fn set_eq_settings(
     Ok(settings)
 }
 
+/// 枚举可用的音频输出设备
+#[tauri::command]
+pub fn list_output_devices() -> Result<Vec<crate::audio::OutputDevice>, AppError> {
+    crate::audio::AudioEngine::list_output_devices().map_err(|e| AppError::new("AUDIO", e))
+}
+
+/// 当前实际生效的输出设备（设备被拔掉时可能与保存值不同）
+#[tauri::command]
+pub fn get_output_device(
+    state: State<'_, AppState>,
+) -> Result<crate::audio::OutputDevice, AppError> {
+    state
+        .audio
+        .as_ref()
+        .map(|engine| engine.current_output_device())
+        .ok_or_else(|| AppError::new("NO_AUDIO", "音频设备不可用"))
+}
+
+/// 切换音频输出设备（id = null 表示系统默认）。
+///
+/// 换设备会让输出采样率/声道变化，所以播放中切换时：暂停 → 换流 → 重开当前曲 → 跳回原位置。
+/// 不重开的话重采样器还按旧采样率走，声音会变调。
+#[tauri::command]
+pub fn set_output_device(
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> Result<crate::audio::OutputDevice, AppError> {
+    let Some(engine) = &state.audio else {
+        return Err(AppError::new("NO_AUDIO", "音频设备不可用"));
+    };
+    // 先落库：即使切换失败，下次启动也会再试一次
+    {
+        let conn = state
+            .db
+            .conn
+            .lock()
+            .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+        settings_repo::set(&conn, "output_device", id.as_deref().unwrap_or(""))
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    }
+
+    let snapshot = state.player_state();
+    let index = state.queue().iter().position(|s| Some(s.id) == snapshot.current_song_id);
+    if snapshot.playing {
+        let _ = state.send_audio_sync(crate::audio::PlayerCommand::Pause);
+    }
+    let actual = engine
+        .set_output_device(id)
+        .map_err(|e| AppError::new("AUDIO", e))?;
+    // 新设备的采样率可能不同：均衡器系数是按采样率算的，必须重算一次
+    engine.set_eq(engine.eq_settings());
+    if snapshot.playing {
+        if let Some(idx) = index {
+            let songs = state.queue();
+            let _ = state.send_audio_sync(crate::audio::PlayerCommand::PlayQueue {
+                songs,
+                start_index: idx,
+            });
+            let _ = state.send_audio_sync(crate::audio::PlayerCommand::Play);
+            if snapshot.position_ms > 0 {
+                let _ = state.send_audio_sync(crate::audio::PlayerCommand::Seek(
+                    snapshot.position_ms as f64 / 1000.0,
+                ));
+            }
+        }
+    }
+    Ok(actual)
+}
 /// 显示主窗口：迷你面板双击、托盘菜单共用同一路径（挂起态会先唤醒再显示）
 #[tauri::command]
 pub fn show_main_window(app: tauri::AppHandle) {

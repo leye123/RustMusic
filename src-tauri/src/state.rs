@@ -117,7 +117,16 @@ impl AppState {
             result
         });
 
-        let audio = match AudioEngine::with_resolver(Some(resolver)) {
+        // 上次选择的输出设备（空 = 系统默认）；设备不在了引擎会自动回退到默认
+        let saved_device = {
+            let conn = db.conn.lock();
+            conn.ok()
+                .and_then(|c| {
+                    crate::database::repositories::settings_repo::get_or(&c, "output_device", "").ok()
+                })
+                .filter(|s| !s.is_empty())
+        };
+        let audio = match AudioEngine::with_resolver_and_device(Some(resolver), saved_device) {
             Ok(engine) => {
                 // 启动即套用上次的音量：不依赖随后 restore 的命令能否及时被控制线程处理
                 if let Ok(conn) = db.conn.lock() {
