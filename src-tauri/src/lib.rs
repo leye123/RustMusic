@@ -118,6 +118,12 @@ pub fn run() {
             let state = AppState::new(Arc::new(db), &data_dir);
             // 恢复上次的队列 / 音量 / 播放模式（不自动播放）
             crate::services::playback_state::restore(&state);
+            // 队列自愈：库里已经不存在的曲目（删歌、换盘、旧版本残留）在启动时清掉，
+            // 否则队列面板里会留下点了没反应的行
+            let pruned = state.prune_queue();
+            if pruned > 0 {
+                eprintln!("[queue] 启动时剔除 {} 首已不存在的曲目", pruned);
+            }
 
             // 启动 250ms 播放状态事件推送（低频 IPC）
             // 播放历史写入需要的 DB 句柄（在 state 被 manage 移走前克隆）

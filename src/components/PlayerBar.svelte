@@ -6,6 +6,7 @@
   } from '@lucide/svelte';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { playerApi } from '../services/player';
+  import { noticeStore } from '../stores/notice.svelte';
   import { mediaApi } from '../services/media';
   import { manageApi } from '../services/manage';
   import PlaylistPicker from './music/PlaylistPicker.svelte';
@@ -149,15 +150,15 @@
   function togglePlay() {
     playerApi[ps.playing ? 'pause' : 'play']()
       .then((s) => playerStore.update(s))
-      .catch(console.error);
+      .catch((e) => noticeStore.show(String(e)));
   }
 
   function next() {
-    playerApi.next().then((s) => playerStore.update(s)).catch(console.error);
+    playerApi.next().then((s) => playerStore.update(s)).catch((e) => noticeStore.show(String(e)));
   }
 
   function prev() {
-    playerApi.previous().then((s) => playerStore.update(s)).catch(console.error);
+    playerApi.previous().then((s) => playerStore.update(s)).catch((e) => noticeStore.show(String(e)));
   }
 
   // ---- 音量 ----
@@ -178,7 +179,7 @@
       .then((s) => {
         if (seq === volumeSeq) playerStore.update(s);
       })
-      .catch(console.error);
+      .catch((e) => noticeStore.show(String(e)));
   }
 
   function onVolume(e: Event) {
@@ -186,7 +187,7 @@
     volumeDraft = value;
     // 拖音量时若处于静音，自动解除静音（否则推上去也没声音）
     if (ps.muted) {
-      playerApi.setMuted(false).then((s) => playerStore.update(s)).catch(console.error);
+      playerApi.setMuted(false).then((s) => playerStore.update(s)).catch((e) => noticeStore.show(String(e)));
     }
     // 节流：拖动过程中最多每 70ms 发一次，松手时再补最终值
     if (!volumeTimer) {
@@ -247,14 +248,14 @@
       clearTimeout(volumeSettleTimer);
       volumeSettleTimer = null;
     }
-    playerApi.setMuted(!ps.muted).then((s) => playerStore.update(s)).catch(console.error);
+    playerApi.setMuted(!ps.muted).then((s) => playerStore.update(s)).catch((e) => noticeStore.show(String(e)));
   }
 
   function cycleMode() {
     const order: PlayMode[] = ['listLoop', 'sequential', 'singleLoop', 'shuffle'];
     const idx = order.indexOf(ps.mode);
     const nextMode = order[(idx + 1) % order.length];
-    playerApi.setMode(nextMode).then((s) => playerStore.update(s)).catch(console.error);
+    playerApi.setMode(nextMode).then((s) => playerStore.update(s)).catch((e) => noticeStore.show(String(e)));
   }
 
   const ModeIcon = $derived(
@@ -406,7 +407,7 @@
   });
 
   function playQueueIndex(index: number) {
-    playerApi.playIndex(index).then((s) => playerStore.update(s)).catch(console.error);
+    playerApi.playIndex(index).then((s) => playerStore.update(s)).catch((e) => noticeStore.show(String(e)));
   }
 
   async function queueRemove(index: number) {

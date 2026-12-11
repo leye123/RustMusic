@@ -4,6 +4,7 @@
   import { mediaApi } from '../services/media';
   import { playerApi } from '../services/player';
   import { playerStore } from '../stores/player.svelte';
+  import { noticeStore } from '../stores/notice.svelte';
   import SongList from '../components/music/SongList.svelte';
   import type { Song } from '../types/music';
 
@@ -89,13 +90,21 @@
   }
 
   async function playOne(song: Song) {
-    if (isRemote(song)) await playerApi.playRemote(song.remoteId!);
-    else await playerApi.playSong(song.id);
+    try {
+      if (isRemote(song)) await playerApi.playRemote(song.remoteId!);
+      else await playerApi.playSong(song.id);
+    } catch (e) {
+      noticeStore.show(String(e));
+    }
   }
 
   async function queueOne(song: Song) {
-    if (isRemote(song)) await playerApi.queueAddRemote([song.remoteId!]);
-    else await playerApi.queueAddLocal([song.id]);
+    try {
+      if (isRemote(song)) await playerApi.queueAddRemote([song.remoteId!]);
+      else await playerApi.queueAddLocal([song.id]);
+    } catch (e) {
+      noticeStore.show(String(e));
+    }
   }
 
   async function playAll() {

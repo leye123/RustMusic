@@ -4,6 +4,7 @@
   import { playerApi } from '../services/player';
   import { mediaApi } from '../services/media';
   import { playerStore } from '../stores/player.svelte';
+  import { noticeStore } from '../stores/notice.svelte';
   import { formatDuration, type Song } from '../types/music';
 
   interface Props {
@@ -78,7 +79,17 @@
   });
 
   function playIndex(i: number) {
-    playerApi.playIndex(i).then((s) => playerStore.update(s)).catch(console.error);
+    playerApi
+      .playIndex(i)
+      .then((s) => {
+        playerStore.update(s);
+        void refresh();
+      })
+      .catch((e) => {
+        noticeStore.show(String(e));
+        // 队列可能已过期：刷新一下，用户能看到那首歌确实没了
+        void refresh();
+      });
   }
 
   async function removeAt(i: number) {
@@ -86,7 +97,7 @@
       playerStore.update(await playerApi.queueRemove(i));
       await refresh();
     } catch (e) {
-      console.error(e);
+      noticeStore.show(String(e));
     }
   }
 
@@ -95,7 +106,7 @@
       playerStore.update(await playerApi.queueClear());
       await refresh();
     } catch (e) {
-      console.error(e);
+      noticeStore.show(String(e));
     }
   }
 </script>

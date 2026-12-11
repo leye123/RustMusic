@@ -21,6 +21,7 @@
 
   import { playerApi } from './services/player';
   import { playerStore } from './stores/player.svelte';
+  import { noticeStore } from './stores/notice.svelte';
   import { visualStore } from './stores/visual.svelte';
 
   type NavId =
@@ -64,9 +65,8 @@
   let showSideQueue = $state(true);
   let appInfo = $state<AppInfo | null>(null);
 
-  // 播放错误提示（如云端歌曲因版权限制被自动跳过）
-  let playerError = $state<string | null>(null);
-  let playerErrorTimer: ReturnType<typeof setTimeout> | null = null;
+  // 统一提示条：播放错误 + 点播/队列操作失败（"点了没反应"类问题）
+  const notice = noticeStore;
   let unlistenPlayer: (() => void) | null = null;
   let unlistenPlayerError: (() => void) | null = null;
   let unlistenNav: (() => void) | null = null;
@@ -74,9 +74,7 @@
   let queueSignal = $state(0);
 
   function showPlayerError(msg: string) {
-    playerError = msg;
-    if (playerErrorTimer) clearTimeout(playerErrorTimer);
-    playerErrorTimer = setTimeout(() => (playerError = null), 6000);
+    noticeStore.show(msg, 6000);
   }
 
   function navigate(id: string) {
@@ -162,7 +160,7 @@
       if (unlistenPlayer) unlistenPlayer();
       if (unlistenPlayerError) unlistenPlayerError();
       if (unlistenNav) unlistenNav();
-      if (playerErrorTimer) clearTimeout(playerErrorTimer);
+      noticeStore.clear();
     };
   });
 </script>
@@ -226,11 +224,11 @@
     <SideQueue open={showSideQueue} onclose={closeSideQueue} />
   </div>
 
-  {#if playerError}
+  {#if notice.message}
     <div class="toast" role="status">
       <Info size={15} />
-      <span>{playerError}</span>
-      <button onclick={() => (playerError = null)} title="关闭" aria-label="关闭提示">
+      <span>{notice.message}</span>
+      <button onclick={() => notice.clear()} title="关闭" aria-label="关闭提示">
         <X size={14} />
       </button>
     </div>

@@ -6,6 +6,7 @@
   import { formatDuration } from '../types/music';
   import { playerApi } from '../services/player';
   import { manageApi } from '../services/manage';
+  import { noticeStore } from '../stores/notice.svelte';
   import { mediaApi } from '../services/media';
   import type { Song } from '../types/music';
 
@@ -63,9 +64,9 @@
 
   function play(song: Song) {
     if (song.sourceType === 'remote' && song.remoteId) {
-      playerApi.playRemote(song.remoteId).catch(console.error);
+      playerApi.playRemote(song.remoteId).catch((e) => noticeStore.show(String(e)));
     } else if (song.id > 0) {
-      playerApi.playSong(song.id).catch(console.error);
+      playerApi.playSong(song.id).catch((e) => noticeStore.show(String(e)));
     }
   }
 

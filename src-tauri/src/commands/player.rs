@@ -86,7 +86,10 @@ pub fn play_song(
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
         song_repo::query_songs(&conn, None, 10000, 0).map_err(|e| e.to_string())?
     };
-    let start = songs.iter().position(|s| s.id == song_id).unwrap_or(0);
+    // 找不到就报错：静默从第 0 首开始会让用户"点 A 放 B"
+    let Some(start) = songs.iter().position(|s| s.id == song_id) else {
+        return Err("该歌曲已不在音乐库中，请刷新列表后重试".to_string());
+    };
     let target = songs.get(start).cloned();
     state.set_queue(songs.clone());
     state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
@@ -384,9 +387,14 @@ pub fn play_playlist(
     if songs.is_empty() {
         return Err("该歌单还没有歌曲".to_string());
     }
-    let start = start_song_id
-        .and_then(|id| songs.iter().position(|s| s.id == id))
-        .unwrap_or(0);
+    let start = match start_song_id {
+        // 指定了起始歌曲却找不到：报错，别默默从第一首开始
+        Some(id) => songs
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or_else(|| "该歌曲已不在这个歌单里".to_string())?,
+        None => 0,
+    };
     let target = songs.get(start).cloned();
     state.set_queue(songs.clone());
     state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
@@ -484,12 +492,24 @@ pub fn play_index(
     state: State<'_, AppState>,
     index: usize,
 ) -> Result<PlayerState, String> {
-    let target = state.queue().get(index).cloned();
+    let queue = state.queue();
+    let Some(target) = queue.get(index).cloned() else {
+        return Err("该曲目已不在播放队列中，请刷新队列".to_string());
+    };
+    // 队列可能因外部删除而过期：点之前先确认这一首还在库里
+    let alive = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        crate::services::queue_health::retain_existing(&conn, std::slice::from_ref(&target))
+            .map(|kept| !kept.is_empty())
+            .map_err(|e| e.to_string())?
+    };
+    if !alive {
+        state.prune_queue();
+        return Err("该曲目已不在音乐库中，已从队列移除".to_string());
+    }
     state.send_audio_sync(PlayerCommand::PlayIndex(index))?;
     state.send_audio_sync(PlayerCommand::Play)?;
-    if let Some(song) = &target {
-        restore_position(&state, song);
-    }
+    restore_position(&state, &target);
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)

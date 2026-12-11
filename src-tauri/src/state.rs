@@ -164,6 +164,40 @@ impl AppState {
         }
     }
 
+    /// 剔除队列里已经不存在的歌曲（删歌、换盘、旧版本残留都会留下失效 id）。
+    ///
+    /// 返回被剔除的数量；有变化时同步持久化，并把当前播放曲被删的情况交给引擎处理。
+    pub fn prune_queue(&self) -> usize {
+        let songs = self.queue();
+        if songs.is_empty() {
+            return 0;
+        }
+        let Ok(conn) = self.db.conn.lock() else {
+            return 0;
+        };
+        let Ok(kept) = crate::services::queue_health::retain_existing(&conn, &songs) else {
+            return 0;
+        };
+        drop(conn);
+        if kept.len() == songs.len() {
+            return 0;
+        }
+        let current = self.player_state().current_song_id;
+        let current_gone = current
+            .map(|id| !kept.iter().any(|s| s.id == id))
+            .unwrap_or(false);
+        if current_gone {
+            let _ = self.send_audio(crate::audio::PlayerCommand::Stop);
+        }
+        let removed = songs.len() - kept.len();
+        self.set_queue(kept.clone());
+        let _ = self.send_audio(crate::audio::PlayerCommand::ReplaceQueue {
+            songs: kept,
+            keep_current: !current_gone,
+        });
+        removed
+    }
+
     /// 切歌后记录当前索引（队列内容不变）
     pub fn save_playback_index(&self, song_id: i64) {
         let Ok(songs) = self.queue_songs.lock().map(|q| q.clone()) else {

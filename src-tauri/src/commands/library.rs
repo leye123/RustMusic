@@ -193,21 +193,11 @@ pub fn delete_songs(
         removed
     };
 
-    // 队列同步：删掉的歌可能还在队列里，甚至正在播放
-    let deleted: std::collections::HashSet<i64> = song_ids.iter().copied().collect();
-    let queue = state.queue();
-    let current = state.player_state().current_song_id;
-    let current_deleted = current.map(|id| deleted.contains(&id)).unwrap_or(false);
-    if current_deleted {
-        let _ = state.send_audio(crate::audio::PlayerCommand::Stop);
-    }
-    let kept: Vec<Song> = queue.iter().filter(|s| !deleted.contains(&s.id)).cloned().collect();
-    if kept.len() != queue.len() {
-        state.set_queue(kept.clone());
-        let _ = state.send_audio(crate::audio::PlayerCommand::ReplaceQueue {
-            songs: kept,
-            keep_current: !current_deleted,
-        });
+    // 队列同步：删掉的歌可能还在队列里，甚至正在播放。
+    // 统一走队列自愈，顺带把历史遗留的失效条目一起清掉。
+    let pruned = state.prune_queue();
+    if pruned > 0 {
+        eprintln!("[queue] 删除歌曲后剔除 {} 首失效曲目", pruned);
     }
 
     Ok(DeleteSongsResult { removed, files_deleted, failed })
