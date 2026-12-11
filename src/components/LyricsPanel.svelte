@@ -59,6 +59,8 @@
 
   const positionSec = $derived(Math.max(ps.positionMs / 1000, 0));
   const durationSec = $derived(Math.max(ps.durationMs / 1000, 0));
+  /// 时间文本不超过总时长（元数据偏短时后端位置会超出，进度条却已钳在 100%）
+  const displaySec = $derived(durationSec > 0 ? Math.min(positionSec, durationSec) : positionSec);
   const progressPct = $derived(durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0);
 
   const activeIndex = $derived.by(() => {
@@ -416,7 +418,7 @@
       </div>
 
       <div class="progress">
-        <span class="time t-num">{formatDuration(positionSec)}</span>
+        <span class="time t-num">{formatDuration(displaySec)}</span>
         <div
           class="bar"
           role="progressbar"

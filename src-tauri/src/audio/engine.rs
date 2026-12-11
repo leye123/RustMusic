@@ -698,6 +698,21 @@ fn apply_replaygain(state: &PlayerStateInner, path: &std::path::Path) {
     }
 }
 
+/// 元数据时长与实际解码时长差太多时，以实际为准。
+///
+/// 常见来源：VBR MP3 没有 Xing 头、带长尾静音、或标签里写错 duration。
+/// 不修正的话进度条会一直停在 100%，而时间文本继续往上涨——看着像"时间不会更新只会累加"。
+fn corrected_duration_ms(metadata_ms: u64, actual_ms: u64) -> Option<u64> {
+    if actual_ms == 0 {
+        return None;
+    }
+    // 1.5 秒以内算解码误差，不值得改
+    if actual_ms.abs_diff(metadata_ms) < 1_500 {
+        return None;
+    }
+    Some(actual_ms)
+}
+
 /// 音量滑块值（0-100）→ 线性增益。
 ///
 /// 用平方曲线（音频锥形近似）：50 约等于 -12dB，听感上才像"一半"。
@@ -1188,6 +1203,25 @@ fn control_loop(
                         if !out_buf.is_empty() {
                             push_bounded(&ring, &out_buf);
                         }
+                        // 曲末校正时长：元数据短于实际音频时，进度条会卡在 100%、时间却继续涨
+                        // 只有"从曲首完整播放到结尾"时，位置才等于真实时长；
+                        // 拖过进度条的（seek_offset != 0）不能拿位置当长度，否则会把目标位置当总长。
+                        if state.seek_offset_ms.load(Ordering::Relaxed) == 0 {
+                            let sr = state.sample_rate.load(Ordering::Relaxed).max(1) as u64;
+                            let ch = state.channels.load(Ordering::Relaxed).max(1) as u64;
+                            let actual = compute_position_ms(
+                                0,
+                                ring.consumed_samples(),
+                                ch,
+                                sr,
+                            );
+                            let meta_ms = state.duration_ms.load(Ordering::Relaxed);
+                            if let Some(fixed) = corrected_duration_ms(meta_ms, actual) {
+                                state.duration_ms.store(fixed, Ordering::Relaxed);
+                                eprintln!("[audio] 时长以实际解码为准：{} → {} ms", meta_ms, fixed);
+                            }
+                        }
+
                         // 当前歌曲结束：按模式选择下一首
                         if let Some(next_idx) = queue.on_track_finished() {
                             source = open_with_skip(
@@ -2283,5 +2317,25 @@ mod volume_curve_tests {
         assert!(volume_gain(10) < volume_gain(20));
         assert!(volume_gain(20) < volume_gain(50));
         assert!(volume_gain(150) <= 1.0, "超过 100 要截断，不能放大");
+    }
+}
+
+#[cfg(test)]
+mod duration_correction_tests {
+    use super::*;
+
+    #[test]
+    fn small_gaps_are_ignored() {
+        assert_eq!(corrected_duration_ms(299_000, 299_800), None);
+        assert_eq!(corrected_duration_ms(299_000, 297_600), None);
+        assert_eq!(corrected_duration_ms(0, 0), None, "没有实际时长时不改");
+    }
+
+    #[test]
+    fn real_mismatch_is_corrected() {
+        // 元数据写 4:59，实际解出 5:32
+        assert_eq!(corrected_duration_ms(299_000, 332_000), Some(332_000));
+        // 反向：元数据比实际长 10 秒
+        assert_eq!(corrected_duration_ms(300_000, 290_000), Some(290_000));
     }
 }

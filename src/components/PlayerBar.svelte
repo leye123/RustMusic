@@ -82,6 +82,12 @@
   const positionSec = $derived(
     dragging ? dragSec : (pendingSeek ?? ps.positionMs / 1000),
   );
+  /// 显示用秒数：时间文本不能超过总时长。
+  /// 元数据时长偏短（VBR MP3 / 带尾部静音）时，后端位置会超过总时长，
+  /// 进度条因为钳到 100% 而不动，时间文本却一直往上涨——看着像"时间不更新只会累加"。
+  const displaySec = $derived(
+    durationSec > 0 ? Math.min(positionSec, durationSec) : positionSec,
+  );
   const progressPct = $derived(
     durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0,
   );
@@ -615,7 +621,7 @@
     </div>
 
     <div class="progress-row">
-      <span class="time t-num">{formatDuration(positionSec)}</span>
+      <span class="time t-num">{formatDuration(displaySec)}</span>
       <div
         class="bar"
         bind:this={barEl}
@@ -624,8 +630,8 @@
         aria-label="播放进度"
         aria-valuemin="0"
         aria-valuemax={Math.round(durationSec)}
-        aria-valuenow={Math.round(positionSec)}
-        aria-valuetext={formatDuration(positionSec)}
+        aria-valuenow={Math.round(displaySec)}
+        aria-valuetext={formatDuration(displaySec)}
         onpointerdown={onBarDown}
         onpointermove={onBarMove}
         onpointerup={onBarUp}

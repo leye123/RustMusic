@@ -14,6 +14,8 @@
   let ps = $derived(playerStore.state);
   const positionSec = $derived(ps.positionMs / 1000);
   const durationSec = $derived(Math.max(ps.durationMs / 1000, 0));
+  /// 时间文本不超过总时长（元数据偏短时后端位置会超出）
+  const displaySec = $derived(durationSec > 0 ? Math.min(positionSec, durationSec) : positionSec);
 
   let cover = $state<string | null>(null);
   let coverFor = $state<number | null>(null);
@@ -202,7 +204,7 @@
     <div class="title" title={ps.currentSongTitle}>{ps.currentSongTitle || '未在播放'}</div>
     <div class="artist">{ps.currentSongArtist || '—'}</div>
     <div class="progress-row">
-      <span class="time">{formatDuration(Math.floor(positionSec))}</span>
+      <span class="time">{formatDuration(Math.floor(displaySec))}</span>
       <input
         class="bar"
         type="range"
