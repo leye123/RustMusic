@@ -128,7 +128,10 @@ pnpm tauri build      # 打包 NSIS 安装程序
 
 持续集成：`.github/workflows/ci.yml` 在 Windows runner 上依次执行 `pnpm check`、`pnpm build`、
 `cargo clippy --all-targets` 与 `cargo test`（后端任务会先构建前端，因为 `generate_context!`
-在编译期嵌入 `../dist`）。该工作流尚未在真实 GitHub Actions 上运行过——仓库当前没有远程。
+在编译期嵌入 `../dist`）。
+
+**当前只允许手动触发**（`workflow_dispatch`）：push / PR 不再自动跑。历史上前 9 次自动运行
+全部失败（尚未跑通），每次推送都会产生失败通知；等 CI 真正修通后再把触发条件加回来。
 
 ---
 

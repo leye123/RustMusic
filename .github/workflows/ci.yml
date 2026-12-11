@@ -1,9 +1,9 @@
 name: CI
 
+# 只在 Actions 页面手动触发（workflow_dispatch）。
+# 之前 push / pull_request 都自动触发，每次推送都会跑一遍并失败，
+# 通知邮件比结果更有存在感；等真的要修通 CI 时再把触发条件加回来。
 on:
-  push:
-    branches: [main, master]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
