@@ -1546,3 +1546,52 @@ README 的安装说明改成不绑版本号（`RustMusic_<版本>_x64-setup.exe`
   但主窗口透明会影响整个渲染管线与系统阴影，收益不抵风险，所以没走。
 - Windows 11 的 DWM 分支本机无法验证（这台机器是 19045），只确认了 `DwmSetWindowAttribute` 被拒绝后能正确降级。
 
+---
+
+## 17. 修复：窗口四周那圈浅色边框（深色主题下的「白圈」）
+
+### 现象
+
+深色主题下窗口四周出现一圈浅色边，加上圆角之后更像「应用外面套了个白框」。
+
+### 定位：三次猜测都是错的
+
+| 猜测 | 做法 | 结果 |
+| --- | --- | --- |
+| 窗口类背景刷是白色 | `SetClassLongPtr(GCLP_HBRBACKGROUND)` 改成主题色、强制重绘 | 无效：句柄读回仍是 0，边缘像素不变 |
+| 残留 `WS_CAPTION` 样式位 | 清掉 `WS_BORDER`/`WS_DLGFRAME`（`STYLE` 0x14CF0000 → 0x140F0000） | 无效：客户区内缩还是 L9 T0 R9 B9 |
+| DWM 扩展边框（`shadow: true`） | `DwmExtendFrameIntoClientArea(0,0,0,0)` | 无效：外围阴影没了，浅色边照旧 |
+
+真相：`decorations: false` 只去掉标题栏，`WS_THICKFRAME` 留下的**非客户区边框**仍由系统绘制成浅灰色，宽 9px。
+量出来的客户区比窗口小 18×9 像素，正好是这条边框；圆角区域把窗口四角裁圆后，这条边框就沿圆弧露了出来。
+顺带排除的还有「描边是页面 CSS」和「滚动条」：`document.scrollWidth == clientWidth`，没有滚动条。
+
+### 修复
+
+子类化窗口过程（`SetWindowLongPtrW(GWLP_WNDPROC)`），在 `WM_NCCALCSIZE` 里把客户区直接定成整个窗口：
+
+- 常规：客户区 = 窗口矩形；
+- 最大化：客户区 = 显示器工作区（最大化时系统会把窗口向外撑出边框厚度，不校正内容会顶出屏幕）。
+
+边框因此不再被绘制，`WS_THICKFRAME` 保留。代价是系统不再自己划分缩放热区，
+所以在同一个窗口过程里补 `WM_NCHITTEST`：贴近四边 8 逻辑像素返回 `HTLEFT`/`HTTOP`/`HTTOPLEFT`…，
+最大化时一律 `HTCLIENT`。其余消息原样转给原窗口过程（`CallWindowProcW`）。
+
+### 验证（Windows 10 19045 / 125% DPI）
+
+| 项 | 方法 | 结果 |
+| --- | --- | --- |
+| 客户区铺满 | `GetWindowRect` 对比 `GetClientRect` | 1411×1145 对 1411×1145，内缩 L0 T0 R0 B0（修复前 L9 T0 R9 B9） |
+| 浅色边消失 | 截屏逐像素 | 深色主题下内容直达边界：(20,23,29) / (20,25,28) / (42,57,56) 一直到窗口边缘，边界之外才是桌面 (28,31,36) |
+| 圆角仍在 | `GetWindowRgn` + `PtInRegion` | `COMPLEXREGION`；四角 inside=False、中心 inside=True |
+| 边缘缩放 | `WM_NCHITTEST`（自绘命中） | `HTLEFT`/`HTRIGHT`/`HTTOP`/`HTBOTTOM`；最大化时全部 `HTCLIENT` |
+| 最大化 | 点最大化按钮 | 客户区 2560×1390 @0,0 = 工作区；窗口 2578×1408 @-9,-9（多出的 9px 在屏幕外）；区域清空恢复直角 |
+| 回归 | `cargo test --lib` | 259 passed |
+
+### 已知限制
+
+- 标题栏最上方 8 逻辑像素是缩放热区（Windows 标准行为），贴着窗口顶端点击关闭按钮最边缘的几个像素会变成拉伸窗口。
+- 窗口过程被替换：`WM_NCCALCSIZE` / `WM_NCHITTEST` 由我们处理，其余消息转给原过程；
+  如果以后换窗口实现（或 Tauri 改动窗口过程），这里需要跟着复核。
+
+
