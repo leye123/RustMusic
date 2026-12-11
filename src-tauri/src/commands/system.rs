@@ -22,6 +22,8 @@ pub struct AppSettings {
     pub resume_position: bool,
     /// 选中的输出设备 id（空串 = 系统默认）
     pub output_device: String,
+    /// ReplayGain 模式：off / track / album
+    pub replaygain_mode: String,
 }
 
 fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
@@ -34,6 +36,7 @@ fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
         watch_music_dirs: settings_repo::get_or(&conn, "watch_music_dirs", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         resume_position: settings_repo::get_or(&conn, "resume_position", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         output_device: settings_repo::get_or(&conn, "output_device", "").map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
+        replaygain_mode: settings_repo::get_or(&conn, "replaygain_mode", "off").map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
     })
 }
 
@@ -152,6 +155,28 @@ pub fn set_eq_settings(
 #[tauri::command]
 pub fn list_output_devices() -> Result<Vec<crate::audio::OutputDevice>, AppError> {
     crate::audio::AudioEngine::list_output_devices().map_err(|e| AppError::new("AUDIO", e))
+}
+
+/// 设置 ReplayGain 模式（off / track / album），对当前曲目立即生效
+#[tauri::command]
+pub fn set_replaygain_mode(
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<String, AppError> {
+    let parsed = crate::audio::replaygain::RgMode::from_key(&mode);
+    {
+        let conn = state
+            .db
+            .conn
+            .lock()
+            .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+        settings_repo::set(&conn, "replaygain_mode", parsed.as_key())
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    }
+    if let Some(engine) = &state.audio {
+        engine.set_replaygain_mode(parsed);
+    }
+    Ok(parsed.as_key().to_string())
 }
 
 /// 当前实际生效的输出设备（设备被拔掉时可能与保存值不同）

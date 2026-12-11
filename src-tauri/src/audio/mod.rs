@@ -1,4 +1,5 @@
 pub mod eq;
+pub mod replaygain;
 pub mod ring_buffer;
 pub mod decoder;
 pub mod queue;

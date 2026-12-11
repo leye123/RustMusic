@@ -15,6 +15,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use super::decoder::{DecodeOutcome, StreamDecoder};
 use super::eq::{EqProcessor, EqSettings, EqShared};
+use super::replaygain::{gain_for_file, RgMode};
 use super::queue::{PlayMode, PlayQueue};
 use super::resampler::Resampler;
 use super::ring_buffer::PcmRingBuffer;
@@ -77,6 +78,10 @@ struct PlayerStateInner {
     /// 当前播放源的真实文件路径（本地文件或已下载的云端缓存）。
     /// 供波形分析这类只读功能使用；不在音频回调里访问，所以加锁安全。
     current_path: std::sync::Mutex<Option<String>>,
+    /// ReplayGain 线性增益（1.0 = 不变）；音频回调一次乘法应用
+    rg_gain: AtomicU32,
+    /// ReplayGain 模式（0 关 / 1 单曲 / 2 专辑）
+    rg_mode: AtomicU32,
 }
 
 impl PlayerStateInner {
@@ -232,6 +237,8 @@ impl AudioEngine {
             src_bits: AtomicU32::new(0),
             level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
@@ -575,6 +582,19 @@ impl AudioEngine {
         }
     }
 
+    /// 设置 ReplayGain 模式；对当前正在播的曲目立刻生效
+    pub fn set_replaygain_mode(&self, mode: RgMode) {
+        self.state.rg_mode.store(mode.as_u32(), Ordering::Relaxed);
+        if let Some(path) = self.state.current_path.lock().ok().and_then(|g| g.clone()) {
+            apply_replaygain(&self.state, std::path::Path::new(&path));
+        }
+    }
+
+    /// 当前生效的 ReplayGain 模式
+    pub fn replaygain_mode(&self) -> RgMode {
+        RgMode::from_u32(self.state.rg_mode.load(Ordering::Relaxed))
+    }
+
     /// 枚举可用的输出设备（默认设备标记出来，排在最前）
     pub fn list_output_devices() -> Result<Vec<OutputDevice>, String> {
         let host = cpal::default_host();
@@ -658,6 +678,26 @@ impl Drop for AudioEngine {
     }
 }
 
+/// 按当前模式给这一首算归一化增益并写入状态。
+///
+/// 读标签是文件 IO，只在控制线程的换曲路径上做一次，绝不在音频回调里做。
+fn apply_replaygain(state: &PlayerStateInner, path: &std::path::Path) {
+    let mode = RgMode::from_u32(state.rg_mode.load(Ordering::Relaxed));
+    let gain = match mode {
+        RgMode::Off => 1.0,
+        _ => gain_for_file(path, mode).unwrap_or(1.0),
+    };
+    state.rg_gain.store(gain.to_bits(), Ordering::Relaxed);
+    if (gain - 1.0).abs() > 0.01 {
+        eprintln!(
+            "[audio] ReplayGain({:?}) {:.2} 倍：{}",
+            mode,
+            gain,
+            path.display()
+        );
+    }
+}
+
 /// 音量滑块值（0-100）→ 线性增益。
 ///
 /// 用平方曲线（音频锥形近似）：50 约等于 -12dB，听感上才像"一半"。
@@ -696,12 +736,14 @@ fn audio_callback_f32(
     eq.process(&mut data[..n], eq_shared);
 
     let muted = state.muted.load(Ordering::Relaxed);
+    // ReplayGain 是逐曲增益（默认 1.0），与音量一起做成一次乘法
+    let replay_gain = f32::from_bits(state.rg_gain.load(Ordering::Relaxed));
     let gain = if muted {
         0.0
     } else {
-        volume_gain(state.volume.load(Ordering::Relaxed))
+        volume_gain(state.volume.load(Ordering::Relaxed)) * replay_gain
     };
-    if gain < 1.0 {
+    if (gain - 1.0).abs() > f32::EPSILON {
         for s in data.iter_mut() {
             *s *= gain;
         }
@@ -1387,6 +1429,7 @@ fn open_current(
             if let Ok(mut g) = state.current_path.lock() {
                 *g = Some(path.clone());
             }
+            apply_replaygain(state, std::path::Path::new(&path));
             if let Ok(mut g) = meta.lock() {
                 g.0 = title;
                 g.1 = artist;
@@ -1453,6 +1496,8 @@ mod tests {
             src_bits: AtomicU32::new(0),
             level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
         });
         ring.push(&[0.5f32; 32]);
         let before = ring.consumed_samples();
@@ -1503,6 +1548,8 @@ mod tests {
             src_bits: AtomicU32::new(0),
             level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
         });
         ring.push(&[0.5f32; 32]);
         let mut out = vec![0.0f32; 16];
@@ -1535,6 +1582,8 @@ mod tests {
             src_bits: AtomicU32::new(0),
             level: AtomicU32::new(0.7f32.to_bits()),
             current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
         });
         ring.push(&[0.5f32; 32]);
         let mut out = vec![0.0f32; 16];
@@ -1564,6 +1613,8 @@ mod tests {
             src_bits: AtomicU32::new(0),
             level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
         };
         for m in [PlayMode::Sequential, PlayMode::ListLoop, PlayMode::SingleLoop, PlayMode::Shuffle] {
             s.set_mode(m);
@@ -1717,6 +1768,8 @@ mod tests {
             src_bits: AtomicU32::new(0),
             level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
@@ -1746,6 +1799,8 @@ mod tests {
             src_bits: AtomicU32::new(0),
             level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
@@ -1776,6 +1831,8 @@ mod tests {
             src_bits: AtomicU32::new(0),
             level: AtomicU32::new(0),
             current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let errors: Arc<std::sync::Mutex<Vec<String>>> =

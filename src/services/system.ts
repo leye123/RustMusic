@@ -12,6 +12,8 @@ export interface AppSettings {
   resumePosition: boolean;
   /** 选中的输出设备 id（空串 = 系统默认） */
   outputDevice: string;
+  /** ReplayGain 模式：off / track / album */
+  replaygainMode: string;
 }
 
 export interface OutputDevice {
@@ -66,6 +68,10 @@ export const systemApi = {
   /** 可用的音频输出设备（默认设备排在最前） */
   async listOutputDevices(): Promise<OutputDevice[]> {
     return invoke('list_output_devices');
+  },
+  /** 设置 ReplayGain 模式，返回规整后的值 */
+  async setReplaygainMode(mode: string): Promise<string> {
+    return invoke('set_replaygain_mode', { mode });
   },
   /** 当前实际生效的输出设备 */
   async getOutputDevice(): Promise<OutputDevice> {

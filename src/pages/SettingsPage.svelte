@@ -26,6 +26,17 @@
     }
   }
 
+  async function changeReplaygain(mode: string) {
+    if (!settings) return;
+    try {
+      const actual = await systemApi.setReplaygainMode(mode);
+      settings.replaygainMode = actual;
+      flashSaved();
+    } catch (e) {
+      deviceError = String(e);
+    }
+  }
+
   async function changeDevice(id: string) {
     deviceError = null;
     try {
@@ -490,6 +501,20 @@
           <option value={device.id}>{device.name}{device.isDefault ? '（默认）' : ''}</option>
         {/each}
       </select>
+    </div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">响度归一化（ReplayGain）</p>
+        <p class="muted">
+          按标签里的 ReplayGain 增益统一不同专辑的响度，并对峰值做限制避免削波。
+          只有带 ReplayGain 标签的文件会受影响；切换立即对当前曲生效。
+        </p>
+      </div>
+      <div class="options inline">
+        <button class="option" class:active={settings?.replaygainMode === 'off'} onclick={() => changeReplaygain('off')}>关闭</button>
+        <button class="option" class:active={settings?.replaygainMode === 'track'} onclick={() => changeReplaygain('track')}>单曲</button>
+        <button class="option" class:active={settings?.replaygainMode === 'album'} onclick={() => changeReplaygain('album')}>专辑</button>
+      </div>
     </div>
     {#if deviceError}<p class="err">{deviceError}</p>{/if}
   </section>

@@ -137,6 +137,14 @@ pub fn run() {
                 // 避免"播放整个队列"时把尚未听过的歌瞬间写进最近播放。
                 let recorded_id: Arc<std::sync::Mutex<Option<i64>>> =
                     Arc::new(std::sync::Mutex::new(None));
+                // 云端预取：切歌时把队列里紧随其后的云端曲目提前解析+缓存
+                let prefetch_db = state.db.clone();
+                let prefetch_auth = state.providers.kugou_community_auth().clone();
+                let prefetch_dir =
+                    crate::providers::kugou::playback::audio_cache_dir(&state.data_dir);
+                let prefetch_seen: Arc<std::sync::Mutex<Option<i64>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+
                 // (song_id, 最新位置, 上次落库时间)：续播用的进度，5 秒节流
                 let saved_pos: Arc<std::sync::Mutex<(Option<i64>, u64, std::time::Instant)>> =
                     Arc::new(std::sync::Mutex::new((None, 0, std::time::Instant::now())));
@@ -189,6 +197,57 @@ pub fn run() {
                                 *last_id = Some(id);
                                 *last_pos = ps.position_ms;
                                 *last_at = std::time::Instant::now();
+                            }
+                        }
+                    }
+
+                    // ---- 云端预取下一首 ----
+                    // 下一首是云端歌时，切歌现场解析要 1 秒多，期间环形缓冲会被放干。
+                    // 这里在当前曲一开始播时就把它缓存好，切过去直接命中缓存。
+                    if let Some(id) = ps.current_song_id {
+                        let changed = prefetch_seen
+                            .lock()
+                            .map(|mut seen| {
+                                if *seen == Some(id) {
+                                    false
+                                } else {
+                                    *seen = Some(id);
+                                    true
+                                }
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            let next = state_queue.lock().ok().and_then(|q| {
+                                let idx = q.iter().position(|s| s.id == id)?;
+                                q.get(idx + 1)
+                                    .filter(|s| {
+                                        s.source_type == crate::domain::song::SourceType::Remote
+                                    })
+                                    .cloned()
+                            });
+                            if let Some(remote_id) = next.and_then(|s| s.remote_id) {
+                                let auth = prefetch_auth.clone();
+                                let db = prefetch_db.clone();
+                                let dir = prefetch_dir.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let started = std::time::Instant::now();
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_secs(25),
+                                        crate::providers::kugou::playback::ensure_cached_audio_async(
+                                            &auth, &db, &dir, &remote_id,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => eprintln!(
+                                            "[prefetch] 下一首已就绪（{:.1}s）：{}",
+                                            started.elapsed().as_secs_f32(),
+                                            remote_id
+                                        ),
+                                        Ok(Err(e)) => eprintln!("[prefetch] 跳过：{}", e),
+                                        Err(_) => eprintln!("[prefetch] 超时，放弃"),
+                                    }
+                                });
                             }
                         }
                     }
@@ -259,6 +318,15 @@ pub fn run() {
                         .and_then(|v| serde_json::from_str::<crate::audio::eq::EqSettings>(&v).ok())
                         .unwrap_or_default();
                     engine.set_eq(stored);
+                    // ReplayGain 模式同样要在第一首之前生效
+                    let rg_mode = s
+                        .db
+                        .conn
+                        .lock()
+                        .ok()
+                        .and_then(|conn| settings_repo::get_or(&conn, "replaygain_mode", "off").ok())
+                        .unwrap_or_else(|| "off".to_string());
+                    engine.set_replaygain_mode(crate::audio::replaygain::RgMode::from_key(&rg_mode));
                 }
             }
 
@@ -416,6 +484,7 @@ pub fn run() {
             system_commands::show_main_window,
             system_commands::list_output_devices,
             system_commands::get_output_device,
+            system_commands::set_replaygain_mode,
             system_commands::set_output_device,
             system_commands::get_eq_meta,
             system_commands::get_eq_settings,
