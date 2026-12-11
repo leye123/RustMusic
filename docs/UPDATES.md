@@ -1438,3 +1438,64 @@ src/
 - 深色 / 浅色双主题截图对比（首页、本地音乐、设置页）；
 - `svelte-check` 0 错 0 警；未新增依赖，**没有引入 `filter` / `backdrop-filter`**（继续守住 GPU 与内存预算）；
 - 只改样式与一处层叠上下文，不动任何业务逻辑。
+
+---
+
+## 15. 自绘标题栏：去掉原生窗口装饰（基线 0.6.3 之后）
+
+### 动机
+
+原生 Windows 标题栏（系统白底、系统字体、和内容零关联）与第 14 节建立的「发丝线 + 层级」语言不搭；
+把品牌区从侧边栏搬到顶部，还能把一整行纵向空间还给内容。
+
+### 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `src-tauri/tauri.conf.json` | 主窗口 `decorations: false` + `shadow: true`：去掉原生标题栏，保留系统投影与缩放边框 |
+| `src/components/layout/TitleBar.svelte`（新） | 38px 高、`data-tauri-drag-region` 拖拽；左侧 accent 方块 logo + RustMusic；右侧 46px 宽三枚按钮（最小化 / 最大化↔还原 / 关闭），关闭 hover `#e5484d` |
+| `src/app.css` | 新增 `--titlebar-h: 38px` |
+| `src/App.svelte` | `.app-body` 之前渲染 `<TitleBar />` |
+| `src/components/layout/Sidebar.svelte` | 删除侧边栏品牌块与其样式、折叠态引用、未使用的 `Music2` 导入；导航上边距改 12px |
+| `src-tauri/capabilities/default.json` | 补 6 条窗口权限（下节） |
+
+### 踩到的坑：权限没配，自绘标题栏等于把窗口焊死
+
+组件写完、`svelte-check` 与构建都过、界面看着也对——但**三枚按钮全都没反应，窗口根本拖不动**。
+问题不在组件，在 Tauri v2 的 ACL：`core:default` 里的 `core:window:default` 只开放只读接口
+（`is_maximized`、`inner_size`、`theme` 等，外加一个 `internal-toggle-maximize`），
+`minimize`、`toggle_maximize`、`close`、`start_dragging` 一律拒绝。
+
+在页面里逐条打 IPC 才让问题现形：
+
+| 命令 | 补权限前 |
+| --- | --- |
+| `is_maximized` | `ok` |
+| `toggle_maximize` `maximize` `minimize` `close` `start_dragging` | `ERR: Command plugin:window / … not allowed by ACL` |
+
+`data-tauri-drag-region` 走的正是 `start_dragging`，所以拖拽**从添加起就没生效过**；
+原生标题栏一关，窗口既不能移动也不能最大化，而**界面上没有任何报错**（前端 `void` 吞掉了 Promise 拒绝）。
+补的权限：`allow-start-dragging`、`allow-minimize`、`allow-toggle-maximize`、`allow-maximize`、
+`allow-unmaximize`、`allow-close`；同时给三处窗口操作补了 `catch` 日志，同类问题下次会直接打在控制台。
+
+### 验证
+
+本机无法真实拖动鼠标，改用 Win32 状态 + CDP 合成点击逐项验证：
+
+| 项 | 方法 | 结果 |
+| --- | --- | --- |
+| 原生标题栏已消失 | 对比 `GetWindowRect` 与 `GetClientRect` | 窗口 1129×916、客户区 1114×908：只差缩放边框的 15×8，没有 38px 的标题栏高度 |
+| 边缘可缩放 | `SendMessage(WM_NCHITTEST)` 打四周与左上角 | `HTLEFT`、`HTRIGHT`、`HTTOP`、`HTBOTTOM`、`HTTOPLEFT`，中心 `HTCLIENT`；`WS_THICKFRAME` 仍在 |
+| 最大化 / 还原 | 点第 2 枚按钮 | `IsZoomed` false→true→false，尺寸 1129×916 ↔ 2062×1126，图标 最大化↔向下还原 同步 |
+| 双击标题栏 | 双击品牌区（不是按钮） | 同样往返，按钮变体随 `onResized` 同步 |
+| 最小化 | 点第 1 枚按钮 | `IsIconic` true；`ShowWindow(SW_RESTORE)` 能回来 |
+| 关闭到托盘 | 点第 3 枚按钮 | `IsWindowVisible` false、进程存活（`CloseRequested` → `prevent_close` + `hide`） |
+| 拖拽 | 页面内直接 invoke `start_dragging`（带 2.5s 竞速保护） | `drag-ok`：不再被 ACL 拒绝，也没有卡住窗口 |
+| 回归 | `cargo test` / `svelte-check` | 257 passed、0 错 0 警 |
+
+### 已知限制
+
+- **真实鼠标拖拽与系统阴影（`shadow: true`）未在本机验证**：CDP 合成鼠标事件不会进入系统移动循环，
+  托盘图标也无法被 UIA 抓取；需要手动拖一次标题栏、看一次窗口边缘确认。
+- 没有原生非客户区按钮，Windows 11「悬停最大化按钮弹出分屏布局」不会出现；
+  拖到屏幕边缘的 Aero Snap 由系统移动循环负责，仍然有效。

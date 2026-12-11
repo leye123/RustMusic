@@ -80,6 +80,7 @@
   /* 结构尺寸 */
   --sidebar-w: 210px;
   --topbar-h: 68px;
+  --titlebar-h: 38px;
   --player-h: 92px;
 
   /* 迷你播放器底色（浮在任务栏上，需要最稳的读数） */

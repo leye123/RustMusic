@@ -4,6 +4,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { X, Info } from '@lucide/svelte';
 
+  import TitleBar from './components/layout/TitleBar.svelte';
   import Sidebar from './components/layout/Sidebar.svelte';
   import TopBar from './components/layout/TopBar.svelte';
   import PlayerBar from './components/PlayerBar.svelte';
@@ -166,6 +167,7 @@
 </script>
 
 <div class="app">
+  <TitleBar />
   <div class="app-body">
     <Sidebar
       current={currentPage}

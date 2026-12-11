@@ -2,7 +2,7 @@
   import type { Component } from 'svelte';
   import {
     House, Library, History, Clock3, Heart, ListMusic, Cloud, Settings as SettingsIcon,
-    Music2, ChevronLeft, ChevronRight,
+    ChevronLeft, ChevronRight,
   } from '@lucide/svelte';
 
   interface NavItem {
@@ -55,14 +55,6 @@
 </script>
 
 <aside class="sidebar" class:collapsed>
-  <div class="brand">
-    <div class="logo"><Music2 size={17} strokeWidth={2.1} /></div>
-    <div class="brand-text">
-      <span class="brand-name">RustMusic</span>
-      <span class="brand-sub">本地优先</span>
-    </div>
-  </div>
-
   <nav class="nav">
     {#each groups as group (group.title)}
       <div class="nav-group">
@@ -130,7 +122,6 @@
   .sidebar.collapsed .nav-item :global(svg) {
     transition: transform var(--t-fast) var(--ease);
   }
-  .sidebar.collapsed .brand-text,
   .sidebar.collapsed .nav-label,
   .sidebar.collapsed .foot-text,
   .sidebar.collapsed .foot-dot,
@@ -138,7 +129,6 @@
     display: none;
   }
 
-  .sidebar.collapsed .brand,
   .sidebar.collapsed .nav-item,
   .sidebar.collapsed .foot {
     justify-content: center;
@@ -167,46 +157,11 @@
     margin-left: 0;
   }
 
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    height: var(--topbar-h);
-    padding: 0 8px;
-    flex-shrink: 0;
-  }
-  .logo {
-    display: grid;
-    place-items: center;
-    width: 32px;
-    height: 32px;
-    border-radius: var(--r-md);
-    background: var(--accent);
-    color: var(--accent-contrast);
-    flex-shrink: 0;
-  }
-  .brand-text {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-  .brand-name {
-    font-size: 15px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
-    line-height: 1.2;
-  }
-  .brand-sub {
-    font-size: 10.5px;
-    color: var(--text-faint);
-    letter-spacing: 0.02em;
-  }
-
   .nav {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 6px 0 12px;
+    padding: 12px 0 12px;
   }
   .nav-group + .nav-group {
     margin-top: 16px;
