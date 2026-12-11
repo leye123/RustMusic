@@ -189,7 +189,7 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    border-left: 1px solid var(--border-soft);
+    border-left: 1px solid var(--divider);
     background: var(--panel);
     animation: sq-in 220ms var(--ease);
   }
@@ -290,7 +290,7 @@
     align-items: center;
     gap: 8px;
     padding: 10px 16px;
-    border-top: 1px solid var(--border-soft);
+    border-top: 1px solid var(--divider);
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.08em;

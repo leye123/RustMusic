@@ -289,6 +289,10 @@
   .app-ambience:not(.has-album) {
     opacity: 0.22;
   }
+  /* 浅色主题：整页氛围只是"脏灰"，压到几乎看不出，保持白底通透 */
+  :global([data-theme='light']) .app-ambience {
+    opacity: 0.16;
+  }
   /* 顶栏与滚动区必须压在背景之上 */
   .main > :global(.topbar),
   .page-scroll {

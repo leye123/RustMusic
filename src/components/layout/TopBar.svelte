@@ -98,7 +98,7 @@
     align-items: center;
     gap: 16px;
     padding: 0 24px;
-    border-bottom: 1px solid var(--border-soft);
+    border-bottom: 1px solid var(--divider);
   }
   .title-wrap {
     min-width: 0;

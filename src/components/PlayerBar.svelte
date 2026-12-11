@@ -742,7 +742,8 @@
     gap: 20px;
     padding: 0 22px;
     background: var(--sidebar);
-    border-top: 1px solid var(--border);
+    border-top: 1px solid var(--divider);
+    box-shadow: 0 -22px 44px -40px rgba(0, 0, 0, 0.9);
     /* 建立层叠上下文：向上展开的音量浮层/队列弹窗要压住内容区 */
     z-index: 30;
     /*
@@ -751,7 +752,16 @@
      * 氛围层用 inset:0 定位，本来就不会溢出，不需要裁剪兜底。
      */
   }
-  /* 氛围层压在内容下面，内容用 z-index 抬起 */
+  /* 氛围层是背景色块：内容必须显式抬起，否则绝对定位层会盖在文字上面，
+     浅色主题下深色氛围 + 深色文字会直接糊成一片 */
+  .player-bar > :not(.ambience):not(.ambience-bar) {
+    position: relative;
+    z-index: 1;
+  }
+  /* 浅色主题下氛围只留一点点，保证深色文字的对比度 */
+  :global([data-theme='light']) .ambience {
+    opacity: 0.14;
+  }
   .ambience {
     position: absolute;
     inset: 0;

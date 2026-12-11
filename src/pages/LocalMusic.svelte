@@ -695,7 +695,7 @@
   }
   .modal {
     width: min(440px, calc(100vw - 40px)); padding: 18px 20px;
-    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--r-lg); box-shadow: var(--edge-highlight), var(--card-shadow);
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.3);
   }
   .modal h3 { margin: 0 0 10px; font-size: 14px; color: var(--text); }
@@ -733,7 +733,7 @@
   .artist-list { display: flex; flex-direction: column; }
   .artist-row {
     display: flex; align-items: center; gap: 12px; padding: 9px 6px;
-    border: none; border-bottom: 1px solid var(--border); background: transparent;
+    border: none; border-bottom: 1px solid var(--divider); background: transparent;
     text-align: left; cursor: pointer; color: var(--text);
   }
   .artist-row:last-child { border-bottom: none; }
@@ -768,7 +768,7 @@
   .select-actions .muted { color: var(--text-muted); }
   .add-row input, .search-box input {
     flex: 1; min-width: 200px; padding: 8px 12px; font-size: 13px;
-    border: 1px solid var(--border); border-radius: 8px;
+    border: 1px solid var(--border-soft); border-radius: 10px;
     background: var(--bg); color: var(--text); outline: none;
   }
   .add-row input:focus, .search-box input:focus { border-color: var(--accent); }

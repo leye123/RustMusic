@@ -668,27 +668,28 @@
   .head h3 { margin: 0; font-size: 15px; }
   .options { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
   .options.inline { margin-top: 0; }
-  .option { padding: 7px 14px; font-size: 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; }
-  .option.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
-  .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--border); }
+  .option { padding: 7px 14px; font-size: 13px; border-radius: 10px; border: 1px solid transparent; background: var(--panel-hover); color: var(--text-muted); cursor: pointer; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease); }
+  .option:hover { background: var(--selected); color: var(--text); }
+  .option.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+  .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--divider); }
   .row-title { margin: 0 0 4px; font-size: 13px; font-weight: 500; }
   .value { font-size: 12px; color: var(--text-muted); }
-  .shortcut-list { margin-top: 14px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-  .shortcut-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .shortcut-list { margin-top: 14px; border: 1px solid var(--border-soft); border-radius: var(--r-md); overflow: hidden; }
+  .shortcut-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--divider); font-size: 13px; }
   .shortcut-row:last-child { border-bottom: none; }
-  kbd { padding: 3px 8px; border-radius: 6px; background: var(--panel-hover); border: 1px solid var(--border); font-size: 11px; font-family: inherit; color: var(--text-muted); }
+  kbd { padding: 3px 8px; border-radius: 8px; background: var(--panel-hover); border: 1px solid var(--border-soft); font-size: 11px; font-family: inherit; color: var(--text-muted); }
   .badge { padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; }
-  .path-box { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+  .path-box { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: var(--r-md); background: var(--bg); }
   .path-label { display: block; font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
   .path { font-size: 12px; word-break: break-all; }
   .usage { display: flex; gap: 16px; margin-top: 10px; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
   .usage strong { color: var(--text); }
   .migrate-row { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
-  .path-input { flex: 1; min-width: 220px; padding: 8px 12px; font-size: 13px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); outline: none; }
+  .path-input { flex: 1; min-width: 220px; padding: 8px 12px; font-size: 13px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg); color: var(--text); outline: none; }
   .path-input:focus { border-color: var(--accent); }
   .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
-  .cache-list { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-  .cache-row { display: grid; grid-template-columns: 1fr auto 64px; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 12px; }
+  .cache-list { margin-top: 12px; border: 1px solid var(--border-soft); border-radius: var(--r-md); overflow: hidden; }
+  .cache-row { display: grid; grid-template-columns: 1fr auto 64px; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--divider); font-size: 12px; }
   .cache-row:last-child { border-bottom: none; }
   .cache-name { color: var(--text); }
   .cache-size { color: var(--text-muted); font-variant-numeric: tabular-nums; }

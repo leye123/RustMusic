@@ -203,6 +203,7 @@
     border: 1px solid var(--border-soft);
     border-radius: var(--r-xl);
     background: linear-gradient(180deg, var(--panel-2) 0%, var(--panel) 100%);
+    box-shadow: var(--edge-highlight), var(--card-shadow);
     color: var(--text);
     text-align: left;
     cursor: pointer;
@@ -211,8 +212,8 @@
   }
   .quick-card:hover {
     transform: translateY(-2px);
-    border-color: var(--accent);
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.16);
+    border-color: var(--border);
+    box-shadow: var(--edge-highlight), var(--card-shadow-hover);
   }
   .quick-icon {
     display: grid;
@@ -252,7 +253,11 @@
     padding: var(--sp-5) var(--sp-6);
     border-radius: var(--r-xl);
     border: 1px solid var(--border-soft);
-    background: linear-gradient(135deg, var(--accent-soft), transparent 72%);
+    /* 两层：左下角一团 accent 光晕 + 顶到底的冷色渐变，比单色描边更有层次 */
+    background:
+      radial-gradient(120% 140% at 8% 0%, var(--accent-soft) 0%, transparent 62%),
+      linear-gradient(180deg, var(--panel-2) 0%, var(--panel) 100%);
+    box-shadow: var(--edge-highlight), var(--card-shadow);
   }
   .hero-title {
     margin: 0;
@@ -273,6 +278,7 @@
     border-radius: var(--r-lg);
     border: 1px solid var(--border-soft);
     background: var(--panel);
+    box-shadow: var(--edge-highlight), var(--card-shadow);
     overflow: hidden;
   }
   .compact-row {
@@ -282,7 +288,7 @@
     gap: var(--sp-3);
     padding: var(--sp-2) var(--sp-3);
     border: none;
-    border-bottom: 1px solid var(--border-soft);
+    border-bottom: 1px solid var(--divider);
     background: transparent;
     color: var(--text);
     font-size: var(--fs-body);

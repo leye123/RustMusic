@@ -104,7 +104,7 @@
     display: flex;
     flex-direction: column;
     background: var(--sidebar);
-    border-right: 1px solid var(--border-soft);
+    border-right: 1px solid var(--divider);
     padding: 0 10px;
     transition: width var(--t-base) var(--ease);
   }
