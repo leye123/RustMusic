@@ -1,6 +1,6 @@
 [package]
 name = "rustmusic"
-version = "0.6.9"
+version = "0.7.0"
 description = "RustMusic - 轻量级桌面音乐播放器"
 authors = ["RustMusic"]
 edition = "2021"
@@ -18,6 +18,9 @@ tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 tauri-plugin-global-shortcut = "2.4.1"
 # 单实例：第二个实例把启动广播交给已运行进程后退出（官方插件，跨平台）
 tauri-plugin-single-instance = "2"
+# 在线更新：官方 updater 插件 + Minisign 非对称验签
+tauri-plugin-updater = "2"
+url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

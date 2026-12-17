@@ -11,6 +11,7 @@ pub mod mini;
 pub mod lifecycle;
 pub mod state_sync;
 pub mod tray;
+pub mod updater;
 pub mod window;
 
 #[cfg(windows)]

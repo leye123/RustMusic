@@ -1,11 +1,60 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2 } from '@lucide/svelte';
+  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2, Download, RefreshCw, ShieldCheck, Zap, RotateCw } from '@lucide/svelte';
+  import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
   import { libraryApi } from '../services/library';
   import { visualStore, QUALITY_LABEL, type VisualQuality } from '../stores/visual.svelte';
+  import { updaterStore } from '../stores/updater.svelte';
+  import type { UpdateRouteMode } from '../services/updater';
+
+  let appVersion = $state('');
+  let mirrorInput = $state('');
+  let mirrorErr = $state<string | null>(null);
+
+  const routeModeOptions: { value: UpdateRouteMode; label: string; desc: string }[] = [
+    { value: 'auto', label: '智能测速择优', desc: '并发测试国内代理与 GitHub 直连，按速率和稳定性自动选最优路线' },
+    { value: 'proxy', label: '国内代理优先', desc: '优先使用国内加速节点，全部不可用时回退 GitHub 直连' },
+    { value: 'direct', label: 'GitHub 直连', desc: '优先直连 GitHub 官方源，不可用时回退国内代理' },
+  ];
+
+  async function toggleAutoUpdate(on: boolean) {
+    mirrorErr = null;
+    try {
+      await updaterStore.updateSettings({ autoCheck: on });
+      flashSaved();
+    } catch (e) {
+      mirrorErr = String(e);
+    }
+  }
+
+  async function chooseRouteMode(mode: UpdateRouteMode) {
+    mirrorErr = null;
+    try {
+      await updaterStore.updateSettings({ routeMode: mode });
+      flashSaved();
+      void updaterStore.probe(true);
+    } catch (e) {
+      mirrorErr = String(e);
+    }
+  }
+
+  async function saveCustomMirror(raw = mirrorInput) {
+    mirrorErr = null;
+    try {
+      const savedSet = await updaterStore.updateSettings({ customMirror: raw });
+      mirrorInput = savedSet.customMirror;
+      flashSaved();
+      void updaterStore.probe(true);
+    } catch (e) {
+      mirrorErr = String(e);
+    }
+  }
+
+  const routeKindLabel = (kind: string) =>
+    kind === 'direct' ? '官方直连' : kind === 'custom' ? '自定义' : '国内代理';
 
   let settings = $state<AppSettings | null>(null);
   let error = $state<string | null>(null);
@@ -381,6 +430,20 @@
 
   onMount(() => {
     currentStyle = localStorage.getItem('rustmusic-style') || 'obsidian';
+    mirrorInput = updaterStore.settings.customMirror;
+    invoke<{ version: string }>('get_app_info')
+      .then((info) => { appVersion = info.version; })
+      .catch(() => {});
+    if (!updaterStore.loaded) {
+      import('../services/updater')
+        .then(({ updaterApi }) => updaterApi.getSettings())
+        .then((s) => {
+          updaterStore.settings = s;
+          updaterStore.loaded = true;
+          mirrorInput = s.customMirror;
+        })
+        .catch(() => {});
+    }
     void load();
     void loadStorage();
   });
@@ -471,6 +534,158 @@
             onclick={() => { visualStore.setQuality(q); flashSaved(); }}
           >{QUALITY_LABEL[q]}</button>
         {/each}
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <span class="head-ico tone-indigo"><Download size={16} /></span>
+      <h3>在线更新与加速线路</h3>
+      {#if appVersion}<span class="badge t-num">v{appVersion}</span>{/if}
+    </div>
+    <p class="muted">
+      基于 GitHub Releases 与内置多国内代理节点，自动并发测速并综合延迟与抖动择优；所有更新包均强制通过 Ed25519（Minisign）数字签名校验。
+    </p>
+
+    <div class="update-hero">
+      <div class="update-summary">
+        <p class="row-title">
+          {#if updaterStore.readyToInstall && updaterStore.checkResult?.version}
+            新版本 v{updaterStore.checkResult.version} 已下载并验签完成
+          {:else if updaterStore.hasAvailableUpdate && updaterStore.checkResult?.version}
+            发现新版本 v{updaterStore.checkResult.version}
+          {:else}
+            当前版本 {appVersion ? `v${appVersion}` : '读取中…'}
+          {/if}
+        </p>
+        <p class="muted">
+          {#if updaterStore.statusNote}
+            {updaterStore.statusNote}
+          {:else if updaterStore.probeReport}
+            当前优选：{updaterStore.probeReport.selectedLabel}
+          {:else}
+            点击右侧「检查更新」自动测速并检测最新版本。
+          {/if}
+        </p>
+      </div>
+      <div class="update-actions">
+        {#if updaterStore.readyToInstall}
+          <button class="btn primary" onclick={() => updaterStore.install()} disabled={updaterStore.installing}>
+            {#if updaterStore.installing}<Loader2 size={14} class="rm-spin" />{:else}<RotateCw size={14} />{/if}
+            立即重启并安装
+          </button>
+        {:else if updaterStore.hasAvailableUpdate}
+          <button class="btn primary" onclick={() => updaterStore.openModal()}>
+            <Download size={14} /> 查看并更新
+          </button>
+        {/if}
+        <button
+          class="btn"
+          onclick={() => updaterStore.check({ forceProbe: true, openModalIfFound: true })}
+          disabled={updaterStore.checking || updaterStore.downloading}
+        >
+          {#if updaterStore.checking}<Loader2 size={14} class="rm-spin" />{:else}<RefreshCw size={14} />{/if}
+          {updaterStore.checking ? '检查中…' : '检查更新'}
+        </button>
+      </div>
+    </div>
+
+    {#if updaterStore.error}
+      <div class="msg err">{updaterStore.error}</div>
+    {/if}
+
+    <div class="setting-row">
+      <div>
+        <p class="row-title">启动时自动静默检查</p>
+        <p class="muted">打开软件数秒后在后台检查更新，网络异常时静默不打扰。</p>
+      </div>
+      <div class="options inline">
+        <button class="option" class:active={updaterStore.settings.autoCheck} onclick={() => toggleAutoUpdate(true)}>开启</button>
+        <button class="option" class:active={!updaterStore.settings.autoCheck} onclick={() => toggleAutoUpdate(false)}>关闭</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <p class="row-title">分发线路选择策略</p>
+        <p class="muted">智能模式下会对比国内代理与 GitHub 直连的双轮连接速率和抖动，自动选最稳最快的一路。</p>
+      </div>
+      <div class="options inline">
+        {#each routeModeOptions as opt (opt.value)}
+          <button
+            class="option"
+            class:active={updaterStore.settings.routeMode === opt.value}
+            onclick={() => chooseRouteMode(opt.value)}
+            title={opt.desc}
+          >{opt.label}</button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="mirror-row">
+      <input
+        class="field path-input"
+        type="text"
+        placeholder="可选：自定义 HTTPS 镜像前缀，例如 https://your-proxy.example.com/"
+        bind:value={mirrorInput}
+        onkeydown={(e) => e.key === 'Enter' && saveCustomMirror()}
+      />
+      <button class="btn" onclick={() => saveCustomMirror()} disabled={updaterStore.probing}>保存镜像</button>
+      {#if updaterStore.settings.customMirror}
+        <button class="btn" onclick={() => saveCustomMirror('')} disabled={updaterStore.probing}>清除</button>
+      {/if}
+    </div>
+    {#if mirrorErr}<div class="msg err">{mirrorErr}</div>{/if}
+
+    <div class="probe-panel">
+      <div class="probe-head">
+        <span class="probe-title">
+          <Zap size={13} />
+          线路速率与稳定性探测
+          {#if updaterStore.probeReport}
+            <span class="probe-winner">优选：{updaterStore.probeReport.selectedLabel}</span>
+          {/if}
+        </span>
+        <button class="link-btn" onclick={() => updaterStore.probe(true)} disabled={updaterStore.probing}>
+          {#if updaterStore.probing}<Loader2 size={12} class="rm-spin" /> 测速中…{:else}重新测速{/if}
+        </button>
+      </div>
+
+      {#if updaterStore.probeReport && updaterStore.probeReport.routes.length > 0}
+        <div class="probe-list">
+          {#each updaterStore.probeReport.routes as r (r.id)}
+            <div class="probe-row" class:winner={r.id === updaterStore.probeReport.selectedId && r.reachable}>
+              <div class="probe-main">
+                <span class="probe-name">{r.label}</span>
+                <span class="probe-kind">{routeKindLabel(r.kind)}</span>
+                {#if r.id === updaterStore.probeReport.selectedId && r.reachable}
+                  <span class="probe-star">当前首选</span>
+                {/if}
+              </div>
+              <div class="probe-metrics t-num">
+                {#if r.reachable && r.avgMs !== null}
+                  <span class="metric-ms" class:fast={r.avgMs < 500}>{r.avgMs} ms</span>
+                  {#if r.jitterMs !== null}
+                    <span class="metric-muted">抖动 ±{r.jitterMs}ms</span>
+                  {/if}
+                  <span class="metric-stab" class:high={r.stability >= 80} class:low={r.stability < 60}>
+                    稳定 {r.stability}%
+                  </span>
+                {:else}
+                  <span class="metric-err">{r.error || '不可达'}</span>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      {:else}
+        <p class="probe-empty">尚未测速；点击「重新测速」或「检查更新」即可对比国内代理与 GitHub 直连的实际速率与稳定性。</p>
+      {/if}
+
+      <div class="probe-foot">
+        <ShieldCheck size={12} />
+        <span>所有线路下载的安装包均强制执行 Ed25519（Minisign）公钥签名校验，任一节点异常自动回退。</span>
       </div>
     </div>
   </section>
@@ -1337,6 +1552,161 @@
     -webkit-appearance: none;
     width: 15px;
     height: 15px;
+  }
+
+  /* 在线更新与测速面板 */
+  .update-hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    margin: 4px 0 8px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-soft);
+    background: var(--bg);
+  }
+  .update-summary {
+    min-width: 0;
+    flex: 1;
+  }
+  .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .mirror-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .probe-panel {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-soft);
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .probe-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .probe-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .probe-winner {
+    font-size: 11px;
+    font-weight: 550;
+    padding: 2px 8px;
+    border-radius: var(--r-full);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .probe-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .probe-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border-soft);
+    background: var(--panel);
+    font-size: 12px;
+  }
+  .probe-row.winner {
+    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent-soft) 45%, var(--panel));
+  }
+  .probe-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .probe-name {
+    font-weight: 600;
+  }
+  .probe-kind {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: var(--r-full);
+    background: var(--panel-hover);
+    color: var(--text-muted);
+  }
+  .probe-star {
+    font-size: 10.5px;
+    font-weight: 650;
+    padding: 1px 7px;
+    border-radius: var(--r-full);
+    background: var(--accent);
+    color: var(--accent-contrast);
+  }
+  .probe-metrics {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11.5px;
+  }
+  .metric-ms {
+    font-weight: 650;
+    color: var(--text);
+  }
+  .metric-ms.fast {
+    color: var(--success-text);
+  }
+  .metric-muted {
+    color: var(--text-faint);
+  }
+  .metric-stab {
+    padding: 1px 7px;
+    border-radius: var(--r-full);
+    background: var(--panel-hover);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .metric-stab.high {
+    background: var(--success-soft);
+    color: var(--success-text);
+  }
+  .metric-stab.low {
+    background: var(--warning-soft);
+    color: var(--warning-text);
+  }
+  .metric-err {
+    color: var(--danger-text);
+    font-size: 11.5px;
+  }
+  .probe-empty {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .probe-foot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-faint);
   }
   @media (max-width: 640px) {
     .eq-bands {

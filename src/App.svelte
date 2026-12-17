@@ -9,12 +9,14 @@
   import TopBar from './components/layout/TopBar.svelte';
   import PlayerBar from './components/PlayerBar.svelte';
   import SideQueue from './components/SideQueue.svelte';
+  import UpdateModal from './components/UpdateModal.svelte';
   import Home from './pages/Home.svelte';
 
   import { playerApi } from './services/player';
   import { playerStore } from './stores/player.svelte';
   import { noticeStore } from './stores/notice.svelte';
   import { visualStore } from './stores/visual.svelte';
+  import { updaterStore } from './stores/updater.svelte';
 
   type NavId =
     | 'home'
@@ -152,6 +154,7 @@
     let unlistenPlayer: (() => void) | null = null;
     let unlistenPlayerError: (() => void) | null = null;
     let unlistenNav: (() => void) | null = null;
+    const stopUpdater = updaterStore.init();
 
     const saved = localStorage.getItem('rustmusic-theme');
     if (saved === 'light' || saved === 'dark') {
@@ -213,6 +216,7 @@
 
     return () => {
       disposed = true;
+      stopUpdater();
       unlistenPlayer?.();
       unlistenPlayerError?.();
       unlistenNav?.();
@@ -230,6 +234,9 @@
       version={appInfo?.version ?? ''}
       collapsed={sidebarCollapsed}
       ontoggle={toggleSidebar}
+      updateVersion={updaterStore.hasAvailableUpdate ? (updaterStore.checkResult?.version ?? null) : null}
+      updateReady={updaterStore.readyToInstall}
+      onopenUpdate={() => updaterStore.openModal()}
     />
 
     <main class="main" class:is-immersive={showNowPlaying} style={ambienceStyle}>
@@ -344,6 +351,8 @@
     queueOpen={showSideQueue}
     ontogglequeue={toggleSideQueue}
   />
+
+  <UpdateModal />
 </div>
 
 <style>

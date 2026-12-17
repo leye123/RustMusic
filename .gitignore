@@ -9,3 +9,5 @@ src-tauri/gen/schemas/
 *.log
 .DS_Store
 .workbuddy/
+*.key
+.tauri/

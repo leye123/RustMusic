@@ -21,6 +21,9 @@
     version?: string;
     collapsed?: boolean;
     ontoggle?: () => void;
+    updateVersion?: string | null;
+    updateReady?: boolean;
+    onopenUpdate?: () => void;
   }
   let {
     current,
@@ -28,6 +31,9 @@
     version = '',
     collapsed = false,
     ontoggle,
+    updateVersion = null,
+    updateReady = false,
+    onopenUpdate,
   }: Props = $props();
 
   const groups: Group[] = [
@@ -68,6 +74,9 @@
           >
             <span class="nav-ico">
               <item.icon size={18} strokeWidth={isActive(item.id) ? 2.15 : 1.75} />
+              {#if item.id === 'settings' && updateVersion}
+                <span class="nav-badge-dot" aria-hidden="true"></span>
+              {/if}
             </span>
             <span class="nav-label">{item.label}</span>
           </button>
@@ -77,10 +86,22 @@
   </nav>
 
   <div class="foot">
-    <div class="ver-badge">
-      <span class="foot-dot"></span>
-      <span class="foot-text t-num">{version ? `v${version}` : 'Rust 核心'}</span>
-    </div>
+    {#if updateVersion}
+      <button
+        type="button"
+        class="ver-badge has-update"
+        onclick={() => onopenUpdate?.()}
+        title={updateReady ? `v${updateVersion} 已就绪，点击重启更新` : `发现新版本 v${updateVersion}，点击查看`}
+      >
+        <span class="foot-dot update"></span>
+        <span class="foot-text t-num">{updateReady ? '重启更新' : `新版 v${updateVersion}`}</span>
+      </button>
+    {:else}
+      <div class="ver-badge">
+        <span class="foot-dot"></span>
+        <span class="foot-text t-num">{version ? `v${version}` : 'Rust 核心'}</span>
+      </div>
+    {/if}
     <button
       class="collapse-btn"
       onclick={() => ontoggle?.()}
@@ -176,10 +197,21 @@
       border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
   }
   .nav-ico {
+    position: relative;
     display: grid;
     place-items: center;
     flex-shrink: 0;
     transition: transform var(--t-fast) var(--ease);
+  }
+  .nav-badge-dot {
+    position: absolute;
+    top: -2px;
+    right: -3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 2px var(--sidebar);
   }
   .nav-item:hover {
     background: var(--panel-hover);
@@ -241,6 +273,21 @@
     background: var(--panel-hover);
     border: 1px solid var(--border-soft);
   }
+  .ver-badge.has-update {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+  }
+  .ver-badge.has-update:hover {
+    background: var(--accent-soft-2);
+    transform: translateY(-1px);
+  }
+  .ver-badge.has-update .foot-text {
+    color: var(--accent);
+    font-weight: 650;
+  }
   .foot-dot {
     width: 6px;
     height: 6px;
@@ -248,6 +295,10 @@
     background: var(--success);
     box-shadow: 0 0 8px color-mix(in srgb, var(--success) 65%, transparent);
     flex-shrink: 0;
+  }
+  .foot-dot.update {
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent-glow);
   }
   .foot-text {
     font-size: 11px;

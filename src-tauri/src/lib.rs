@@ -28,6 +28,7 @@ use crate::commands::sync as sync_commands;
 use crate::commands::system as system_commands;
 use crate::commands::auth as auth_commands;
 use crate::commands::storage as storage_commands;
+use crate::commands::updater as updater_commands;
 use crate::database::{connection::database_path, repositories::settings_repo, Db};
 use crate::state::AppState;
 use crate::system::{hotkey, tray, window as window_state};
@@ -71,6 +72,7 @@ pub fn run() {
             crate::system::lifecycle::show_main_window(app);
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let base_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             // 用户可以把数据目录迁到别的盘：storage.json 里存着真实位置
@@ -306,6 +308,7 @@ pub fn run() {
             state.providers.kugou_community_auth().init_data_dir(data_dir.clone());
 
             app.manage(state);
+            app.manage(crate::system::updater::UpdaterState::default());
 
             // 恢复上次的均衡器设置（增益 + 开关）：晚一步会在启动瞬间用默认值播一小段
             if let Some(s) = app.try_state::<AppState>() {
@@ -509,6 +512,12 @@ pub fn run() {
             system_commands::get_eq_meta,
             system_commands::get_eq_settings,
             system_commands::set_eq_settings,
+            updater_commands::get_update_settings,
+            updater_commands::set_update_settings,
+            updater_commands::probe_update_routes,
+            updater_commands::check_for_update,
+            updater_commands::download_update,
+            updater_commands::install_update,
             auth_commands::get_community_login_enabled,
             auth_commands::set_community_login_enabled,
             auth_commands::get_login_session,
