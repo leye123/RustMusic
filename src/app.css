@@ -9,6 +9,7 @@
 :root {
   /* 外壳与多层表面（浅色：温润陶瓷与柔雾白，全部使用实色防止透明窗穿透桌面） */
   --shell: #e8ecf3;
+  --shell-solid: #e8ecf3;
   --bg: #f6f8fc;
   --sidebar: #f1f4fa;
   --panel: #ffffff;
@@ -18,6 +19,9 @@
   --selected: #e3e8f6;
   --input-bg: #f3f5fa;
   --dock-bg: #ffffff;
+  --rgb-bg: 246, 248, 252;
+  --rgb-sidebar: 241, 244, 250;
+  --rgb-panel: 255, 255, 255;
 
   /* 文字层级 */
   --text: #12151f;
@@ -128,6 +132,7 @@
 [data-theme='dark'] {
   /* 深色：曜石黑外壳 + 深蓝曜石画布 + 微光碳黑卡片 */
   --shell: #07080c;
+  --shell-solid: #07080c;
   --bg: #0d0f16;
   --sidebar: #10131b;
   --panel: #151924;
@@ -137,6 +142,9 @@
   --selected: #252c3f;
   --input-bg: #11151f;
   --dock-bg: #131722;
+  --rgb-bg: 13, 15, 22;
+  --rgb-sidebar: 16, 19, 27;
+  --rgb-panel: 21, 25, 36;
 
   --text: #f2f4fa;
   --text-secondary: #cfd6e4;
@@ -214,11 +222,16 @@
   --accent-glow: rgba(6, 182, 212, 0.3);
   --focus-ring: 0 0 0 3px rgba(2, 132, 199, 0.22);
   --shell: #e4eef4;
+  --shell-solid: #e4eef4;
   --bg: #f4f9fc;
   --sidebar: #ebf3f8;
+  --rgb-bg: 244, 249, 252;
+  --rgb-sidebar: 235, 243, 248;
+  --rgb-panel: 255, 255, 255;
 }
 [data-theme='dark'][data-style='aurora'] {
   --shell: #050a10;
+  --shell-solid: #050a10;
   --bg: #091119;
   --sidebar: #0d1620;
   --panel: #111d29;
@@ -229,6 +242,9 @@
   --input-bg: #0e1822;
   --dock-bg: #0e1823;
   --mini-bg: #0e1823;
+  --rgb-bg: 9, 17, 25;
+  --rgb-sidebar: 13, 22, 32;
+  --rgb-panel: 17, 29, 41;
   --accent: #22d3ee;
   --accent-2: #60a5fa;
   --accent-hover: #38e1fa;
@@ -243,6 +259,7 @@
 /* 3. 黑胶暖棕 · Vinyl Warm Amber */
 :root[data-style='vinyl'] {
   --shell: #eee8df;
+  --shell-solid: #eee8df;
   --bg: #faf7f2;
   --sidebar: #f3ede4;
   --panel: #fffdf9;
@@ -250,6 +267,9 @@
   --panel-hover: #f2ebe0;
   --selected: #eae0d2;
   --input-bg: #f6f1e9;
+  --rgb-bg: 250, 247, 242;
+  --rgb-sidebar: 243, 237, 228;
+  --rgb-panel: 255, 253, 249;
   --accent: #d97706;
   --accent-2: #ea580c;
   --accent-hover: #b45309;
@@ -261,6 +281,7 @@
 }
 [data-theme='dark'][data-style='vinyl'] {
   --shell: #0c0907;
+  --shell-solid: #0c0907;
   --bg: #14100d;
   --sidebar: #191410;
   --panel: #201a15;
@@ -271,6 +292,9 @@
   --input-bg: #18130f;
   --dock-bg: #1b1612;
   --mini-bg: #1b1612;
+  --rgb-bg: 20, 16, 13;
+  --rgb-sidebar: 25, 20, 16;
+  --rgb-panel: 32, 26, 21;
   --accent: #f59e0b;
   --accent-2: #fb923c;
   --accent-hover: #fbbf24;
@@ -285,8 +309,12 @@
 /* 4. 翠玉松林 · Emerald Forest */
 :root[data-style='emerald'] {
   --shell: #e4efe9;
+  --shell-solid: #e4efe9;
   --bg: #f4faf6;
   --sidebar: #ebf4ef;
+  --rgb-bg: 244, 250, 246;
+  --rgb-sidebar: 235, 244, 239;
+  --rgb-panel: 255, 255, 255;
   --accent: #059669;
   --accent-2: #10b981;
   --accent-hover: #047857;
@@ -298,6 +326,7 @@
 }
 [data-theme='dark'][data-style='emerald'] {
   --shell: #060b08;
+  --shell-solid: #060b08;
   --bg: #0b130e;
   --sidebar: #0f1913;
   --panel: #142119;
@@ -308,6 +337,9 @@
   --input-bg: #101b14;
   --dock-bg: #111c15;
   --mini-bg: #111c15;
+  --rgb-bg: 11, 19, 14;
+  --rgb-sidebar: 15, 25, 19;
+  --rgb-panel: 20, 33, 25;
   --accent: #10b981;
   --accent-2: #34d399;
   --accent-hover: #34d399;
@@ -322,8 +354,12 @@
 /* 5. 玫瑰鎏金 · Rose Velvet */
 :root[data-style='rose'] {
   --shell: #f2e8ec;
+  --shell-solid: #f2e8ec;
   --bg: #fbf6f8;
   --sidebar: #f6edf0;
+  --rgb-bg: 251, 246, 248;
+  --rgb-sidebar: 246, 237, 240;
+  --rgb-panel: 255, 255, 255;
   --accent: #e11d48;
   --accent-2: #f43f5e;
   --accent-hover: #be123c;
@@ -335,6 +371,7 @@
 }
 [data-theme='dark'][data-style='rose'] {
   --shell: #0d070a;
+  --shell-solid: #0d070a;
   --bg: #150d11;
   --sidebar: #1b1116;
   --panel: #22161c;
@@ -345,6 +382,9 @@
   --input-bg: #1a1015;
   --dock-bg: #1c1217;
   --mini-bg: #1c1217;
+  --rgb-bg: 21, 13, 17;
+  --rgb-sidebar: 27, 17, 22;
+  --rgb-panel: 34, 22, 28;
   --accent: #fb7185;
   --accent-2: #f43f5e;
   --accent-hover: #fda4af;
@@ -359,6 +399,7 @@
 /* 6. 极简纯黑 · OLED Minimal Mono */
 :root[data-style='minimal'] {
   --shell: #eaeaea;
+  --shell-solid: #eaeaea;
   --bg: #fafafa;
   --sidebar: #f2f2f2;
   --panel: #ffffff;
@@ -366,6 +407,9 @@
   --panel-hover: #efefef;
   --selected: #e4e4e7;
   --input-bg: #f4f4f5;
+  --rgb-bg: 250, 250, 250;
+  --rgb-sidebar: 242, 242, 242;
+  --rgb-panel: 255, 255, 255;
   --accent: #18181b;
   --accent-2: #3f3f46;
   --accent-hover: #27272a;
@@ -378,6 +422,7 @@
 }
 [data-theme='dark'][data-style='minimal'] {
   --shell: #000000;
+  --shell-solid: #000000;
   --bg: #09090b;
   --sidebar: #0e0e11;
   --panel: #141417;
@@ -388,6 +433,9 @@
   --input-bg: #111114;
   --dock-bg: #111114;
   --mini-bg: #111114;
+  --rgb-bg: 9, 9, 11;
+  --rgb-sidebar: 14, 14, 17;
+  --rgb-panel: 20, 20, 23;
   --accent: #f4f4f5;
   --accent-2: #d4d4d8;
   --accent-hover: #ffffff;
@@ -399,6 +447,25 @@
   --focus-ring: 0 0 0 3px rgba(244, 244, 245, 0.22);
 }
 
+/* ==========================================================================
+   自定义背景激活态：将画布、侧栏、卡片与控制栏切换为通透微雾层
+   （全程不启用 backdrop-filter，配合后端预模糊背景实现高通透且零额外 GPU 显存开销；
+    弹窗/下拉菜单所用的 --panel-elevated 保持实色确保阅读清晰）
+   ========================================================================== */
+html[data-has-bg='true'],
+html[data-has-bg='true'][data-theme],
+html[data-has-bg='true'][data-style],
+html[data-has-bg='true'][data-theme][data-style] {
+  --shell: transparent;
+  --bg: rgba(var(--rgb-bg), var(--custom-canvas-alpha, 0.35));
+  --sidebar: rgba(var(--rgb-sidebar), var(--custom-surface-alpha, 0.62));
+  --panel: rgba(var(--rgb-panel), var(--custom-card-alpha, 0.66));
+  --panel-2: rgba(var(--rgb-panel), var(--custom-card-alpha-2, 0.72));
+  --panel-hover: rgba(var(--rgb-panel), var(--custom-hover-alpha, 0.78));
+  --input-bg: rgba(var(--rgb-bg), var(--custom-input-alpha, 0.56));
+  --dock-bg: rgba(var(--rgb-sidebar), var(--custom-dock-alpha, 0.74));
+}
+
 * {
   box-sizing: border-box;
 }
@@ -408,7 +475,7 @@ body,
 #app {
   height: 100%;
   margin: 0;
-  background: var(--shell);
+  background: var(--shell-solid);
 }
 
 body {

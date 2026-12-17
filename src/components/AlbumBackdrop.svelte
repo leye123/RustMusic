@@ -1,9 +1,35 @@
 <script lang="ts">
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { visualStore } from '../stores/visual.svelte';
+  import { backgroundStore } from '../stores/background.svelte';
+  import { buildColorBackgroundCss, findBackgroundPreset } from '../services/background';
 
   const v = $derived(visualStore.current);
-  const showBlurImg = $derived(visualStore.backdrop && visualStore.quality !== 'low');
+  const bgCfg = $derived(backgroundStore.config);
+  const useCustomBg = $derived(backgroundStore.active && bgCfg.applyToLyrics);
+
+  const customImgSrc = $derived.by(() => {
+    if (!useCustomBg || bgCfg.mode !== 'image') return null;
+    const target = bgCfg.blur > 0 && bgCfg.blurredPath ? bgCfg.blurredPath : bgCfg.imagePath;
+    return target ? convertFileSrc(target) : null;
+  });
+
+  const customPaint = $derived.by(() => {
+    if (!useCustomBg) return '';
+    if (bgCfg.mode === 'preset') return findBackgroundPreset(bgCfg.presetId).css;
+    if (bgCfg.mode === 'color') return buildColorBackgroundCss(bgCfg);
+    return '';
+  });
+
+  const customLyricsMask = $derived.by(() => {
+    const base = Math.max(0.32, Math.min(0.86, bgCfg.overlay / 100 + 0.14));
+    const top = Math.min(0.9, base + 0.08).toFixed(3);
+    const mid = Math.max(0.24, base - 0.06).toFixed(3);
+    const bot = Math.min(0.92, base + 0.2).toFixed(3);
+    return `background: linear-gradient(180deg, rgba(8, 10, 16, ${top}) 0%, rgba(8, 10, 16, ${mid}) 46%, rgba(8, 10, 16, ${bot}) 100%)`;
+  });
+
+  const showBlurImg = $derived(!useCustomBg && visualStore.backdrop && visualStore.quality !== 'low');
   const blurred = $derived(showBlurImg && v?.blurred ? convertFileSrc(v.blurred) : null);
 
   // 把暗角蒙版、双色径向光晕和线性底色合并为单层 CSS 多重背景，
@@ -22,12 +48,27 @@
   });
 </script>
 
-<!-- 全幅沉浸大气背景：最多 2 层（64×64 预模糊底图 + 单层复合渐变），零实时模糊滤镜 -->
+<!-- 全幅沉浸大气背景：支持跟随自定义背景或专辑预模糊封面，零实时模糊滤镜 -->
 <div class="backdrop" aria-hidden="true">
-  {#if blurred}
-    <img class="blur-img" src={blurred} alt="" decoding="async" />
+  {#if useCustomBg}
+    {#if bgCfg.mode === 'image' && customImgSrc}
+      <img
+        class="custom-img"
+        class:is-contain={bgCfg.fit === 'contain'}
+        src={customImgSrc}
+        alt=""
+        decoding="async"
+      />
+    {:else if customPaint}
+      <div class="paint" style="background: {customPaint}"></div>
+    {/if}
+    <div class="paint" style={customLyricsMask}></div>
+  {:else}
+    {#if blurred}
+      <img class="blur-img" src={blurred} alt="" decoding="async" />
+    {/if}
+    <div class="paint" style={paintStyle}></div>
   {/if}
-  <div class="paint" style={paintStyle}></div>
 </div>
 
 <style>
@@ -47,6 +88,17 @@
     height: 106%;
     object-fit: cover;
     opacity: 0.52;
+  }
+  .custom-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center;
+  }
+  .custom-img.is-contain {
+    object-fit: contain;
   }
   .paint {
     position: absolute;

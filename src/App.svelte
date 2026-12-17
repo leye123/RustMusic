@@ -7,6 +7,7 @@
   import TitleBar from './components/layout/TitleBar.svelte';
   import Sidebar from './components/layout/Sidebar.svelte';
   import TopBar from './components/layout/TopBar.svelte';
+  import CustomBackdrop from './components/layout/CustomBackdrop.svelte';
   import PlayerBar from './components/PlayerBar.svelte';
   import SideQueue from './components/SideQueue.svelte';
   import UpdateModal from './components/UpdateModal.svelte';
@@ -17,6 +18,7 @@
   import { noticeStore } from './stores/notice.svelte';
   import { visualStore } from './stores/visual.svelte';
   import { updaterStore } from './stores/updater.svelte';
+  import { backgroundStore } from './stores/background.svelte';
 
   type NavId =
     | 'home'
@@ -155,6 +157,7 @@
     let unlistenPlayerError: (() => void) | null = null;
     let unlistenNav: (() => void) | null = null;
     const stopUpdater = updaterStore.init();
+    void backgroundStore.init();
 
     const saved = localStorage.getItem('rustmusic-theme');
     if (saved === 'light' || saved === 'dark') {
@@ -226,6 +229,7 @@
 </script>
 
 <div class="app">
+  <CustomBackdrop />
   <TitleBar />
   <div class="app-body">
     <Sidebar
@@ -240,8 +244,8 @@
     />
 
     <main class="main" class:is-immersive={showNowPlaying} style={ambienceStyle}>
-      <!-- 专辑驱动的大面积氛围光晕：沉浸歌词页自带独立背景，展开时卸载避免双层重叠占显存 -->
-      {#if !showNowPlaying}
+      <!-- 专辑驱动的大面积氛围光晕：沉浸歌词页或已启用自定义背景时卸载，避免双层重叠 -->
+      {#if !showNowPlaying && !backgroundStore.active}
         <div class="app-ambience" class:has-album={!!ambience} aria-hidden="true"></div>
       {/if}
 
@@ -357,11 +361,17 @@
 
 <style>
   .app {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100vh;
     background: var(--shell);
     color: var(--text);
+  }
+  .app > :global(.titlebar),
+  .app-body {
+    position: relative;
+    z-index: 1;
   }
   .app-body {
     display: flex;

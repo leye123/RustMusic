@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use tauri::State;
 
 use crate::state::AppState;
+use crate::visual::background::{self, CustomBackgroundConfig};
 use crate::visual::palette::{self, AlbumVisual};
 
 /// 按封面路径缓存：同一张封面只处理一次（不同歌曲可能共用封面）。
@@ -126,6 +127,105 @@ pub fn set_spectrum_enabled(enabled: bool) {
 #[tauri::command]
 pub fn is_spectrum_enabled() -> bool {
     crate::visualizer::analyzer::is_enabled()
+}
+
+/// 读取自定义背景配置（自动校验磁盘图片是否存在）。
+#[tauri::command]
+pub fn get_custom_background(state: State<'_, AppState>) -> Result<CustomBackgroundConfig, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    Ok(background::load_config(&conn, &state.data_dir))
+}
+
+/// 更新自定义背景配置（含参数校验与按需后端预模糊渲染）。
+#[tauri::command]
+pub async fn set_custom_background(
+    state: State<'_, AppState>,
+    config: CustomBackgroundConfig,
+) -> Result<CustomBackgroundConfig, String> {
+    let data_dir = state.data_dir.clone();
+    // 从数据库读取当前受信任的图片路径，防止前端传入任意宿主机路径
+    let existing = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        background::load_config(&conn, &data_dir)
+    };
+
+    let mut next = background::sanitize_config(config);
+    next.image_path = existing.image_path;
+    next.blurred_path = existing.blurred_path;
+
+    if next.mode == "image" && next.image_path.is_none() {
+        next.mode = "none".into();
+    }
+
+    if let Some(sharp_path) = next.image_path.clone() {
+        let blur = next.blur;
+        let dir_for_task = data_dir.clone();
+        let blurred = tauri::async_runtime::spawn_blocking(move || {
+            background::ensure_blurred_variant(&dir_for_task, &sharp_path, blur)
+        })
+        .await
+        .map_err(|e| format!("处理背景模糊图失败：{}", e))??;
+        next.blurred_path = blurred;
+    } else {
+        next.blurred_path = None;
+    }
+
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    background::save_config(&conn, &next)?;
+    Ok(next)
+}
+
+/// 导入本地图片作为自定义背景（Base64 载荷，归一化为 ≤1080p JPEG 并按需生成预模糊图）。
+#[tauri::command]
+pub async fn import_custom_background_image(
+    state: State<'_, AppState>,
+    data_base64: String,
+    blur: Option<u8>,
+) -> Result<CustomBackgroundConfig, String> {
+    let data_dir = state.data_dir.clone();
+    let mut cfg = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        background::load_config(&conn, &data_dir)
+    };
+    let target_blur = blur.unwrap_or(cfg.blur).min(100);
+    let dir_for_task = data_dir.clone();
+
+    let (sharp, blurred) = tauri::async_runtime::spawn_blocking(move || {
+        background::import_image_from_base64(&dir_for_task, &data_base64, target_blur)
+    })
+    .await
+    .map_err(|e| format!("导入背景图片失败：{}", e))??;
+
+    cfg.mode = "image".into();
+    cfg.blur = target_blur;
+    cfg.image_path = Some(sharp);
+    cfg.blurred_path = blurred;
+
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    background::save_config(&conn, &cfg)?;
+    Ok(cfg)
+}
+
+/// 清除已导入的自定义背景图片并释放磁盘文件。
+#[tauri::command]
+pub async fn clear_custom_background_image(
+    state: State<'_, AppState>,
+) -> Result<CustomBackgroundConfig, String> {
+    let data_dir = state.data_dir.clone();
+    let dir_for_task = data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || background::clear_all_images(&dir_for_task))
+        .await
+        .map_err(|e| format!("清理背景图片失败：{}", e))?;
+
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    let mut cfg = background::load_config(&conn, &data_dir);
+    cfg.image_path = None;
+    cfg.blurred_path = None;
+    if cfg.mode == "image" {
+        cfg.mode = "none".into();
+    }
+    background::save_config(&conn, &cfg)?;
+    Ok(cfg)
 }
 
 #[cfg(test)]

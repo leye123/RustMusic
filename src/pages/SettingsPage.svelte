@@ -9,6 +9,7 @@
   import { visualStore, QUALITY_LABEL, type VisualQuality } from '../stores/visual.svelte';
   import { updaterStore } from '../stores/updater.svelte';
   import type { UpdateRouteMode } from '../services/updater';
+  import CustomBackgroundCard from '../components/settings/CustomBackgroundCard.svelte';
 
   let appVersion = $state('');
   let mirrorInput = $state('');
@@ -537,6 +538,8 @@
       </div>
     </div>
   </section>
+
+  <CustomBackgroundCard onsaved={flashSaved} />
 
   <section class="card">
     <div class="head">
