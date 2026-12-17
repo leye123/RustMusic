@@ -12,10 +12,10 @@ use crate::domain::{RemotePlaylist, RemoteTrack, SyncReport};
 /// 批量查询按 500 分块，兼容老版本的同时也避免超长 IN 列表的解析开销。
 const PARAM_CHUNK: usize = 500;
 
-/// 从标准 12 列的 remote_tracks 查询结果构造 RemoteTrack。
+/// 从标准 13 列的 remote_tracks 查询结果构造 RemoteTrack。
 ///
 /// 所有 `SELECT id, provider_id, remote_id, album_audio_id, title, artist, album,
-/// duration, cover_url, external_url, added_at, synced_at` 都必须走这个映射，
+/// duration, cover_url, external_url, fee_type, added_at, synced_at` 都必须走这个映射，
 /// 避免每个查询各写一份、列顺序一旦走偏就静默读错字段。
 fn row_to_remote_track(r: &Row<'_>) -> rusqlite::Result<RemoteTrack> {
     Ok(RemoteTrack {
@@ -29,8 +29,9 @@ fn row_to_remote_track(r: &Row<'_>) -> rusqlite::Result<RemoteTrack> {
         duration: r.get::<_, i64>(7)? as u32,
         cover_url: r.get(8)?,
         external_url: r.get(9)?,
-        added_at: r.get(10)?,
-        synced_at: r.get(11)?,
+        fee_type: r.get(10)?,
+        added_at: r.get(11)?,
+        synced_at: r.get(12)?,
     })
 }
 
@@ -50,18 +51,20 @@ pub fn upsert_remote_tracks(conn: &Connection, tracks: &[RemoteTrack]) -> rusqli
         ).optional()?.unwrap_or(false);
         conn.execute(
             "INSERT INTO remote_tracks
-                (provider_id, remote_id, album_audio_id, title, artist, album, duration, cover_url, external_url, added_at, synced_at, is_deleted)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0)
+                (provider_id, remote_id, album_audio_id, title, artist, album, duration, cover_url, external_url, fee_type, added_at, synced_at, is_deleted)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0)
              ON CONFLICT(provider_id, remote_id) DO UPDATE SET
                 album_audio_id=excluded.album_audio_id,
                 title=excluded.title, artist=excluded.artist, album=excluded.album,
                 duration=excluded.duration,
-                -- 新数据没有封面时保留已有封面，避免一次失败同步把封面清空
+                -- 新数据没有封面或权益标记时保留已有值
                 cover_url=COALESCE(excluded.cover_url, remote_tracks.cover_url),
-                external_url=excluded.external_url, synced_at=excluded.synced_at,
+                external_url=excluded.external_url,
+                fee_type=COALESCE(excluded.fee_type, remote_tracks.fee_type),
+                synced_at=excluded.synced_at,
                 is_deleted=0",
             params![t.provider_id, t.remote_id, t.album_audio_id, t.title, t.artist, t.album, t.duration as i64,
-                t.cover_url, t.external_url, t.added_at, now_secs()],
+                t.cover_url, t.external_url, t.fee_type, t.added_at, now_secs()],
         )?;
         if exists { updated += 1 } else { added += 1 }
     }
@@ -80,7 +83,7 @@ pub fn mark_tracks_deleted(conn: &Connection, provider_id: &str, synced_before: 
 
 pub fn list_remote_tracks(conn: &Connection, provider_id: &str) -> rusqlite::Result<Vec<RemoteTrack>> {
     let mut stmt = conn.prepare(
-        "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration, cover_url, external_url, added_at, synced_at
+        "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration, cover_url, external_url, fee_type, added_at, synced_at
          FROM remote_tracks WHERE provider_id=?1 AND is_deleted=0 ORDER BY added_at DESC",
     )?;
     let rows = stmt.query_map(params![provider_id], row_to_remote_track)?;
@@ -165,7 +168,7 @@ pub fn list_playlist_tracks(
 ) -> rusqlite::Result<Vec<RemoteTrack>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.provider_id, t.remote_id, t.album_audio_id, t.title, t.artist, t.album, t.duration,
-                t.cover_url, t.external_url, t.added_at, t.synced_at
+                t.cover_url, t.external_url, t.fee_type, t.added_at, t.synced_at
          FROM remote_tracks t
          INNER JOIN remote_playlist_tracks pt ON pt.track_id = t.id
          INNER JOIN remote_playlists p ON p.id = pt.playlist_id
@@ -194,17 +197,18 @@ pub fn upsert_search_results(conn: &Connection, tracks: &[RemoteTrack]) -> rusql
     for t in tracks {
         let n = conn.execute(
             "INSERT INTO remote_tracks
-                (provider_id, remote_id, album_audio_id, title, artist, album, duration, cover_url, external_url, added_at, synced_at, is_deleted)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0)
+                (provider_id, remote_id, album_audio_id, title, artist, album, duration, cover_url, external_url, fee_type, added_at, synced_at, is_deleted)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0)
              ON CONFLICT(provider_id, remote_id) DO UPDATE SET
                 album_audio_id=COALESCE(remote_tracks.album_audio_id, excluded.album_audio_id),
                 cover_url=COALESCE(remote_tracks.cover_url, excluded.cover_url),
+                fee_type=COALESCE(excluded.fee_type, remote_tracks.fee_type),
                 -- 搜索能命中说明平台仍然提供这首歌：撤销失效标记，否则搜索结果放不了。
                 -- 云端库视图（收藏/歌单）走 remote_favorites / remote_playlist_tracks 关联，
                 -- 不会因为这里撤销标记而把已从云端删除的曲目重新显示出来。
                 is_deleted=0",
             params![t.provider_id, t.remote_id, t.album_audio_id, t.title, t.artist, t.album,
-                t.duration as i64, t.cover_url, t.external_url, t.added_at, now_secs()],
+                t.duration as i64, t.cover_url, t.external_url, t.fee_type, t.added_at, now_secs()],
         )?;
         written += n as u32;
     }
@@ -225,7 +229,7 @@ pub fn find_remote_track(
 ) -> rusqlite::Result<Option<RemoteTrack>> {
     conn.query_row(
         "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
-                cover_url, external_url, added_at, synced_at
+                cover_url, external_url, fee_type, added_at, synced_at
          FROM remote_tracks WHERE provider_id=?1 AND remote_id=?2",
         params![provider_id, remote_id],
         row_to_remote_track,
@@ -251,7 +255,7 @@ pub fn find_remote_tracks(
         let placeholders: Vec<String> = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect();
         let sql = format!(
             "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
-                    cover_url, external_url, added_at, synced_at
+                    cover_url, external_url, fee_type, added_at, synced_at
              FROM remote_tracks
              WHERE provider_id=?1 AND remote_id IN ({})",
             placeholders.join(",")
@@ -278,7 +282,7 @@ pub fn find_remote_track_by_row_id(
 ) -> rusqlite::Result<Option<RemoteTrack>> {
     conn.query_row(
         "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
-                cover_url, external_url, added_at, synced_at
+                cover_url, external_url, fee_type, added_at, synced_at
          FROM remote_tracks WHERE id=?1",
         params![row_id],
         row_to_remote_track,
@@ -337,7 +341,7 @@ pub fn set_remote_favorites(conn: &Connection, provider_id: &str, track_remote_i
 pub fn list_remote_favorites(conn: &Connection, provider_id: &str) -> rusqlite::Result<Vec<RemoteTrack>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.provider_id, t.remote_id, t.album_audio_id, t.title, t.artist, t.album, t.duration,
-                t.cover_url, t.external_url, t.added_at, t.synced_at
+                t.cover_url, t.external_url, t.fee_type, t.added_at, t.synced_at
          FROM remote_tracks t
          INNER JOIN remote_favorites f ON f.track_id = t.id
          WHERE f.provider_id=?1 AND t.is_deleted=0
@@ -371,7 +375,7 @@ pub fn list_tracks_with_cover(
 ) -> rusqlite::Result<Vec<RemoteTrack>> {
     let mut stmt = conn.prepare(
         "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
-                cover_url, external_url, added_at, synced_at
+                cover_url, external_url, fee_type, added_at, synced_at
          FROM remote_tracks
          WHERE provider_id=?1 AND is_deleted=0 AND cover_url IS NOT NULL AND cover_url<>''
          ORDER BY id DESC LIMIT ?2",
@@ -390,7 +394,7 @@ pub fn list_tracks_missing_cover(
 ) -> rusqlite::Result<Vec<RemoteTrack>> {
     let mut stmt = conn.prepare(
         "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
-                cover_url, external_url, added_at, synced_at
+                cover_url, external_url, fee_type, added_at, synced_at
          FROM remote_tracks
          WHERE provider_id=?1 AND is_deleted=0 AND (cover_url IS NULL OR cover_url='')
          ORDER BY id DESC LIMIT ?2",
@@ -432,7 +436,8 @@ pub fn recently_played_remote(
     let mut stmt = conn.prepare(
         "SELECT p.remote_id, p.title, p.artist, p.album, p.duration, p.cover_url, p.played_at,
                 COALESCE(t.id, 0) AS track_row_id,
-                t.album_audio_id
+                t.album_audio_id,
+                t.fee_type
          FROM remote_recent_plays p
          LEFT JOIN remote_tracks t
                 ON t.provider_id = p.provider_id AND t.remote_id = p.remote_id
@@ -451,6 +456,7 @@ pub fn recently_played_remote(
                 duration: r.get::<_, i64>(4)? as u32,
                 cover_url: r.get(5)?,
                 external_url: None,
+                fee_type: r.get(9)?,
                 added_at: None,
                 synced_at: now_secs(),
             },
@@ -509,7 +515,7 @@ mod tests {
             id: 0, provider_id: "kugou".into(), remote_id: id.into(),
             album_audio_id: None,
             title: format!("T{}", id), artist: "a".into(), album: "al".into(),
-            duration: 100, cover_url: None, external_url: None, added_at: Some(1),
+            duration: 100, cover_url: None, external_url: None, fee_type: None, added_at: Some(1),
             synced_at: now_secs(),
         }
     }
@@ -672,7 +678,7 @@ mod tests {
             id: 0, provider_id: "kugou".into(), remote_id: id.into(),
             album_audio_id: Some(1), title: title.into(), artist: "a".into(),
             album: "al".into(), duration: 100, cover_url: None,
-            external_url: None, added_at: None, synced_at: now_secs(),
+            external_url: None, fee_type: None, added_at: None, synced_at: now_secs(),
         };
         // 历史行必须能拿到 remote_tracks 的真实行 id：前端用 -1_000_000-row_id 生成列表 id，
         // 拿不到的话所有行都会变成同一个负数 id，keyed each 直接崩（表现为列表一直"加载中"）

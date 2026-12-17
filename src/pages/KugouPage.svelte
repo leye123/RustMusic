@@ -22,13 +22,22 @@
   let syncInfo = $state<string | null>(null);
   /// 歌单可能有上百个：显示后端推来的同步进度，而不是只写"正在同步…"
   let syncProgress = $state<{ done: number; total: number; name: string } | null>(null);
-  let unlistenSync: (() => void) | null = null;
 
   // ---- 歌曲搜索 ----
   let searchQuery = $state('');
   let searchResults = $state<RemoteTrack[]>([]);
+  let searchFeeFilter = $state<'all' | 'free' | 'vip'>('all');
   let searchLoading = $state(false);
   let searchError = $state<string | null>(null);
+  let searchSeq = 0;
+
+  // 派生数组缓存：避免模板更新时反复重建整份列表，并支持按免费/VIP筛选
+  const searchSongs = $derived.by(() => {
+    const all = searchResults.map(toSong);
+    if (searchFeeFilter === 'free') return all.filter((s) => s.feeType === 'free');
+    if (searchFeeFilter === 'vip') return all.filter((s) => s.feeType === 'vip' || s.feeType === 'paid');
+    return all;
+  });
 
   /** 搜索结果映射为列表行（id 用负数且带索引避免重复） */
   function toSong(t: RemoteTrack, index: number): Song {
@@ -43,6 +52,7 @@
       sourceType: 'remote',
       providerId: t.providerId,
       remoteId: t.remoteId,
+      feeType: t.feeType ?? null,
       localPath: null,
       fileMtime: null,
       fileSize: null,
@@ -70,18 +80,22 @@
   async function doSearch() {
     const keyword = searchQuery.trim();
     if (!keyword) return;
+    const seq = ++searchSeq;
     searchLoading = true;
     searchError = null;
     try {
-      searchResults = await providerApi.searchSongs(keyword, 40);
+      const res = await providerApi.searchSongs(keyword, 40);
+      if (seq !== searchSeq) return;
+      searchResults = res;
       if (searchResults.length === 0) {
         searchError = '没有找到匹配的歌曲';
       }
     } catch (e) {
+      if (seq !== searchSeq) return;
       searchError = extractError(e);
       searchResults = [];
     } finally {
-      searchLoading = false;
+      if (seq === searchSeq) searchLoading = false;
     }
   }
 
@@ -172,27 +186,36 @@
   }
 
   onMount(() => {
+    let disposed = false;
+    let unlistenSync: (() => void) | null = null;
     void load();
     // 登录 / 退出 / 同步后由登录面板广播，页面即时刷新状态与云端数据
-    const refresh = () => { void load(); };
+    const refresh = () => {
+      if (!disposed) void load();
+    };
     window.addEventListener('kugou-session-changed', refresh);
     listen<{ done: number; total: number; name: string }>('sync-progress', (e) => {
+      if (disposed) return;
       syncProgress = {
         done: e.payload.done ?? 0,
         total: e.payload.total ?? 0,
         name: e.payload.name ?? '',
       };
     })
-      .then((un) => (unlistenSync = un))
+      .then((un) => {
+        if (disposed) un();
+        else unlistenSync = un;
+      })
       .catch(() => {});
     return () => {
+      disposed = true;
       window.removeEventListener('kugou-session-changed', refresh);
-      if (unlistenSync) unlistenSync();
+      unlistenSync?.();
     };
   });
 </script>
 
-<div class="kugou-page">
+<div class="page kugou-page">
   <section class="card account-card">
     <div class="account-head">
       <div class="brand">
@@ -266,7 +289,7 @@
     <div class="cap-head"><Search size={17} /><h3>搜索歌曲</h3></div>
     <div class="search-row">
       <input
-        class="search-input"
+        class="field search-input"
         type="text"
         placeholder="输入歌名、歌手或专辑"
         bind:value={searchQuery}
@@ -284,9 +307,16 @@
       <p class="search-error">{searchError}</p>
     {/if}
     {#if searchResults.length > 0}
-      <p class="muted search-tip">共 {searchResults.length} 首；双击歌曲立即播放（首次会解析并缓存），也可加入队列连续播放。</p>
+      <div class="search-meta-bar">
+        <p class="muted search-tip">共 {searchResults.length} 首（当前显示 {searchSongs.length} 首）；双击播放，可按权益筛选。</p>
+        <div class="seg-tabs">
+          <button class:active={searchFeeFilter === 'all'} onclick={() => (searchFeeFilter = 'all')}>全部</button>
+          <button class:active={searchFeeFilter === 'free'} onclick={() => (searchFeeFilter = 'free')}>免费</button>
+          <button class:active={searchFeeFilter === 'vip'} onclick={() => (searchFeeFilter = 'vip')}>VIP / 付费</button>
+        </div>
+      </div>
       <SongList
-        songs={searchResults.map(toSong)}
+        songs={searchSongs}
         onplay={(song) => {
           const t = searchResults.find((r) => r.remoteId === song.remoteId);
           if (t) playResult(t);
@@ -383,43 +413,194 @@
 </div>
 
 <style>
-  .kugou-page { display: flex; flex-direction: column; gap: 18px; max-width: 900px; margin: 0 auto; }
-  .account-head { display: flex; align-items: center; justify-content: space-between; }
-  .brand { display: flex; align-items: center; gap: 14px; }
-  .brand-icon { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 14px; background: #e53935; color: white; }
-  .brand h2 { margin: 0; font-size: 18px; }
-  .brand p { margin: 4px 0 0; font-size: 12px; color: var(--text-muted); }
-  .conn-badge { padding: 4px 12px; border-radius: 999px; font-size: 12px; background: var(--panel-hover); color: var(--text-muted); }
-  .conn-badge.connected { background: #dcfce7; color: #166534; }
-  .notice { display: flex; gap: 10px; margin-top: 18px; padding: 12px; border-radius: 10px; background: var(--panel-hover); font-size: 13px; line-height: 1.6; }
-  .notice.error { background: #fee2e2; color: #991b1b; }
-  :global([data-theme='dark']) .notice.error { background: #451e1e; color: #fca5a5; }
-  .notice :global(svg) { flex-shrink: 0; margin-top: 2px; }
-  .detail { margin-top: 14px; }
-  .btn-row { display: flex; gap: 10px; margin-top: 18px; }
-  .connected-info { margin-top: 18px; font-size: 13px; }
-  .cap-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-  .cap-head h3 { margin: 0; font-size: 15px; }
-  .cap-list { display: flex; flex-direction: column; margin-top: 14px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-  .cap-row { display: grid; grid-template-columns: 120px 70px 1fr; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 12px; }
-  .cap-row:last-child { border-bottom: none; }
-  .cap-name { font-weight: 500; }
-  .cap-status { text-align: center; padding: 2px 6px; border-radius: 6px; font-size: 11px; }
-  .status-supported { background: #dcfce7; color: #166534; }
-  .status-restricted { background: #fef9c3; color: #854d0e; }
-  .status-unsupported { background: var(--panel-hover); color: var(--text-muted); }
-  .status-unverified { background: #e0e7ff; color: #3730a3; }
-  .cap-reason { color: var(--text-muted); }
-  .doc-link { margin-top: 14px; font-size: 11px; color: var(--text-muted); }
-  .doc-link code { background: var(--panel-hover); padding: 2px 5px; border-radius: 4px; }
-  .sync-row { grid-template-columns: 60px 180px 1fr; }
-  .search-row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-  .search-input {
-    flex: 1; min-width: 200px; padding: 8px 12px; font-size: 13px;
-    border: 1px solid var(--border); border-radius: 8px;
-    background: var(--bg); color: var(--text); outline: none;
+  .kugou-page {
+    max-width: 980px;
+    gap: 18px;
   }
-  .search-input:focus { border-color: var(--accent); }
-  .search-error { margin: 10px 0 0; font-size: 12px; color: #b91c1c; }
-  .search-tip { margin: 10px 0; }
+  .account-card {
+    background:
+      radial-gradient(95% 150% at 0% 0%, var(--rose-soft) 0%, transparent 58%),
+      linear-gradient(180deg, var(--panel-2) 0%, var(--panel) 100%);
+  }
+  .account-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .brand-icon {
+    display: grid;
+    place-items: center;
+    width: 50px;
+    height: 50px;
+    border-radius: var(--r-lg);
+    background: linear-gradient(135deg, #f43f5e 0%, #e11d48 100%);
+    color: #ffffff;
+    box-shadow: 0 10px 26px -10px rgba(225, 29, 72, 0.7);
+  }
+  .brand h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 650;
+  }
+  .brand p {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .conn-badge {
+    padding: 4px 12px;
+    border-radius: var(--r-full);
+    font-size: 11.5px;
+    font-weight: 500;
+    background: var(--panel-hover);
+    color: var(--text-muted);
+    border: 1px solid var(--border-soft);
+  }
+  .conn-badge.connected {
+    background: var(--success-soft);
+    border-color: var(--success-border);
+    color: var(--success-text);
+  }
+  .notice {
+    display: flex;
+    gap: 10px;
+    margin-top: 16px;
+    padding: 11px 14px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-soft);
+    background: var(--panel-hover);
+    font-size: 12.5px;
+    line-height: 1.6;
+  }
+  .notice.error {
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--danger-text);
+  }
+  .notice :global(svg) {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+  .detail {
+    margin-top: 12px;
+    font-size: 12px;
+  }
+  .btn-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 16px;
+  }
+  .connected-info {
+    margin-top: 16px;
+    font-size: 13px;
+  }
+  .cap-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .cap-head h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .cap-list {
+    display: flex;
+    flex-direction: column;
+    margin-top: 14px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-md);
+    overflow: hidden;
+  }
+  .cap-row {
+    display: grid;
+    grid-template-columns: 124px 74px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--divider);
+    font-size: 12.5px;
+  }
+  .cap-row:last-child {
+    border-bottom: none;
+  }
+  .cap-name {
+    font-weight: 500;
+  }
+  .cap-status {
+    text-align: center;
+    padding: 2px 8px;
+    border-radius: var(--r-full);
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .status-supported {
+    background: var(--success-soft);
+    color: var(--success-text);
+  }
+  .status-restricted {
+    background: var(--warning-soft);
+    color: var(--warning-text);
+  }
+  .status-unsupported {
+    background: var(--panel-hover);
+    color: var(--text-muted);
+  }
+  .status-unverified {
+    background: var(--info-soft);
+    color: var(--info-text);
+  }
+  .cap-reason {
+    color: var(--text-muted);
+  }
+  .doc-link {
+    margin-top: 14px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .doc-link code {
+    background: var(--panel-hover);
+    padding: 2px 6px;
+    border-radius: var(--r-xs);
+  }
+  .sync-row {
+    grid-template-columns: 64px 176px minmax(0, 1fr);
+  }
+  .search-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .search-input {
+    flex: 1;
+    min-width: 200px;
+    height: 34px;
+  }
+  .search-error {
+    margin: 10px 0 0;
+    font-size: 12px;
+    color: var(--danger-text);
+  }
+  .search-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 12px 0 8px;
+  }
+  .search-tip {
+    margin: 0;
+    font-size: 12px;
+  }
 </style>

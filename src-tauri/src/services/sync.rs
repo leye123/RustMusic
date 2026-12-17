@@ -329,7 +329,7 @@ mod tests {
             id: 0, provider_id: "kugou".into(), remote_id: "t1".into(),
             album_audio_id: None,
             title: "T".into(), artist: "A".into(), album: "Al".into(),
-            duration: 1, cover_url: None, external_url: None, added_at: Some(1), synced_at: now_secs(),
+            duration: 1, cover_url: None, external_url: None, fee_type: None, added_at: Some(1), synced_at: now_secs(),
         };
         let data = SyncData {
             tracks: vec![track], favorite_track_ids: vec!["t1".into()], ..Default::default()

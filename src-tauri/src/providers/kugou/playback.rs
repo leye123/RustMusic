@@ -360,8 +360,51 @@ fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+/// 规整用户选择的云端音质档位（仅允许酷狗支持的四档，默认 128 标准音质）
+pub fn normalize_audio_quality(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "320" | "hq" => "320",
+        "flac" | "sq" => "flac",
+        "high" | "hires" | "hi-res" => "high",
+        _ => "128",
+    }
+}
+
+/// 从目标音质向低音质依次回退的尝试顺序（确保高音质不可用时仍能正常播放）
+pub fn quality_fallback_chain(preferred: &str) -> &'static [&'static str] {
+    match normalize_audio_quality(preferred) {
+        "high" => &["high", "flac", "320", "128"],
+        "flac" => &["flac", "320", "128"],
+        "320" => &["320", "128"],
+        _ => &["128"],
+    }
+}
+
+/// 按音质生成音频缓存文件主干名：128 保持旧命名兼容已有缓存，更高音质带后缀隔离，
+/// 避免用户切到 320/FLAC 后仍命中旧的 128k 缓存文件。
+pub fn cache_stem_for_quality(stem: &str, quality: &str) -> String {
+    let q = normalize_audio_quality(quality);
+    if q == "128" {
+        stem.to_string()
+    } else {
+        format!("{}_{}", stem, q)
+    }
+}
+
+/// 匹配 priv_url 返回条目所属音质档位（用于按用户偏好排序选取）
+fn quality_rank(item_quality: Option<&str>, chain: &[&str]) -> usize {
+    let Some(raw) = item_quality else {
+        return chain.len();
+    };
+    let norm = raw.trim().to_ascii_lowercase();
+    chain
+        .iter()
+        .position(|&q| q == norm || (q == "flac" && norm == "sq") || (q == "320" && norm == "hq"))
+        .unwrap_or(chain.len())
+}
+
 impl CommunityAuth {
-    /// 解析播放地址：先标准接口，失败再走新版私有地址接口
+    /// 解析播放地址（默认标准 128 音质）
     pub async fn resolve_song_url(
         &self,
         hash: &str,
@@ -369,22 +412,77 @@ impl CommunityAuth {
         album_audio_id: i64,
         free_part: bool,
     ) -> Result<SongUrl> {
+        self.resolve_song_url_with_quality(hash, album_id, album_audio_id, free_part, "128")
+            .await
+    }
+
+    /// 按用户首选音质解析播放地址：优先目标音质，拿不到或无权限时自动逐档降级到 128
+    pub async fn resolve_song_url_with_quality(
+        &self,
+        hash: &str,
+        album_id: i64,
+        album_audio_id: i64,
+        free_part: bool,
+        preferred_quality: &str,
+    ) -> Result<SongUrl> {
         let hash = norm_hash(hash);
+        let chain = quality_fallback_chain(preferred_quality);
         let mut blocks: Vec<PlaybackBlock> = Vec::new();
 
-        match self.fetch_url_v5(&hash, album_id, album_audio_id, free_part).await {
+        // 1) 首选音质先走标准 /v5/url
+        match self
+            .fetch_url_v5(&hash, album_id, album_audio_id, free_part, chain[0])
+            .await
+        {
             Ok(song_url) if song_url.has_url() => return Ok(song_url),
             Ok(_) => blocks.push(PlaybackBlock::copyright("标准接口未返回可用地址")),
-            Err(e) => blocks.push(block_of(e)),
+            Err(e) => {
+                let b = block_of(e);
+                let stop_early = matches!(b.reason, BlockReason::AuthRequired | BlockReason::RateLimited);
+                blocks.push(b);
+                if stop_early {
+                    return Err(ProviderError::Playback(blocks.pop().unwrap()));
+                }
+            }
         }
 
-        match self.fetch_priv_url_v6(&hash, album_audio_id, free_part).await {
+        // 2) 新版 /v6/priv_url 一次返回多档音质，按用户偏好档位从高到低挑选首个非加密可播地址
+        match self
+            .fetch_priv_url_v6(&hash, album_audio_id, free_part, chain)
+            .await
+        {
             Ok(song_url) if song_url.has_url() => return Ok(song_url),
             Ok(_) => blocks.push(PlaybackBlock::copyright("新版接口未返回可用地址")),
-            Err(e) => blocks.push(block_of(e)),
+            Err(e) => {
+                let b = block_of(e);
+                let stop_early = matches!(b.reason, BlockReason::AuthRequired | BlockReason::RateLimited);
+                blocks.push(b);
+                if stop_early {
+                    return Err(ProviderError::Playback(blocks.pop().unwrap()));
+                }
+            }
         }
 
-        // 两路失败时取"最需要用户处理"的原因，避免把频控/会员问题误报成版权缺失
+        // 3) 若用户选了高音质且前两路都未拿到，再用 /v5/url 依次降级尝试低档音质
+        for &fallback_q in chain.iter().skip(1) {
+            match self
+                .fetch_url_v5(&hash, album_id, album_audio_id, free_part, fallback_q)
+                .await
+            {
+                Ok(song_url) if song_url.has_url() => return Ok(song_url),
+                Ok(_) => {}
+                Err(e) => {
+                    let b = block_of(e);
+                    let stop_early = matches!(b.reason, BlockReason::AuthRequired | BlockReason::RateLimited);
+                    blocks.push(b);
+                    if stop_early {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 全部失败时取"最需要用户处理"的原因，避免把频控/会员问题误报成版权缺失
         let block = PlaybackBlock::dominant(&blocks).unwrap_or_else(|| {
             PlaybackBlock::unknown("两个地址接口均未返回可播地址")
         });
@@ -544,8 +642,10 @@ pub async fn fetch_lyrics(
         album_id: i64,
         album_audio_id: i64,
         free_part: bool,
+        quality: &str,
     ) -> Result<SongUrl> {
         let hash = norm_hash(hash);
+        let quality = normalize_audio_quality(quality);
         let uid = self.auth_pair().map(|(_, id)| id).unwrap_or(0);
         // key 必须用与请求参数完全相同的 hash（含大小写）
         let key = crypto::sign_key(&hash, &self.mid(), uid, crypto::STANDARD_APPID);
@@ -556,7 +656,7 @@ pub async fn fetch_lyrics(
             ("ssa_flag", "is_fromtrack".into()),
             ("version", "11430".into()),
             ("page_id", "151369488".into()),
-            ("quality", "128".into()),
+            ("quality", quality.into()),
             ("album_audio_id", album_audio_id.to_string()),
             ("behavior", "play".into()),
             ("pid", "2".into()),
@@ -657,7 +757,7 @@ pub async fn fetch_lyrics(
             ext_name: meta_str(&["extName", "ext_name"]),
             bit_rate: meta_i64(&["bitRate", "bit_rate", "bitrate"]),
             time_length: meta_i64(&["timeLength", "time_length", "timelength"]),
-            quality: meta_str(&["quality"]).or_else(|| Some("128".into())),
+            quality: meta_str(&["quality"]).or_else(|| Some(quality.into())),
             free_part,
             status,
             priv_status: meta_i64(&["priv_status", "privStatus"]),
@@ -670,6 +770,7 @@ pub async fn fetch_lyrics(
         hash: &str,
         album_audio_id: i64,
         free_part: bool,
+        quality_chain: &[&str],
     ) -> Result<SongUrl> {
         let hash = norm_hash(hash);
         let (token, uid) = self.auth_pair().unwrap_or((String::new(), 0));
@@ -682,7 +783,7 @@ pub async fn fetch_lyrics(
             ("behavior", json!("play")),
             (
                 "qualities",
-                json!(["128", "320", "flac", "high", "multitrack", "super"]),
+                json!(quality_chain),
             ),
             (
                 "resource",
@@ -756,6 +857,7 @@ pub async fn fetch_lyrics(
         };
         // 加密容器候选：接口只给 .mgg 时单独归类，不要伪装成"版权缺失"
         let mut encrypted: Option<(String, &Value)> = None;
+        let mut best: Option<(usize, SongUrl)> = None;
         for item in items {
             let mut urls = collect_urls(item.get("url"));
             if urls.is_empty() {
@@ -786,7 +888,9 @@ pub async fn fetch_lyrics(
                 continue;
             }
             let mut urls = playable;
-            return Ok(SongUrl {
+            let q = pick_str(item, &["quality", "quality_name"]);
+            let rank = quality_rank(q.as_deref(), quality_chain);
+            let candidate = SongUrl {
                 url: urls.first().cloned(),
                 backup_urls: {
                     let mut b = urls.drain(1..).collect::<Vec<_>>();
@@ -807,11 +911,20 @@ pub async fn fetch_lyrics(
                 time_length: info
                     .and_then(|i| pick_i64(i, &["duration", "time_length"]))
                     .or_else(|| pick_i64(item, &["time_length", "timeLength"])),
-                quality: pick_str(item, &["quality", "quality_name"]),
+                quality: q,
                 free_part,
                 status: pick_i64(item, &["status"]),
                 priv_status: pick_i64(item, &["priv_status", "privStatus"]),
-            });
+            };
+            if best.as_ref().map(|(r, _)| rank < *r).unwrap_or(true) {
+                best = Some((rank, candidate));
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+        if let Some((_, song_url)) = best {
+            return Ok(song_url);
         }
 
         if encrypted.is_some() {
@@ -868,26 +981,14 @@ pub async fn ensure_cached_audio_async(
     remote_id: &str,
 ) -> Result<PathBuf> {
     let hash = norm_hash(remote_id);
-    let stem = sanitize_cache_name(&hash);
-    // 先查本地缓存：命中就不发任何网络请求。
-    // 旧实现每次播放都要先解析直链（resolve_audio_id / resolve_song_url），
-    // 即使文件早已缓存也要联网；直链有时效性，离线时会把已缓存的歌也判成不可播。
-    if let Some(hit) = take_valid_cached_audio(cache_root, &stem) {
-        if cached_audio_is_decodable(&hit) {
-            return Ok(hit);
-        }
-        // 能通过浅校验但解不出来：删掉重新下载，否则这首歌永远播不出来
-        eprintln!(
-            "[cache] 缓存文件无法解码，删除后重新下载：{}",
-            hit.display()
-        );
-        let _ = std::fs::remove_file(&hit);
-    }
-    let album_audio_id = {
+    let base_stem = sanitize_cache_name(&hash);
+    let (album_audio_id, preferred_quality) = {
         let conn = db
             .conn
             .lock()
             .map_err(|e| ProviderError::Other(e.to_string()))?;
+        let quality = crate::database::repositories::settings_repo::get_or(&conn, "audio_quality", "128")
+            .unwrap_or_else(|_| "128".to_string());
         // 老数据可能存的是原始大小写，两个都查一下
         let found = crate::database::repositories::sync_repo::find_remote_track(&conn, "kugou", remote_id)
             .ok()
@@ -897,14 +998,28 @@ pub async fn ensure_cached_audio_async(
                     .ok()
                     .flatten()
             });
-        found.and_then(|t| t.album_audio_id).unwrap_or(0)
+        (found.and_then(|t| t.album_audio_id).unwrap_or(0), quality)
     };
+    let stem = cache_stem_for_quality(&base_stem, &preferred_quality);
+    // 先查本地缓存（按目标音质隔离）：命中就不发任何网络请求。
+    if let Some(hit) = take_valid_cached_audio(cache_root, &stem) {
+        if cached_audio_is_decodable(&hit) {
+            return Ok(hit);
+        }
+        eprintln!(
+            "[cache] 缓存文件无法解码，删除后重新下载：{}",
+            hit.display()
+        );
+        let _ = std::fs::remove_file(&hit);
+    }
 
     let mut id = album_audio_id;
     if id <= 0 {
         id = auth.resolve_audio_id(&hash).await?;
     }
-    let song_url = auth.resolve_song_url(&hash, 0, id, false).await?;
+    let song_url = auth
+        .resolve_song_url_with_quality(&hash, 0, id, false, &preferred_quality)
+        .await?;
     let url = song_url
         .candidates()
         .into_iter()
@@ -1101,6 +1216,24 @@ pub async fn download_audio(url: &str, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_normalization_and_fallback_chain() {
+        assert_eq!(normalize_audio_quality("128"), "128");
+        assert_eq!(normalize_audio_quality("320"), "320");
+        assert_eq!(normalize_audio_quality("FLAC"), "flac");
+        assert_eq!(normalize_audio_quality("high"), "high");
+        assert_eq!(normalize_audio_quality("unknown"), "128");
+
+        assert_eq!(quality_fallback_chain("high"), &["high", "flac", "320", "128"]);
+        assert_eq!(quality_fallback_chain("flac"), &["flac", "320", "128"]);
+        assert_eq!(quality_fallback_chain("320"), &["320", "128"]);
+        assert_eq!(quality_fallback_chain("128"), &["128"]);
+
+        assert_eq!(cache_stem_for_quality("abc", "128"), "abc");
+        assert_eq!(cache_stem_for_quality("abc", "320"), "abc_320");
+        assert_eq!(cache_stem_for_quality("abc", "flac"), "abc_flac");
+    }
 
     #[test]
     fn collect_urls_handles_string_and_array() {
@@ -1516,7 +1649,7 @@ mod live_diag {
                     );
                 }
             }
-            match auth.fetch_priv_url_v6(hash, *id, false).await {
+            match auth.fetch_priv_url_v6(hash, *id, false, &["128", "320", "flac", "high"]).await {
                 Ok(u) => println!(
                     "  [v6] quality={:?} ext={:?} size={:?} priv={:?} url={:?}",
                     u.quality, u.ext_name, u.file_size, u.priv_status, u.url

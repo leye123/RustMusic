@@ -286,7 +286,7 @@ impl WebviewLifecycle {
     fn sync_player_state(&self, app: &AppHandle) {
         if let Some(state) = app.try_state::<crate::state::AppState>() {
             let ps = state.player_state();
-            let _ = app.emit("player-state", ps);
+            let _ = app.emit_to(self.label, "player-state", ps);
         }
     }
 

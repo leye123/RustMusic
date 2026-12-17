@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { CapabilityInfo } from '../types/provider';
+import type { FeeType } from '../types/music';
 
 export interface ProviderSummary {
   providerId: string;
@@ -30,6 +31,7 @@ export interface RemoteTrack {
   duration: number;
   coverUrl: string | null;
   externalUrl: string | null;
+  feeType?: FeeType | null;
   addedAt: number | null;
   syncedAt: number;
 }

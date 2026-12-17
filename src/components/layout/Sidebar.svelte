@@ -2,7 +2,7 @@
   import type { Component } from 'svelte';
   import {
     House, Library, History, Clock3, Heart, ListMusic, Cloud, Settings as SettingsIcon,
-    ChevronLeft, ChevronRight,
+    PanelLeftClose, PanelLeftOpen,
   } from '@lucide/svelte';
 
   interface NavItem {
@@ -42,20 +42,19 @@
         { id: 'playlists', label: '我的歌单', icon: ListMusic },
       ],
     },
-    { title: '在线音乐', items: [{ id: 'kugou', label: '酷狗音乐', icon: Cloud }] },
-    { title: '其他', items: [{ id: 'settings', label: '设置', icon: SettingsIcon }] },
+    { title: '在线平台', items: [{ id: 'kugou', label: '酷狗音乐', icon: Cloud }] },
+    { title: '偏好', items: [{ id: 'settings', label: '设置', icon: SettingsIcon }] },
   ];
 
   function isActive(id: string) {
     if (id === current) return true;
-    // 搜索结果页归属到「本地音乐」的导航上下文
     if (id === 'local' && current === 'search') return true;
     return false;
   }
 </script>
 
 <aside class="sidebar" class:collapsed>
-  <nav class="nav">
+  <nav class="nav" aria-label="主导航">
     {#each groups as group (group.title)}
       <div class="nav-group">
         <p class="nav-group-title">{group.title}</p>
@@ -67,7 +66,9 @@
             aria-current={isActive(item.id) ? 'page' : undefined}
             title={collapsed ? item.label : undefined}
           >
-            <item.icon size={19} strokeWidth={1.8} />
+            <span class="nav-ico">
+              <item.icon size={18} strokeWidth={isActive(item.id) ? 2.15 : 1.75} />
+            </span>
             <span class="nav-label">{item.label}</span>
           </button>
         {/each}
@@ -76,15 +77,17 @@
   </nav>
 
   <div class="foot">
-    <span class="foot-dot"></span>
-    <span class="foot-text">{version ? `v${version}` : 'Rust 核心'}</span>
+    <div class="ver-badge">
+      <span class="foot-dot"></span>
+      <span class="foot-text t-num">{version ? `v${version}` : 'Rust 核心'}</span>
+    </div>
     <button
       class="collapse-btn"
       onclick={() => ontoggle?.()}
       title={collapsed ? '展开导航栏' : '折叠导航栏'}
       aria-label={collapsed ? '展开导航栏' : '折叠导航栏'}
     >
-      {#if collapsed}<ChevronRight size={16} />{:else}<ChevronLeft size={16} />{/if}
+      {#if collapsed}<PanelLeftOpen size={16} />{:else}<PanelLeftClose size={16} />{/if}
     </button>
   </div>
 </aside>
@@ -96,51 +99,167 @@
     display: flex;
     flex-direction: column;
     background: var(--sidebar);
-    border-right: 1px solid var(--divider);
-    padding: 0 10px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-lg);
+    box-shadow: var(--rim), var(--shell-shadow);
+    padding: 6px 10px;
+    overflow: hidden;
     transition: width var(--t-base) var(--ease);
   }
-  /* 折叠态：窄图标栏（参考图 1 的左侧形态） */
   .sidebar.collapsed {
-    width: 68px;
-    padding: 0 8px;
+    width: 66px;
+    padding: 6px 8px;
   }
-  /* 折叠后用细线分隔分组，替代被隐藏的分组标题 */
   .sidebar.collapsed .nav-group + .nav-group {
     margin-top: 10px;
     padding-top: 10px;
-    border-top: 1px solid var(--border-soft);
+    border-top: 1px solid var(--divider);
   }
   .sidebar.collapsed .nav-item {
     height: 42px;
-    border-radius: var(--r-md);
+    padding: 0;
+    justify-content: center;
   }
-  /* 折叠态悬停：图标略放大，配合 title 提示功能名 */
-  .sidebar.collapsed .nav-item:hover :global(svg) {
+  .sidebar.collapsed .nav-item:hover .nav-ico {
     transform: scale(1.08);
   }
-  .sidebar.collapsed .nav-item :global(svg) {
-    transition: transform var(--t-fast) var(--ease);
-  }
   .sidebar.collapsed .nav-label,
-  .sidebar.collapsed .foot-text,
-  .sidebar.collapsed .foot-dot,
+  .sidebar.collapsed .ver-badge,
   .sidebar.collapsed .nav-group-title {
     display: none;
   }
-
-  .sidebar.collapsed .nav-item,
   .sidebar.collapsed .foot {
     justify-content: center;
-    padding-left: 0;
-    padding-right: 0;
+    padding: 6px 0 4px;
+  }
+  .sidebar.collapsed .collapse-btn {
+    margin-left: 0;
+  }
+
+  .nav {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px 0;
+  }
+  .nav-group + .nav-group {
+    margin-top: 16px;
+  }
+  .nav-group-title {
+    margin: 0 0 6px;
+    padding: 0 11px;
+    font-size: 10.5px;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+  }
+
+  .nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    width: 100%;
+    height: 38px;
+    padding: 0 11px;
+    margin-bottom: 2px;
+    border: 1px solid transparent;
+    border-radius: var(--r-md);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13.5px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+  }
+  .nav-ico {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    transition: transform var(--t-fast) var(--ease);
+  }
+  .nav-item:hover {
+    background: var(--panel-hover);
+    color: var(--text);
+  }
+  .nav-item:active {
+    transform: scale(0.97);
+  }
+  .nav-item.active {
+    background: linear-gradient(
+      90deg,
+      var(--accent-soft-2) 0%,
+      color-mix(in srgb, var(--accent-soft) 55%, transparent) 100%
+    );
+    border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--accent);
+    font-weight: 650;
+  }
+  .nav-item.active::before {
+    content: '';
+    position: absolute;
+    left: 3px;
+    top: 9px;
+    bottom: 9px;
+    width: 3px;
+    border-radius: var(--r-full);
+    background: linear-gradient(180deg, var(--accent), var(--accent-2));
+    box-shadow: 0 0 10px var(--accent-glow);
+  }
+  .sidebar.collapsed .nav-item.active::before {
+    left: 2px;
+    top: 11px;
+    bottom: 11px;
+  }
+  .nav-item.active :global(svg) {
+    color: var(--accent);
+  }
+  .nav-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 6px 6px;
+    border-top: 1px solid var(--divider);
+    flex-shrink: 0;
+  }
+  .ver-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--r-full);
+    background: var(--panel-hover);
+    border: 1px solid var(--border-soft);
+  }
+  .foot-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--success);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--success) 65%, transparent);
+    flex-shrink: 0;
+  }
+  .foot-text {
+    font-size: 11px;
+    font-weight: 550;
+    color: var(--text-muted);
   }
   .collapse-btn {
     margin-left: auto;
     display: grid;
     place-items: center;
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
     flex-shrink: 0;
     border: none;
     border-radius: var(--r-sm);
@@ -152,77 +271,5 @@
   .collapse-btn:hover {
     background: var(--panel-hover);
     color: var(--text);
-  }
-  .sidebar.collapsed .collapse-btn {
-    margin-left: 0;
-  }
-
-  .nav {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 12px 0 12px;
-  }
-  .nav-group + .nav-group {
-    margin-top: 16px;
-  }
-  .nav-group-title {
-    margin: 0 0 4px;
-    padding: 0 12px;
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--text-faint);
-  }
-
-  .nav-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: 100%;
-    height: 40px;
-    padding: 0 12px;
-    border: none;
-    border-radius: var(--r-md);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 14px;
-    text-align: left;
-    cursor: pointer;
-    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
-  }
-  .nav-item:hover {
-    background: var(--panel-hover);
-    color: var(--text);
-  }
-  .nav-item.active {
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
-  }
-  .nav-item.active :global(svg) {
-    color: var(--accent);
-  }
-
-  .foot {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    height: 44px;
-    padding: 0 12px;
-    border-top: 1px solid var(--border-soft);
-    flex-shrink: 0;
-  }
-  .foot-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--success);
-    flex-shrink: 0;
-  }
-  .foot-text {
-    font-size: 11px;
-    color: var(--text-faint);
   }
 </style>

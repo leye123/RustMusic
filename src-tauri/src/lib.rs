@@ -149,18 +149,20 @@ pub fn run() {
                 let saved_pos: Arc<std::sync::Mutex<(Option<i64>, u64, std::time::Instant)>> =
                     Arc::new(std::sync::Mutex::new((None, 0, std::time::Instant::now())));
                 engine.start_state_events(Box::new(move |ps| {
-                    // 窗口隐藏时不推状态：每秒 4 次的 IPC 在隐藏页里会堆成队列，
-                    // 恢复可见时一次性冲刷，正是「隐藏十几分钟后回来卡死」的典型成因。
-                    // 可见性恢复时 lifecycle 会补推一帧最新状态，界面不会停在旧进度。
+                    // 定向推送：只发给当前真正可见的窗口，绝不每秒 4 次唤醒处于低内存态的隐藏窗口
                     if crate::system::lifecycle::main_window_visible() {
-                        let _ = handle.emit("player-state", ps.clone());
-                    } else if crate::system::mini::is_visible(&handle) {
-                        // 主窗口隐藏、迷你面板正在显示：只推给面板。
-                        // 没有这一支，面板的进度条/歌名/播放态会在主窗口隐藏期间
-                        // 完全停更（实测隐藏 4 秒 0 次事件）——点「下一首」看起来
-                        // 就像永远加载不出来，进度条也一格不动。
-                        // 仍然不推给隐藏的主窗口：那正是「隐藏十几分钟后回来卡死」的成因。
-                        let _ = handle.emit_to(crate::system::mini::LABEL, "player-state", ps.clone());
+                        let _ = handle.emit_to(
+                            crate::system::lifecycle::MAIN,
+                            "player-state",
+                            ps.clone(),
+                        );
+                    }
+                    if crate::system::mini::is_visible(&handle) {
+                        let _ = handle.emit_to(
+                            crate::system::mini::LABEL,
+                            "player-state",
+                            ps.clone(),
+                        );
                     }
                     // 统一同步到托盘 / 任务栏缩略图 / Windows SMTC（内部做差异与节流）
                     crate::system::state_sync::notify(ps.clone());
@@ -463,6 +465,8 @@ pub fn run() {
             storage_commands::open_storage_dir,
             storage_commands::restart_app,
             crate::system::mini::mini_set_interacting,
+            crate::system::mini::mini_set_pinned,
+            crate::system::mini::mini_hide,
             storage_commands::clear_cache,
             media_commands::get_cover,
             media_commands::get_current_cover,
@@ -500,6 +504,7 @@ pub fn run() {
             system_commands::list_output_devices,
             system_commands::get_output_device,
             system_commands::set_replaygain_mode,
+            system_commands::set_audio_quality,
             system_commands::set_output_device,
             system_commands::get_eq_meta,
             system_commands::get_eq_settings,

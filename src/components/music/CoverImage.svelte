@@ -15,6 +15,12 @@
   let failed = $state(false);
   // 本地封面缓存优先（不依赖网络、已校验），云端 CDN 直链兜底
   const src = $derived(path ? convertFileSrc(path) : (url ?? null));
+
+  // 源地址变更时（如虚拟列表复用或异步补全封面）重置失败状态，避免永久停在占位图标
+  $effect(() => {
+    void src;
+    failed = false;
+  });
 </script>
 
 <div

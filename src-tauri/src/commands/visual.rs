@@ -103,6 +103,10 @@ pub async fn get_album_visual(state: State<'_, AppState>, song_id: i64) -> Resul
     });
 
     if let Ok(mut guard) = cache().lock() {
+        // 有界缓存上限：防止长时间连续切歌导致内存无限累积
+        if guard.len() >= 128 {
+            guard.clear();
+        }
         guard.insert(path.clone(), visual.clone());
     }
     eprintln!(
@@ -141,6 +145,7 @@ mod tests {
             duration: 200,
             cover_url: cover_url.map(|s| s.to_string()),
             external_url: None,
+            fee_type: None,
             added_at: None,
             synced_at: 0,
         }

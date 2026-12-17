@@ -49,7 +49,7 @@
     hideAddFavorite = false,
   }: Props = $props();
 
-  const ROW = 62;
+  const ROW = 60;
   /// 超过这个数量才启用虚拟滚动（小列表直接渲染，交互更简单）
   const VIRTUAL_THRESHOLD = 80;
   const OVERSCAN = 6;
@@ -70,7 +70,11 @@
     (selectable ? '26px ' : '') +
       '30px minmax(180px, 2.6fr) minmax(90px, 1.1fr) ' +
       (showAlbum ? 'minmax(90px, 1.2fr) ' : '') +
-      '58px 76px',
+      '58px 86px',
+  );
+  // 窄窗口隐藏专辑列时同步收拢网格轨道，避免右侧出现空白列
+  const colsCompact = $derived(
+    (selectable ? '26px ' : '') + '30px minmax(180px, 2.6fr) minmax(90px, 1.1fr) 58px 86px',
   );
 
   const ps = $derived(playerStore.state);
@@ -172,7 +176,7 @@
 
 <div
   class="songs"
-  style="--cols:{cols}"
+  style="--cols:{cols};--cols-compact:{colsCompact}"
   role={songs.length > 0 ? 'table' : undefined}
   aria-label={songs.length > 0 ? ariaLabel : undefined}
   aria-rowcount={songs.length > 0 ? songs.length + 1 : undefined}
@@ -268,14 +272,20 @@
     transform: translateX(-50%);
     z-index: 55;
     padding: 8px 14px;
-    border-radius: 999px;
+    border-radius: var(--r-full);
     font-size: 12px;
+    font-weight: 500;
     background: var(--panel);
     border: 1px solid var(--border);
     color: var(--text);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.18);
+    box-shadow: var(--shadow-md);
+    animation: toast-in var(--t-base) var(--ease);
   }
-  .list-toast.err { border-color: #fca5a5; color: #b91c1c; }
+  .list-toast.err {
+    background: var(--danger-soft);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
+  }
   .songs-scroll {
     height: var(--songs-h);
     overflow-y: auto;

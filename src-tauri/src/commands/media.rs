@@ -153,12 +153,17 @@ pub async fn get_current_cover(state: State<'_, AppState>) -> Result<Option<Stri
             let songs = song_repo::get_by_ids(&conn, &[song_id]).map_err(|e| e.to_string())?;
             songs.into_iter().find_map(|s| s.local_path)
         };
-        return Ok(info.and_then(|path| {
-            state
-                .cover_cache
+        let Some(path) = info else {
+            return Ok(None);
+        };
+        let cache = state.cover_cache.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            cache
                 .get_or_extract(song_id, Path::new(&path))
                 .map(|p| p.to_string_lossy().to_string())
-        }));
+        })
+        .await
+        .map_err(|e| format!("提取当前封面失败：{}", e));
     }
 
     let row_id = -1_000_000 - song_id;

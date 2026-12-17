@@ -96,10 +96,15 @@ pub fn blurred_path_for(cover: &Path) -> PathBuf {
 /// 缩到 64x64 本身就等价于一次强模糊，再配合双线性放大，
 /// 前端拿它当背景完全不需要实时模糊，省掉持续的重绘开销。
 pub fn build(cover: &Path) -> Result<AlbumVisual, String> {
-    let img = image::open(cover).map_err(|e| format!("读取封面失败: {}", e))?;
+    // 先快速缩到 128x128 并立即释放原图，避免高分辨率封面（如 3000x3000）
+    // 在后续 Gaussian 缩放与统计阶段长时间占用数十 MB 解码内存。
+    let base = {
+        let img = image::open(cover).map_err(|e| format!("读取封面失败: {}", e))?;
+        img.resize(128, 128, image::imageops::FilterType::Triangle)
+    };
 
     // ---- 配色：缩到 48x48 后按 6 档量化统计频次 ----
-    let small = img
+    let small = base
         .resize(48, 48, image::imageops::FilterType::Triangle)
         .to_rgb8();
     type ColorBucket = (u32, u64, u64, u64);
@@ -152,7 +157,7 @@ pub fn build(cover: &Path) -> Result<AlbumVisual, String> {
     let blurred = blurred_path_for(cover);
     let fresh = std::fs::metadata(&blurred).map(|m| m.len() > 0).unwrap_or(false);
     if !fresh {
-        let tiny = img.resize(64, 64, image::imageops::FilterType::Gaussian);
+        let tiny = base.resize(64, 64, image::imageops::FilterType::Gaussian);
         if let Err(e) = tiny.save(&blurred) {
             eprintln!("[visual] 生成模糊封面失败（{}）：{}", blurred.display(), e);
         }

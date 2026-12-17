@@ -3,7 +3,7 @@
   import {
     FolderPlus, RefreshCw, Search, Trash2, Folder, LoaderCircle, X, Music2,
     ListChecks, Play, CheckCheck, ListPlus, Heart, ListMusic as ListMusicIcon,
-    Disc3, User
+    Disc3, User, ChevronDown,
   } from '@lucide/svelte';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { libraryApi } from '../services/library';
@@ -25,7 +25,9 @@
   let scanning = $state(false);
   let scanProgress = $state<ScanProgress | null>(null);
   let scanSummary = $state<ScanResult | null>(null);
+  let dirsExpanded = $state<boolean | null>(null);
   let errorMsg = $state('');
+  const showDirs = $derived(dirsExpanded ?? (directories.length === 0 || scanning || !!scanSummary));
   let page = $state(0);
   const pageSize = 50;
   let selectMode = $state(false);
@@ -37,9 +39,9 @@
   let deleteTargets = $state<Song[] | null>(null);
   let deleting = $state(false);
   let deleteError = $state<string | null>(null);
-  let unlisten: (() => void) | null = null;
-  let unlistenChanged: (() => void) | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadSeq = 0;
+  let albumSeq = 0;
 
   // ---- 视图切换：歌曲 / 专辑 / 艺术家 ----
   type View = 'songs' | 'albums' | 'artists';
@@ -65,14 +67,17 @@
   });
 
   async function loadAlbums() {
+    const seq = ++albumSeq;
     albumsLoading = true;
     try {
-      albums = await libraryApi.listAlbums();
-      void hydrateAlbumCovers();
+      const list = await libraryApi.listAlbums();
+      if (seq !== albumSeq) return;
+      albums = list;
+      void hydrateAlbumCovers(seq);
     } catch (e) {
-      errorMsg = String(e);
+      if (seq === albumSeq) errorMsg = String(e);
     } finally {
-      albumsLoading = false;
+      if (seq === albumSeq) albumsLoading = false;
     }
   }
 
@@ -87,20 +92,33 @@
     }
   }
 
-  /// 没有数据库封面的专辑：用该专辑第一首歌现场提取，最多 4 并发
-  async function hydrateAlbumCovers() {
+  /// 没有数据库封面的专辑：用该专辑第一首歌现场提取，最多 4 并发并批量刷新视图
+  async function hydrateAlbumCovers(seq: number) {
     const targets = albums.filter((a) => !a.coverPath).slice(0, 48);
     if (targets.length === 0) return;
     let cursor = 0;
+    const found = new Map<string, string>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flush = () => {
+      flushTimer = null;
+      if (seq !== albumSeq || found.size === 0) return;
+      const patch = new Map(found);
+      found.clear();
+      albums = albums.map((a) => {
+        const p = patch.get(`${a.album}::${a.artist}`);
+        return p && !a.coverPath ? { ...a, coverPath: p } : a;
+      });
+    };
+
     const workers = Array.from({ length: 4 }, async () => {
-      while (cursor < targets.length) {
+      while (cursor < targets.length && seq === albumSeq) {
         const item = targets[cursor++];
         try {
           const path = await mediaApi.getCover(item.firstSongId);
-          if (path) {
-            albums = albums.map((a) =>
-              a.album === item.album && a.artist === item.artist ? { ...a, coverPath: path } : a,
-            );
+          if (path && seq === albumSeq) {
+            found.set(`${item.album}::${item.artist}`, path);
+            if (!flushTimer) flushTimer = setTimeout(flush, 80);
           }
         } catch {
           /* 没封面就显示占位 */
@@ -108,6 +126,8 @@
       }
     });
     await Promise.all(workers);
+    if (flushTimer) clearTimeout(flushTimer);
+    flush();
   }
 
   function switchView(next: View) {
@@ -154,41 +174,43 @@
   }
 
   async function loadSongs() {
+    const seq = ++loadSeq;
     loading = true;
     try {
+      let nextSongs: Song[];
+      let nextTotal: number;
       if (filter) {
         // 专辑/艺术家详情：一次取全，不分页（单张专辑通常十几首）
         const list =
           filter.kind === 'album'
             ? await libraryApi.songsInAlbum(filter.label, filter.artist ?? '')
             : await libraryApi.songsByArtist(filter.label);
-        songs = list;
-        total = list.length;
+        nextSongs = list;
+        nextTotal = list.length;
       } else {
         const q = query.trim() || null;
         const pageData = await libraryApi.querySongs(q, pageSize, page * pageSize);
-        songs = pageData.songs;
-        total = pageData.total;
+        nextSongs = pageData.songs;
+        nextTotal = pageData.total;
       }
+      if (seq !== loadSeq) return;
+      songs = nextSongs;
+      total = nextTotal;
       // 翻页/搜索后清空选择，保证「已选 N 首」与批量操作范围一致
       selectedIds = new Set();
       // 后台提取封面缩略图（不阻塞列表）
-      void hydrateCovers(songs);
+      void hydrateCovers(songs, seq);
     } catch (e) {
-      errorMsg = String(e);
+      if (seq === loadSeq) errorMsg = String(e);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
   /**
-   * 后台补齐当前页的封面。
-   *
-   * 云端歌曲必须走 remoteCoverPaths（按 remote_id 取已缓存的云端封面）：
-   * getCover 只能从本地音频文件提取内嵌封面，对没有本地文件的云端歌曲恒返回空，
-   * 之前这里只调 getCover，导致本地音乐页里的云端歌曲全部显示占位图标。
+   * 后台补齐当前页的封面（按批次合并更新，避免单页 50 首歌触发 50 次整表克隆）。
    */
-  async function hydrateCovers(list: Song[]) {
+  async function hydrateCovers(list: Song[], seq: number) {
     const remoteIds = Array.from(
       new Set(
         list
@@ -200,6 +222,7 @@
       const map = await mediaApi
         .remoteCoverPaths(remoteIds, true)
         .catch(() => ({}) as Record<string, string>);
+      if (seq !== loadSeq) return;
       if (map && Object.keys(map).length > 0) {
         songs = songs.map((s) => {
           const path = s.remoteId ? map[s.remoteId] : undefined;
@@ -208,17 +231,32 @@
       }
     }
 
-    // 本地歌曲：从音频文件提取内嵌封面，最多 4 个并发
+    // 本地歌曲：从音频文件提取内嵌封面，最多 4 个并发 + 80ms 合并刷新
     const targets = list.filter((s) => !s.coverPath && s.sourceType === 'local');
     if (targets.length === 0) return;
     let cursor = 0;
+    const found = new Map<number, string>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flush = () => {
+      flushTimer = null;
+      if (seq !== loadSeq || found.size === 0) return;
+      const patch = new Map(found);
+      found.clear();
+      songs = songs.map((s) => {
+        const p = patch.get(s.id);
+        return p && !s.coverPath ? { ...s, coverPath: p } : s;
+      });
+    };
+
     const workers = Array.from({ length: 4 }, async () => {
-      while (cursor < targets.length) {
+      while (cursor < targets.length && seq === loadSeq) {
         const song = targets[cursor++];
         try {
           const path = await mediaApi.getCover(song.id);
-          if (path) {
-            songs = songs.map((s) => (s.id === song.id ? { ...s, coverPath: path } : s));
+          if (path && seq === loadSeq) {
+            found.set(song.id, path);
+            if (!flushTimer) flushTimer = setTimeout(flush, 80);
           }
         } catch {
           /* 无封面：保持占位图标 */
@@ -226,6 +264,8 @@
       }
     });
     await Promise.all(workers);
+    if (flushTimer) clearTimeout(flushTimer);
+    flush();
   }
 
   /// 当前页选中的歌曲对象（跨页会随分页清空，避免误操作）
@@ -398,39 +438,85 @@
     }
   }
 
-  onMount(async () => {
-    unlisten = await libraryApi.onScanProgress((p) => {
-      scanProgress = p;
-    });
+  onMount(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    let unlistenChanged: (() => void) | null = null;
+
+    libraryApi
+      .onScanProgress((p) => {
+        if (!disposed) scanProgress = p;
+      })
+      .then((un) => {
+        if (disposed) un();
+        else unlisten = un;
+      })
+      .catch(() => {});
+
     // 目录监听触发的自动扫描完成后刷新当前视图
-    unlistenChanged = await libraryApi.onChange(() => {
-      albums = [];
-      artists = [];
-      if (view === 'albums') void loadAlbums();
-      if (view === 'artists') void loadArtists();
-      void loadSongs();
-    });
-    await Promise.all([loadDirectories(), loadSongs()]);
+    libraryApi
+      .onChange(() => {
+        if (disposed) return;
+        albums = [];
+        artists = [];
+        if (view === 'albums') void loadAlbums();
+        if (view === 'artists') void loadArtists();
+        void loadSongs();
+      })
+      .then((un) => {
+        if (disposed) un();
+        else unlistenChanged = un;
+      })
+      .catch(() => {});
+
+    void Promise.all([loadDirectories(), loadSongs()]);
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+      unlistenChanged?.();
+    };
   });
 
   onDestroy(() => {
-    if (unlisten) unlisten();
-    if (unlistenChanged) unlistenChanged();
+    loadSeq += 1;
+    albumSeq += 1;
     if (searchTimer) clearTimeout(searchTimer);
   });
 </script>
 
-<div class="local-music">
-  <!-- 顶部统计：顶栏已显示页面标题，这里只放动态数字 -->
-  <div class="page-info">
-    当前列表共 {total} 首 · {directories.length} 个音乐目录
-  </div>
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape' && deleteTargets && !deleting) deleteTargets = null; }} />
 
-  <!-- 视图切换：歌曲 / 专辑 / 艺术家 -->
-  <div class="view-tabs" role="tablist" aria-label="本地音乐视图">
-    <button role="tab" aria-selected={view === 'songs'} class:active={view === 'songs'} onclick={() => switchView('songs')}>歌曲</button>
-    <button role="tab" aria-selected={view === 'albums'} class:active={view === 'albums'} onclick={() => switchView('albums')}>专辑</button>
-    <button role="tab" aria-selected={view === 'artists'} class:active={view === 'artists'} onclick={() => switchView('artists')}>艺术家</button>
+<div class="page local-music">
+  <!-- 顶部集成命令栏：视图切换 + 曲库统计 + 目录管理开关 + 快速扫描 -->
+  <div class="lib-bar">
+    <div class="seg-tabs" role="tablist" aria-label="本地音乐视图">
+      <button role="tab" aria-selected={view === 'songs'} class:active={view === 'songs'} onclick={() => switchView('songs')}>歌曲</button>
+      <button role="tab" aria-selected={view === 'albums'} class:active={view === 'albums'} onclick={() => switchView('albums')}>专辑</button>
+      <button role="tab" aria-selected={view === 'artists'} class:active={view === 'artists'} onclick={() => switchView('artists')}>艺术家</button>
+    </div>
+
+    <span class="chip t-num">共 {total} 首</span>
+
+    <div class="lib-bar-right">
+      <button
+        class="btn"
+        class:active={showDirs}
+        onclick={() => (dirsExpanded = !showDirs)}
+        aria-expanded={showDirs}
+      >
+        <Folder size={14} />
+        音乐目录 ({directories.length})
+        <ChevronDown size={14} class={showDirs ? 'dir-chev open' : 'dir-chev'} />
+      </button>
+      <button class="btn primary" onclick={startScan} disabled={scanning}>
+        {#if scanning}<LoaderCircle size={14} class="spin" />{:else}<RefreshCw size={14} />{/if}
+        {scanning ? '扫描中' : '扫描音乐'}
+      </button>
+      {#if scanning}
+        <button class="btn" onclick={cancelScan}><X size={14} /> 取消</button>
+      {/if}
+    </div>
   </div>
 
   {#if errorMsg}
@@ -447,68 +533,64 @@
     </div>
   {/if}
 
-  <!-- 目录管理 -->
-  <section class="card dir-card">
-    <div class="card-title">
-      <Folder size={16} />
-      <span>音乐目录</span>
-      <span class="count-badge">{directories.length}</span>
-    </div>
+  <!-- 可折叠目录管理抽屉：无目录或扫描中自动展开，平时收起让音乐库首屏直达 -->
+  {#if showDirs}
+    <section class="card dir-card">
+      <div class="card-title">
+        <span class="title-ico"><Folder size={15} /></span>
+        <span>音乐目录管理</span>
+        <span class="count-badge">{directories.length}</span>
+      </div>
 
-    <div class="add-row">
-      <input
-        type="text"
-        placeholder="输入音乐文件夹路径，例如 D:\Music"
-        bind:value={newPath}
-        onkeydown={(e) => e.key === 'Enter' && addDirectory()}
-      />
-      <button class="btn" onclick={addDirectory} disabled={!newPath.trim()}>
-        <FolderPlus size={15} /> 添加目录
-      </button>
-      <button class="btn primary" onclick={startScan} disabled={scanning}>
-        {#if scanning}<LoaderCircle size={15} class="spin" />{:else}<RefreshCw size={15} />{/if}
-        {scanning ? '扫描中' : '扫描音乐'}
-      </button>
-      {#if scanning}
-        <button class="btn" onclick={cancelScan}><X size={15} /> 取消</button>
+      <div class="add-row">
+        <input
+          class="field"
+          type="text"
+          placeholder="输入音乐文件夹路径，例如 D:\Music"
+          bind:value={newPath}
+          onkeydown={(e) => e.key === 'Enter' && addDirectory()}
+        />
+        <button class="btn" onclick={addDirectory} disabled={!newPath.trim()}>
+          <FolderPlus size={15} /> 添加目录
+        </button>
+      </div>
+
+      {#if directories.length === 0}
+        <p class="hint">尚未添加音乐目录。添加后将自动扫描其中的音频文件（MP3/FLAC/WAV/AAC/M4A/OGG/OPUS/APE）。</p>
+      {:else}
+        <div class="dir-list">
+          {#each directories as dir (dir.id)}
+            <div class="dir-item">
+              <Folder size={14} class="muted" />
+              <span class="dir-path">{dir.path}</span>
+              <button class="icon-btn tiny" onclick={() => removeDirectory(dir.path)} title="移除目录">
+                <Trash2 size={14} />
+              </button>
+            </div>
+          {/each}
+        </div>
       {/if}
-    </div>
 
-    {#if directories.length === 0}
-      <p class="hint">尚未添加音乐目录。添加后将自动扫描其中的音频文件（MP3/FLAC/WAV/AAC/M4A/OGG/OPUS/APE）。</p>
-    {:else}
-      <div class="dir-list">
-        {#each directories as dir (dir.id)}
-          <div class="dir-item">
-            <Folder size={14} class="muted" />
-            <span class="dir-path">{dir.path}</span>
-            <button class="icon-btn" onclick={() => removeDirectory(dir.path)} title="移除目录">
-              <Trash2 size={14} />
-            </button>
+      {#if scanProgress && (scanning || scanProgress.finished)}
+        <div class="scan-progress">
+          <div class="progress-bar">
+            <div class="progress-fill" style={`width:${scanProgress.found > 0 ? 100 : 0}%`}></div>
           </div>
-        {/each}
-      </div>
-    {/if}
-
-    {#if scanProgress && (scanning || scanProgress.finished)}
-      <div class="scan-progress">
-        <div class="progress-bar">
-          <div class="progress-fill" style={`width:${scanProgress.found > 0 ? 100 : 0}%`}></div>
+          <div class="progress-text">
+            已扫描 {scanProgress.scanned} · 新增 {scanProgress.added} · 更新 {scanProgress.updated}
+            · 跳过 {scanProgress.skipped}{#if scanProgress.currentPath && scanning} · {scanProgress.currentPath}{/if}
+          </div>
         </div>
-        <div class="progress-text">
-          已扫描 {scanProgress.scanned} · 新增 {scanProgress.added} · 更新 {scanProgress.updated}
-          · 跳过 {scanProgress.skipped}{#if scanProgress.currentPath && scanning} · {scanProgress.currentPath}{/if}
-        </div>
-      </div>
-    {/if}
+      {/if}
 
-    {#if scanSummary}
-      <div class="scan-summary">
-        扫描完成：新增 {scanSummary.added} · 更新 {scanSummary.updated} · 删除 {scanSummary.removed}
-        · 跳过 {scanSummary.skipped} · 错误 {scanSummary.errors}{#if scanSummary.cancelled} · 已取消{/if}
-      </div>
-    {/if}
-  </section>
+      {#if scanSummary}
+        <div class="scan-summary">
+          扫描完成：新增 {scanSummary.added} · 更新 {scanSummary.updated} · 删除 {scanSummary.removed}
+          · 跳过 {scanSummary.skipped} · 错误 {scanSummary.errors}{#if scanSummary.cancelled} · 已取消{/if}
+        </div>
+      {/if}
+    </section>
+  {/if}
 
   {#if view === 'songs'}
   <!-- 歌曲列表 -->
@@ -548,7 +630,7 @@
         <ListChecks size={14} /> {selectMode ? '退出多选' : '批量选择'}
       </button>
       {#if !filter}
-      <div class="search-box">
+      <div class="search-box search-box-field">
         <Search size={15} />
         <input
           type="text"
@@ -557,8 +639,8 @@
           oninput={onQueryInput}
         />
         {#if query}
-          <button class="icon-btn" onclick={() => { query = ''; page = 0; loadSongs(); }} title="清除">
-            <X size={14} />
+          <button class="icon-btn tiny" onclick={() => { query = ''; page = 0; loadSongs(); }} title="清除" aria-label="清除搜索">
+            <X size={13} />
           </button>
         {/if}
       </div>
@@ -594,7 +676,7 @@
         <span>专辑</span>
         <span class="count-badge">{filteredAlbums.length}</span>
       </div>
-      <div class="search-box">
+      <div class="search-box search-box-field">
         <Search size={15} />
         <input type="text" placeholder="搜索专辑或艺术家" bind:value={viewQuery} />
       </div>
@@ -630,7 +712,7 @@
         <span>艺术家</span>
         <span class="count-badge">{filteredArtists.length}</span>
       </div>
-      <div class="search-box">
+      <div class="search-box search-box-field">
         <Search size={15} />
         <input type="text" placeholder="搜索艺术家" bind:value={viewQuery} />
       </div>
@@ -655,7 +737,11 @@
 </div>
 
 {#if deleteTargets}
-  <div class="modal-backdrop">
+  <div
+    class="modal-backdrop"
+    onclick={(e) => { if (e.target === e.currentTarget && !deleting) deleteTargets = null; }}
+    role="presentation"
+  >
     <div class="modal" role="dialog" aria-modal="true" aria-label="从音乐库移除歌曲">
       <h3>从音乐库移除 {deleteTargets.length} 首歌？</h3>
       <p class="muted">
@@ -686,114 +772,358 @@
 {/if}
 
 <style>
-  .local-music { display: flex; flex-direction: column; gap: 20px; max-width: 1100px; margin: 0 auto; }
+  .local-music {
+    gap: 18px;
+  }
+  .lib-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .lib-bar-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .lib-bar :global(.dir-chev) {
+    transition: transform var(--t-fast) var(--ease);
+  }
+  .lib-bar :global(.dir-chev.open) {
+    transform: rotate(180deg);
+  }
+  .title-ico {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--r-sm);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .dir-card {
+    animation: page-in var(--t-base) var(--ease);
+  }
 
   /* 删除确认弹窗 */
   .modal-backdrop {
-    position: fixed; inset: 0; z-index: 60; display: grid; place-items: center;
-    background: rgba(0, 0, 0, 0.45);
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: grid;
+    place-items: center;
+    background: rgba(0, 0, 0, 0.48);
+    animation: modal-fade var(--t-fast) var(--ease);
   }
   .modal {
-    width: min(440px, calc(100vw - 40px)); padding: 18px 20px;
-    background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--r-lg); box-shadow: var(--edge-highlight), var(--card-shadow);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.3);
+    width: min(440px, calc(100vw - 36px));
+    padding: 20px 22px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    box-shadow: var(--shadow-lg);
+    animation: modal-pop var(--t-base) var(--ease);
   }
-  .modal h3 { margin: 0 0 10px; font-size: 14px; color: var(--text); }
-  .modal .muted { margin: 0 0 10px; font-size: 12px; line-height: 1.6; color: var(--text-muted); }
-  .modal .muted.target { color: var(--text); font-weight: 600; }
-  .modal .err { margin: 0 0 10px; font-size: 12px; color: #b91c1c; }
-  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
-  .modal-actions .btn { margin-top: 0; }
-  .btn.danger { background: #dc2626; border-color: transparent; color: #fff; }
-  .btn.danger:hover:not(:disabled) { background: #b91c1c; }
-
-  /* 视图切换 */
-  .view-tabs { display: flex; gap: 4px; padding: 3px; border-radius: var(--r-full); background: var(--panel-hover); width: fit-content; }
-  .view-tabs button {
-    padding: 5px 16px; border: none; border-radius: var(--r-full); background: transparent;
-    color: var(--text-muted); font-size: 12.5px; cursor: pointer;
-    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  .modal h3 {
+    margin: 0 0 10px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text);
   }
-  .view-tabs button.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+  .modal .muted {
+    margin: 0 0 10px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--text-muted);
+  }
+  .modal .muted.target {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .modal .err {
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border-radius: var(--r-sm);
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
+    font-size: 12px;
+    color: var(--danger-text);
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 16px;
+  }
 
   /* 专辑网格 */
-  .album-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; padding: 4px 0 8px; }
-  .album-card { display: flex; flex-direction: column; gap: 6px; padding: 0; border: none; background: transparent; text-align: left; cursor: pointer; }
+  .album-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(154px, 1fr));
+    gap: 18px;
+    padding: 4px 0 8px;
+  }
+  .album-card {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    min-width: 0;
+  }
   .album-cover {
-    aspect-ratio: 1 / 1; width: 100%; border-radius: 12px; overflow: hidden;
-    display: grid; place-items: center; background: var(--panel-hover); color: var(--text-muted);
-    transition: transform var(--t-fast) var(--ease);
+    aspect-ratio: 1 / 1;
+    width: 100%;
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: var(--panel-hover);
+    border: 1px solid var(--border-soft);
+    color: var(--text-muted);
+    transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease);
   }
-  .album-card:hover .album-cover { transform: translateY(-2px); }
-  .album-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .album-name { font-size: 12.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .album-meta { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .album-card:hover .album-cover {
+    transform: translateY(-2px);
+    box-shadow: var(--card-shadow-hover);
+  }
+  .album-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 280ms var(--ease);
+  }
+  .album-card:hover .album-cover img {
+    transform: scale(1.04);
+  }
+  .album-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .album-meta {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
-  /* 艺术家列表 */
-  .artist-list { display: flex; flex-direction: column; }
+  /* 艺术家卡片矩阵 */
+  .artist-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 10px;
+  }
   .artist-row {
-    display: flex; align-items: center; gap: 12px; padding: 9px 6px;
-    border: none; border-bottom: 1px solid var(--divider); background: transparent;
-    text-align: left; cursor: pointer; color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-soft);
+    background: var(--panel);
+    box-shadow: var(--rim), var(--card-shadow);
+    text-align: left;
+    cursor: pointer;
+    color: var(--text);
+    transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
+      transform var(--t-fast) var(--ease);
   }
-  .artist-row:last-child { border-bottom: none; }
-  .artist-row:hover { background: var(--panel-hover); }
+  .artist-row:hover {
+    background: var(--panel-hover);
+    border-color: var(--border);
+    transform: translateY(-1px);
+  }
   .artist-avatar {
-    width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center;
-    background: var(--accent-soft); color: var(--accent); font-size: 14px; font-weight: 600;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, var(--accent-soft-2), var(--teal-soft));
+    color: var(--accent);
+    font-size: 15px;
+    font-weight: 700;
+    flex-shrink: 0;
   }
-  .artist-name { flex: 1; font-size: 13px; }
-  .artist-meta { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-  .empty-hint { padding: 28px 4px; color: var(--text-muted); font-size: 12.5px; }
+  .artist-name {
+    flex: 1;
+    font-size: 13.5px;
+    font-weight: 500;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .artist-meta {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .empty-hint {
+    padding: 36px 16px;
+    border-radius: var(--r-lg);
+    border: 1px dashed var(--border);
+    color: var(--text-muted);
+    font-size: 12.5px;
+    text-align: center;
+  }
   .notice-banner {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; padding: 9px 13px; border-radius: 10px; font-size: 12.5px;
-    background: var(--accent-soft); color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 14px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--accent-border);
+    font-size: 12.5px;
+    background: var(--accent-soft);
+    color: var(--accent);
   }
-  .notice-banner.err { background: #fee2e2; color: #991b1b; }
-  :global([data-theme='dark']) .notice-banner.err { background: #451e1e; color: #fca5a5; }
-  .error-banner {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; padding: 10px 14px; border-radius: 10px;
-    background: #fee2e2; color: #991b1b; font-size: 13px;
+  .notice-banner.err {
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--danger-text);
   }
-  :global([data-theme='dark']) .error-banner { background: #451e1e; color: #fca5a5; }
-  .card-title, .list-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+  .card-title,
+  .list-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 14px;
+  }
   .count-badge {
-    background: var(--panel-hover); color: var(--text-muted);
-    border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 500;
+    background: var(--panel-hover);
+    color: var(--text-muted);
+    border-radius: var(--r-full);
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
   }
-  .add-row { display: flex; gap: 8px; margin: 14px 0; flex-wrap: wrap; }
-  .select-actions { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-  .select-actions .muted { color: var(--text-muted); }
-  .add-row input, .search-box input {
-    flex: 1; min-width: 200px; padding: 8px 12px; font-size: 13px;
-    border: 1px solid var(--border-soft); border-radius: 10px;
-    background: var(--bg); color: var(--text); outline: none;
+  .add-row {
+    display: flex;
+    gap: 8px;
+    margin: 14px 0;
+    flex-wrap: wrap;
+    align-items: center;
   }
-  .add-row input:focus, .search-box input:focus { border-color: var(--accent); }
-  .btn.primary:hover:not(:disabled) { filter: brightness(1.1); }
-  .hint { font-size: 12px; color: var(--text-muted); margin: 8px 0 0; line-height: 1.6; }
-  .dir-list { display: flex; flex-direction: column; gap: 4px; }
+  .add-row .field {
+    flex: 1;
+    min-width: 220px;
+    height: 34px;
+  }
+  .select-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    flex-wrap: wrap;
+  }
+  .select-actions .muted {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .hint {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin: 8px 0 0;
+    line-height: 1.6;
+  }
+  .dir-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
   .dir-item {
-    display: flex; align-items: center; gap: 10px;
-    padding: 7px 8px; border-radius: 8px; font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    font-size: 13px;
+    transition: background var(--t-fast) var(--ease);
   }
-  .dir-item:hover { background: var(--panel-hover); }
-  .dir-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  :global(.muted) { color: var(--text-muted); }
-  .scan-progress { margin-top: 12px; }
-  .progress-bar { height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
-  .progress-fill { height: 100%; background: var(--accent); transition: width 0.2s; }
-  .progress-text { margin-top: 6px; font-size: 11px; color: var(--text-muted); }
+  .dir-item:hover {
+    background: var(--panel-hover);
+  }
+  .dir-path {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  :global(.muted) {
+    color: var(--text-muted);
+  }
+  .scan-progress {
+    margin-top: 12px;
+  }
+  .progress-bar {
+    height: 5px;
+    border-radius: var(--r-full);
+    background: var(--border);
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--accent);
+    transition: width 200ms var(--ease);
+  }
+  .progress-text {
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
   .scan-summary {
-    margin-top: 10px; padding: 8px 10px; border-radius: 8px;
-    background: var(--panel-hover); font-size: 12px; color: var(--text-muted);
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: var(--r-sm);
+    background: var(--panel-hover);
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
-  .songs-section { display: flex; flex-direction: column; gap: 12px; }
-  .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-  .search-box { display: flex; align-items: center; gap: 8px; min-width: 260px; color: var(--text-muted); }
-  .pagination { display: flex; align-items: center; justify-content: center; gap: 16px; font-size: 13px; color: var(--text-muted); }
-  :global(.spin) { animation: spin 1s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
+  .songs-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .list-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .search-box {
+    min-width: 220px;
+    max-width: 280px;
+  }
+  .pagination {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding-top: 4px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  :global(.spin) {
+    animation: rm-spin 0.9s linear infinite;
+  }
 </style>

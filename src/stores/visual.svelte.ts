@@ -11,9 +11,9 @@ const KEY_QUALITY = 'rustmusic-visual-quality';
  * GPU 与渲染进程——也就是说，真正吃内存的是视觉效果而不是音频。
  * 所以给一个可关闭重效果的档位，默认仍是完整效果。
  *
- * - high：全效果（动态氛围 + 42px 模糊光斑 + 封面 3D 倾斜 + 频谱满帧）
- * - balanced：去掉全屏模糊光斑与 3D 倾斜，频谱 30 fps
- * - low：再去掉氛围底图（只留纯色渐变），频谱 20 fps
+ * - high：全效果（动态氛围 + 封面 3D 倾斜 + 频谱满帧）
+ * - balanced：默认档位，保留完整动态氛围且去掉 3D 倾斜，频谱 30 fps（低内存占用）
+ * - low：去掉氛围模糊底图（仅留轻渐变），频谱 20 fps
  */
 export type VisualQuality = 'high' | 'balanced' | 'low';
 
@@ -46,8 +46,8 @@ class VisualStore {
   backdrop = $state(true);
   /** 黑胶唱片旋转开关（需求：不要让所有封面都一直旋转） */
   vinyl = $state(false);
-  /** 视觉性能档位 */
-  quality = $state<VisualQuality>('high');
+  /** 视觉性能档位（默认均衡，显著降低 WebView2 显存与渲染内存） */
+  quality = $state<VisualQuality>('balanced');
   /** 隐藏期间被跳过的歌曲 id，重新可见时补加载 */
   private pending: number | null = null;
 

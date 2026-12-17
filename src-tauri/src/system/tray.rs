@@ -30,6 +30,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let play_pause = MenuItem::with_id(app, "play_pause", "播放", false, None::<&str>)?;
     let next = MenuItem::with_id(app, "next", "下一首", false, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let mini = MenuItem::with_id(app, "mini", "迷你播放器", true, None::<&str>)?;
     let queue = MenuItem::with_id(app, "queue", "播放队列", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出 RustMusic", true, None::<&str>)?;
@@ -46,6 +47,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             &next,
             &PredefinedMenuItem::separator(app)?,
             &show,
+            &mini,
             &queue,
             &settings,
             &PredefinedMenuItem::separator(app)?,
@@ -70,6 +72,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 "prev" => dispatch(app, SystemCommand::Previous),
                 "next" => dispatch(app, SystemCommand::Next),
                 "show" => show_window(app),
+                "mini" => crate::system::mini::toggle(app),
                 "queue" => {
                     show_window(app);
                     // 主窗口自己决定"队列"是面板还是页面，这里只发意图
@@ -102,7 +105,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     button_state: MouseButtonState::Up,
                     ..
                 } => {
-                    crate::system::mini::hide(app);
+                    if !crate::system::mini::is_pinned(app) {
+                        crate::system::mini::hide(app);
+                    }
                     toggle_window(app);
                 }
                 _ => {}

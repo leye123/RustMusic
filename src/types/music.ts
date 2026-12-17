@@ -1,3 +1,5 @@
+export type FeeType = 'free' | 'vip' | 'paid' | 'unavailable';
+
 export interface Song {
   id: number;
   title: string;
@@ -10,6 +12,8 @@ export interface Song {
   sourceType: 'local' | 'remote';
   providerId: string | null;
   remoteId: string | null;
+  /** 云端曲目权益：free（免费）/ vip（VIP 专享）/ paid（付费专辑或单曲）/ unavailable（无版权） */
+  feeType?: FeeType | null;
   localPath: string | null;
   fileMtime: number | null;
   fileSize: number | null;

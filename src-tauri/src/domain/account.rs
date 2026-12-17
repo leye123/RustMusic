@@ -60,6 +60,9 @@ pub struct RemoteTrack {
     pub cover_url: Option<String>,
     /// 平台跳转链接，不是可直接播放的本地文件
     pub external_url: Option<String>,
+    /// 平台权益标识："free"（免费）/ "vip"（VIP 专享）/ "paid"（付费单曲或专辑）/ "unavailable"（无版权）；未知时为 None
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_type: Option<String>,
     pub added_at: Option<i64>,
     pub synced_at: i64,
 }

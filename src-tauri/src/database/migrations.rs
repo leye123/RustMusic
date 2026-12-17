@@ -1,7 +1,7 @@
 use rusqlite::{Connection, Result};
 
 /// 数据库 schema 版本。后续变更在此追加并提升版本号。
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 9;
 
 /// 创建全部表与索引。使用 IF NOT EXISTS 保证幂等与版本迁移安全。
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -115,6 +115,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             duration     INTEGER NOT NULL DEFAULT 0,
             cover_url    TEXT,
             external_url TEXT,
+            fee_type     TEXT,
             added_at     INTEGER,
             synced_at    INTEGER NOT NULL,
             is_deleted   INTEGER NOT NULL DEFAULT 0,
@@ -220,6 +221,17 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     // 过滤，不会被这些行污染；这些行由 `favorite_remote_ids` 正常读取。
 
     add_column_if_missing(conn, "remote_playlists", "position", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "remote_tracks", "fee_type", "TEXT")?;
+
+    // v8 曾误把酷狗 pay_block_tpl=1 与 privilege=8（标准音质免费）记为 vip/paid；
+    // 升级到 v9 时一次性清空历史脏标签，由新逻辑在同步/搜索时重新准确写入。
+    let prev_version: i32 = conn
+        .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_meta", [], |r| r.get(0))
+        .unwrap_or(0);
+    if prev_version < 9 {
+        conn.execute("UPDATE remote_tracks SET fee_type = NULL", [])?;
+    }
+
     conn.execute("UPDATE schema_meta SET version = ?1", [SCHEMA_VERSION])?;
     Ok(())
 }
@@ -361,5 +373,45 @@ mod tests {
         }
         // 幂等：再跑一次不报错
         migrate(&conn).unwrap();
+    }
+
+    #[test]
+    fn migrate_v8_to_v9_clears_stale_fee_type_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        // 模拟 v8 旧库里的错误 VIP 脏数据
+        conn.execute("UPDATE schema_meta SET version = 8", []).unwrap();
+        conn.execute(
+            "INSERT INTO remote_tracks (provider_id, remote_id, title, artist, album, duration, fee_type, synced_at)
+             VALUES ('kugou', 'h_stale', '免费老歌', '歌手', '', 200, 'vip', 1)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        let cleared: Option<String> = conn
+            .query_row(
+                "SELECT fee_type FROM remote_tracks WHERE remote_id = 'h_stale'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cleared, None, "v8→v9 迁移应清空历史错误 fee_type");
+
+        // 写入新准确值后再次重启迁移（v9→v9），不能再被清空
+        conn.execute(
+            "UPDATE remote_tracks SET fee_type = 'free' WHERE remote_id = 'h_stale'",
+            [],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let kept: Option<String> = conn
+            .query_row(
+                "SELECT fee_type FROM remote_tracks WHERE remote_id = 'h_stale'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some("free"), "v9 幂等迁移应保留准确 fee_type");
     }
 }

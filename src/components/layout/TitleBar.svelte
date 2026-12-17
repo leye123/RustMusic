@@ -1,18 +1,18 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { Minus, Square, Copy, X, Music2 } from '@lucide/svelte';
+  import { Minus, Square, Copy, X, AudioLines } from '@lucide/svelte';
+  import { playerStore } from '../../stores/player.svelte';
 
-  // 自绘标题栏：原生装饰已关闭（tauri.conf.json: decorations=false），
-  // 拖拽靠 data-tauri-drag-region，按钮走 window API，关闭仍会触发 CloseRequested（收进托盘）。
   const win = getCurrentWindow();
   let maximized = $state(false);
   let barEl: HTMLElement | null = $state(null);
 
+  const ps = $derived(playerStore.state);
+
   onMount(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
-    // 双击标题栏切换最大化：用 addEventListener 而不是模板指令，
-    // 免掉 a11y 对「非交互元素带事件」的告警（header 自带 banner 角色）。
     const onDblClick = (e: MouseEvent) => {
       if ((e.target as HTMLElement).closest('button')) return;
       void win.toggleMaximize();
@@ -21,22 +21,26 @@
     const sync = () => {
       void win
         .isMaximized()
-        .then((v) => (maximized = v))
+        .then((v) => {
+          if (!disposed) maximized = v;
+        })
         .catch(() => {});
     };
     sync();
     void win
       .onResized(sync)
-      .then((un) => (unlisten = un))
+      .then((un) => {
+        if (disposed) un();
+        else unlisten = un;
+      })
       .catch(() => {});
     return () => {
+      disposed = true;
       unlisten?.();
       barEl?.removeEventListener('dblclick', onDblClick);
     };
   });
 
-  // 窗口命令被 ACL 拒绝时 Promise 会静默失败，按钮就成了「点了没反应」；
-  // 统一记一条警告，别让这类问题从界面上消失。
   const warn = (e: unknown) => console.warn('[titlebar] 窗口操作失败', e);
 
   function minimize() {
@@ -52,16 +56,35 @@
 
 <header class="titlebar" data-tauri-drag-region bind:this={barEl}>
   <div class="brand" data-tauri-drag-region>
-    <span class="logo"><Music2 size={14} strokeWidth={2.2} /></span>
+    <span class="logo">
+      <AudioLines size={13} strokeWidth={2.4} />
+    </span>
     <span class="name">RustMusic</span>
+    {#if ps.currentSongTitle}
+      <span class="now-pill" class:playing={ps.playing} data-tauri-drag-region>
+        <span class="dot"></span>
+        <span class="pill-text truncate">{ps.currentSongTitle}</span>
+      </span>
+    {/if}
   </div>
+
   <div class="spacer" data-tauri-drag-region></div>
+
   <div class="controls">
-    <button class="wc" onclick={minimize} title="最小化" aria-label="最小化"><Minus size={15} strokeWidth={1.8} /></button>
-    <button class="wc" onclick={toggleMax} title={maximized ? "向下还原" : "最大化"} aria-label={maximized ? "向下还原" : "最大化"}>
-      {#if maximized}<Copy size={12} strokeWidth={1.8} />{:else}<Square size={11} strokeWidth={1.8} />{/if}
+    <button class="wc" onclick={minimize} title="最小化" aria-label="最小化">
+      <Minus size={14} strokeWidth={1.9} />
     </button>
-    <button class="wc close" onclick={close} title="关闭" aria-label="关闭"><X size={15} strokeWidth={1.8} /></button>
+    <button
+      class="wc"
+      onclick={toggleMax}
+      title={maximized ? '向下还原' : '最大化'}
+      aria-label={maximized ? '向下还原' : '最大化'}
+    >
+      {#if maximized}<Copy size={11} strokeWidth={1.9} />{:else}<Square size={10.5} strokeWidth={1.9} />{/if}
+    </button>
+    <button class="wc close" onclick={close} title="关闭" aria-label="关闭">
+      <X size={14} strokeWidth={1.9} />
+    </button>
   </div>
 </header>
 
@@ -72,31 +95,61 @@
     gap: 10px;
     height: var(--titlebar-h);
     flex-shrink: 0;
-    padding-left: 14px;
-    background: var(--sidebar);
-    border-bottom: 1px solid var(--divider);
+    padding: 0 6px 0 14px;
+    background: var(--shell);
     user-select: none;
   }
   .brand {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
     height: 100%;
+    min-width: 0;
   }
   .logo {
     display: grid;
     place-items: center;
-    width: 24px;
-    height: 24px;
-    border-radius: 8px;
-    background: var(--accent);
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+    border-radius: 7px;
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
     color: var(--accent-contrast);
-    box-shadow: var(--edge-highlight), 0 6px 14px -8px var(--accent);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 4px 12px -4px var(--accent-glow);
   }
   .name {
     font-size: 12.5px;
-    font-weight: 600;
+    font-weight: 700;
+    letter-spacing: -0.015em;
     color: var(--text);
+  }
+  .now-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 280px;
+    height: 22px;
+    padding: 0 9px;
+    margin-left: 4px;
+    border-radius: var(--r-full);
+    background: var(--panel);
+    border: 1px solid var(--border-soft);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .now-pill .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-faint);
+  }
+  .now-pill.playing .dot {
+    background: var(--accent);
+    box-shadow: 0 0 8px var(--accent-glow);
+  }
+  .pill-text {
+    min-width: 0;
   }
   .spacer {
     flex: 1;
@@ -104,15 +157,16 @@
   }
   .controls {
     display: flex;
-    height: 100%;
-    align-items: stretch;
+    align-items: center;
+    gap: 3px;
   }
   .wc {
-    width: 46px;
-    height: 100%;
+    width: 34px;
+    height: 26px;
     display: grid;
     place-items: center;
     border: none;
+    border-radius: var(--r-sm);
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
@@ -123,7 +177,12 @@
     color: var(--text);
   }
   .wc.close:hover {
-    background: #e5484d;
-    color: #fff;
+    background: #e11d48;
+    color: #ffffff;
+  }
+  @media (max-width: 720px) {
+    .now-pill {
+      display: none;
+    }
   }
 </style>

@@ -1,10 +1,9 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     X, Music2, Disc3, Play, Pause, SkipBack, SkipForward, Heart, Check,
-    Shuffle, Repeat, Repeat1, ArrowRightLeft,
+    Shuffle, Repeat, Repeat1, ArrowRightLeft, Sparkles,
   } from '@lucide/svelte';
-  import { convertFileSrc } from '@tauri-apps/api/core';
   import AlbumBackdrop from './AlbumBackdrop.svelte';
   import { visualStore, QUALITY_LABEL } from '../stores/visual.svelte';
   import { mediaApi } from '../services/media';
@@ -22,11 +21,12 @@
   let { onclose }: Props = $props();
 
   const ps = $derived(playerStore.state);
+  const cover = $derived(playerStore.currentCover);
+  const ambience = $derived(visualStore.current);
 
-  /// 艺术模式（大封面）与歌词模式（全屏歌词）
+  /// 艺术模式（沉浸封面）与歌词模式（分栏同步歌词）
   let mode = $state<'art' | 'lyrics'>('art');
 
-  // ---- 频谱模式（可独立切换，持久化） ----
   const VIZ_MODES: { id: SpectrumMode; label: string }[] = [
     { id: 'bars', label: '柱状' },
     { id: 'circular', label: '环形' },
@@ -49,53 +49,115 @@
 
   let lyrics = $state<Lyrics | null>(null);
   let loadedFor = $state<number | null>(null);
-  /// 用户手动微调的时间轴偏移（毫秒）：正数表示歌词延后
+  let lyricsSeq = 0;
   let offsetAdjust = $state(0);
-  /// 实际参与比较的偏移 = LRC 自带 [offset:] 再减去手动调整
   const totalOffset = $derived((lyrics?.offsetMs ?? 0) - offsetAdjust);
-  let cover = $state<string | null>(null);
-  let coverFor = $state<number | null>(null);
   let scroller: HTMLDivElement | null = $state(null);
+  const lineEls: (HTMLButtonElement | undefined)[] = [];
+  let lastScrolledIndex = -2;
 
-  const positionSec = $derived(Math.max(ps.positionMs / 1000, 0));
+  // ---- 交互式进度条 ----
+  let barEl: HTMLDivElement | null = $state(null);
+  let dragging = $state(false);
+  let dragSec = $state(0);
+  let seekSeq = 0;
+  let pendingSeek = $state<number | null>(null);
+
   const durationSec = $derived(Math.max(ps.durationMs / 1000, 0));
-  /// 时间文本不超过总时长（元数据偏短时后端位置会超出，进度条却已钳在 100%）
+  const positionSec = $derived(dragging ? dragSec : (pendingSeek ?? Math.max(ps.positionMs / 1000, 0)));
   const displaySec = $derived(durationSec > 0 ? Math.min(positionSec, durationSec) : positionSec);
   const progressPct = $derived(durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0);
 
+  function ratioAt(clientX: number): number {
+    if (!barEl) return 0;
+    const rect = barEl.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  }
+  function commitSeek(target: number) {
+    const seq = ++seekSeq;
+    pendingSeek = target;
+    playerApi
+      .seek(target)
+      .then((s) => {
+        if (seq !== seekSeq) return;
+        pendingSeek = null;
+        playerStore.update(s);
+      })
+      .catch(() => {
+        if (seq === seekSeq) pendingSeek = null;
+      });
+  }
+  function onBarDown(e: PointerEvent) {
+    if (durationSec <= 0) return;
+    dragging = true;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragSec = ratioAt(e.clientX) * durationSec;
+  }
+  function onBarMove(e: PointerEvent) {
+    if (!dragging || durationSec <= 0) return;
+    dragSec = ratioAt(e.clientX) * durationSec;
+  }
+  function onBarUp(e: PointerEvent) {
+    if (!dragging) return;
+    dragging = false;
+    commitSeek(ratioAt(e.clientX) * durationSec);
+  }
+
   const activeIndex = $derived.by(() => {
-    if (!lyrics || lyrics.lines.length === 0) return -1;
+    const lines = lyrics?.lines;
+    if (!lines || lines.length === 0) return -1;
     const t = ps.positionMs + totalOffset;
-    let idx = -1;
-    for (let i = 0; i < lyrics.lines.length; i++) {
-      if (lyrics.lines[i].timeMs <= t) idx = i;
-      else break;
+    // 二分查找当前歌词行（O(log n)），减少 4Hz 状态更新时的遍历开销
+    let lo = 0;
+    let hi = lines.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (lines[mid].timeMs <= t) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
-    return idx;
+    return ans;
   });
 
-  // 专辑氛围：驱动动态背景与 3D 封面（store 内部有切歌竞态保护）
   $effect(() => {
-    void visualStore.load(ps.currentSongId ?? null);
+    const id = ps.currentSongId ?? null;
+    if (id !== null && visualStore.current === null && visualStore.backdrop) {
+      void visualStore.load(id);
+    }
   });
 
-  /// 重新可见时递增，让歌词/封面 effect 重跑（隐藏期间不拉）
   let visibleTick = $state(0);
   $effect(() => {
     void visibleTick;
     const id = ps.currentSongId;
     if (id === loadedFor) return;
-    // 隐藏时不读歌词：后台连播时每次切歌都要解析 LRC，没人看得见
     if (typeof document !== 'undefined' && document.hidden) return;
     loadedFor = id;
+    const seq = ++lyricsSeq;
     if (id === null || id === undefined) {
       lyrics = null;
       return;
     }
     mediaApi
       .getLyrics(id)
-      .then((l) => (lyrics = l))
-      .catch(() => (lyrics = null));
+      .then((l) => {
+        if (seq === lyricsSeq) {
+          lineEls.length = 0;
+          lastScrolledIndex = -2;
+          lyrics = l;
+        }
+      })
+      .catch(() => {
+        if (seq === lyricsSeq) {
+          lineEls.length = 0;
+          lastScrolledIndex = -2;
+          lyrics = null;
+        }
+      });
   });
 
   $effect(() => {
@@ -106,24 +168,7 @@
     return () => document.removeEventListener('visibilitychange', onVis);
   });
 
-  $effect(() => {
-    void visibleTick;
-    const id = ps.currentSongId;
-    if (id === coverFor) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
-    coverFor = id;
-    if (id === null || id === undefined) {
-      cover = null;
-      return;
-    }
-    mediaApi
-      .getCurrentCover()
-      .then((p) => (cover = p ? convertFileSrc(p) : null))
-      .catch(() => (cover = null));
-  });
-
-  // 3D 封面：鼠标悬停轻微倾斜（CSS Transform，默认不持续计算）
-  // 性能档位不是「高清」时不挂这个效果：3D 变换会给封面单独开一个合成层。
+  // 3D 封面倾斜
   const artTilt = $derived(visualStore.quality === 'high');
   let tiltX = $state(0);
   let tiltY = $state(0);
@@ -143,18 +188,23 @@
     tiltY = 0;
   }
 
-  // 当前歌词自动居中
+  // 当前歌词自动居中：直接使用缓存元素引用，跳过重复滚动与 DOM 查询
   $effect(() => {
-    void activeIndex;
-    if (!scroller) return;
-    const el = scroller.querySelector<HTMLElement>('.lyric-line.active');
+    const idx = activeIndex;
+    const box = scroller;
+    if (!box || mode !== 'lyrics') {
+      lastScrolledIndex = -2;
+      return;
+    }
+    if (idx < 0 || idx === lastScrolledIndex) return;
+    lastScrolledIndex = idx;
+    const el = lineEls[idx];
     if (el) {
-      const top = el.offsetTop - scroller.clientHeight / 2 + el.clientHeight / 2;
-      scroller.scrollTo({ top, behavior: 'smooth' });
+      const top = el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2;
+      box.scrollTo({ top, behavior: 'smooth' });
     }
   });
 
-  /// 加载当前歌曲的手动偏移（切歌归零后再读库，避免上一首的值串到下一首）
   $effect(() => {
     const id = ps.currentSongId;
     offsetAdjust = 0;
@@ -222,27 +272,34 @@
   );
 
   let favDone = $state(false);
+  let favTimer: ReturnType<typeof setTimeout> | null = null;
+  let songSeq = 0;
 
-  // 当前歌曲完整信息：收藏与规格标签都需要（播放状态里只有 id/标题）
+  onDestroy(() => {
+    if (favTimer) clearTimeout(favTimer);
+    lyrics = null;
+    currentSong = null;
+    lineEls.length = 0;
+  });
+
   let currentSong = $state<{ localPath: string | null; sourceType: string } | null>(null);
   $effect(() => {
     const id = ps.currentSongId;
+    const seq = ++songSeq;
     if (id === null || id === undefined) {
       currentSong = null;
       return;
     }
     playerApi
       .getCurrentSong()
-      .then((s) => (currentSong = s))
-      .catch(() => (currentSong = null));
+      .then((s) => {
+        if (seq === songSeq) currentSong = s;
+      })
+      .catch(() => {
+        if (seq === songSeq) currentSong = null;
+      });
   });
 
-  // 静态波形已移除：进度条只保留细线，音乐的能量表达交给下方的实时频谱（FFT）。
-  // 之前那版「静态峰值轮廓 + 电平脉动」既要有额外的一次整曲解码，
-  // 又和频谱在视觉上重复，属于冗余。
-
-
-  /// 音频规格：采样率与位深由后端从解码器读出（0 表示未知，不显示）。
   const specLabels = $derived.by(() => {
     const out: string[] = [];
     if (ps.sampleRate > 0) out.push(`${(ps.sampleRate / 1000).toFixed(1)} kHz`);
@@ -250,7 +307,6 @@
     return out;
   });
 
-  /// 音频格式：从文件扩展名推断。真实解码格式需要后端额外暴露，这里不假装精确。
   const formatLabel = $derived.by(() => {
     const p = currentSong?.localPath;
     if (!p) return null;
@@ -266,7 +322,11 @@
       const res = await manageApi.favoriteSongs([song]);
       if (res.added > 0) {
         favDone = true;
-        setTimeout(() => (favDone = false), 1600);
+        if (favTimer) clearTimeout(favTimer);
+        favTimer = setTimeout(() => {
+          favDone = false;
+          favTimer = null;
+        }, 1600);
       }
     } catch (e) {
       console.error(e);
@@ -274,304 +334,371 @@
   }
 </script>
 
-<div class="stage">
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape') onclose(); }} />
+
+<div class="stage" style={ambience ? `--halo:${ambience.primary};--halo-2:${ambience.accent}` : ''}>
   <AlbumBackdrop />
 
-  <button class="close" onclick={onclose} title="收起播放详情" aria-label="收起播放详情">
-    <X size={17} />
-  </button>
+  <!-- 全幅沉浸布局：无黑框囚笼，画布与氛围融为一体 -->
+  <div class="immersive">
+    <!-- 顶栏：状态 + 音频规格 + 视图切换 + 关闭 -->
+    <header class="stage-head">
+      <div class="head-left">
+        <span class="live-pill" class:playing={ps.playing}>
+          <span class="live-dot"></span>
+          {ps.playing ? 'NOW PLAYING' : 'PAUSED'}
+        </span>
+        {#if formatLabel}
+          <span class="spec-pill">{formatLabel}</span>
+        {/if}
+        {#each specLabels as s (s)}
+          <span class="spec-pill t-num">{s}</span>
+        {/each}
+      </div>
 
-  <div class="card">
-    <!-- 顶部：播放状态 + 模式切换 -->
-    <header class="card-head">
-      <span class="status">{ps.playing ? 'PLAYING' : 'PAUSED'}</span>
       <div class="modes" role="tablist" aria-label="显示模式">
         <button
           role="tab"
           aria-selected={mode === 'art'}
           class:active={mode === 'art'}
           onclick={() => (mode = 'art')}
-        >ART</button>
+        >沉浸封面</button>
         <button
           role="tab"
           aria-selected={mode === 'lyrics'}
           class:active={mode === 'lyrics'}
           onclick={() => (mode = 'lyrics')}
-        >LYRICS</button>
+        >同步歌词</button>
+      </div>
+
+      <div class="head-right">
+        <button
+          class="vinyl-btn"
+          class:active={visualStore.vinyl}
+          onclick={() => visualStore.setVinyl(!visualStore.vinyl)}
+          title="切换黑胶旋转样式"
+          aria-label="切换黑胶旋转样式"
+        >
+          <Disc3 size={15} />
+        </button>
+        <button class="close-btn" onclick={onclose} title="收起播放详情（Esc）" aria-label="收起播放详情">
+          <X size={16} />
+        </button>
       </div>
     </header>
 
-    <!-- 主体：艺术模式 / 歌词模式 -->
-    <div class="card-body" class:is-lyrics={mode === 'lyrics'}>
+    <!-- 主体：沉浸封面 / 双栏同步歌词 -->
+    <div class="stage-body" class:is-lyrics={mode === 'lyrics'}>
       {#if mode === 'art'}
-        <!-- 封面槽：容器查询的参照物，尺寸由布局决定（宽 = 列宽，高 = 卡片剩余高度） -->
         <div class="art-slot">
           <div
             class="artwork"
             class:vinyl={visualStore.vinyl}
+            class:playing={ps.playing}
             role="img"
             aria-label={ps.currentSongTitle ? `${ps.currentSongTitle} 的专辑封面` : '专辑封面'}
             onmousemove={artTilt ? onArtMove : null}
             onmouseleave={artTilt ? onArtLeave : null}
-            style={artTilt
+            style={artTilt && (tiltX !== 0 || tiltY !== 0)
               ? `transform: perspective(900px) rotateX(${tiltX}deg) rotateY(${tiltY}deg)`
               : ''}
           >
             {#if cover}
               <img src={cover} alt="专辑封面" />
             {:else}
-              <Music2 size={56} strokeWidth={1.2} />
+              <Music2 size={64} strokeWidth={1.2} />
             {/if}
           </div>
         </div>
+
         <div class="meta">
           <h1 class="song-title">{ps.currentSongTitle || '暂无播放'}</h1>
-          <p class="song-artist">{ps.currentSongArtist || '—'}</p>
+          <p class="song-artist">{ps.currentSongArtist || '从音乐库挑选一首歌开始'}</p>
           <div class="badges">
-            <span class="chip">{modeTitle}</span>
-            {#if ps.queueLen > 0}<span class="chip">队列 {ps.queueLen} 首</span>{/if}
+            <span class="glass-chip">{modeTitle}</span>
+            {#if ps.queueLen > 0}<span class="glass-chip t-num">队列 {ps.queueLen} 首</span>{/if}
+            {#if favDone}<span class="glass-chip fav"><Heart size={11} fill="currentColor" /> 已收藏</span>{/if}
+          </div>
+
+          <!-- 沉浸频谱仪表台 -->
+          <div class="viz-dock">
+            <div class="viz-head">
+              <span class="viz-title"><Sparkles size={12} /> LIVE SPECTRUM</span>
+              <div class="viz-modes" role="tablist" aria-label="频谱模式">
+                {#each VIZ_MODES as m (m.id)}
+                  <button
+                    role="tab"
+                    aria-selected={vizMode === m.id}
+                    class:active={vizMode === m.id}
+                    onclick={() => setVizMode(m.id)}
+                  >{m.label}</button>
+                {/each}
+              </div>
+              <button
+                class="quality"
+                title="视觉性能：{QUALITY_LABEL[visualStore.quality]}（点击切换 高清 / 均衡 / 省电）"
+                aria-label="视觉性能：{QUALITY_LABEL[visualStore.quality]}，点击切换"
+                onclick={() => visualStore.cycleQuality()}
+              >{QUALITY_LABEL[visualStore.quality]}</button>
+            </div>
+            <AudioVisualizer mode={vizMode} height={64} />
           </div>
         </div>
       {:else}
-        <div class="lyrics" bind:this={scroller}>
-          {#if !lyrics || lyrics.lines.length === 0}
-            <div class="lyrics-empty">
-              <Disc3 size={30} strokeWidth={1.3} />
-              <p class="empty-title">暂无歌词</p>
-              <p class="empty-desc">本地歌曲会读取同名 .lrc；酷狗歌曲在播放时在线获取并缓存。</p>
-            </div>
-          {:else}
-            <div class="lyric-tools">
-              <button type="button" onclick={() => nudgeOffset(-500)} title="歌词提前 0.5 秒">−0.5s</button>
-              <span class="lyric-offset-value" class:adjusted={offsetAdjust !== 0}>
-                {offsetAdjust === 0
-                  ? '同步'
-                  : offsetAdjust > 0
-                    ? `延后 ${(offsetAdjust / 1000).toFixed(1)}s`
-                    : `提前 ${(-offsetAdjust / 1000).toFixed(1)}s`}
-              </span>
-              <button type="button" onclick={() => nudgeOffset(500)} title="歌词延后 0.5 秒">+0.5s</button>
-              {#if offsetAdjust !== 0}
-                <button type="button" class="lyric-reset" onclick={resetOffset} title="恢复与 LRC 一致的原始时间轴">归零</button>
-              {/if}
-            </div>
-            <div class="lyric-lines">
-              {#each lyrics.lines as line, i (i)}
-                <button
-                  type="button"
-                  class="lyric-line"
-                  class:active={i === activeIndex}
-                  class:past={i < activeIndex}
-                  aria-current={i === activeIndex ? 'true' : undefined}
-                  onclick={() => seekTo(i)}
-                >
-                  {line.text || '♪'}
-                </button>
-              {/each}
-            </div>
-          {/if}
+        <!-- 歌词模式：宽屏左侧展示迷你封面与曲目锚点，右侧全高同步歌词 -->
+        <aside class="lyrics-side">
+          <div class="side-art" class:vinyl={visualStore.vinyl}>
+            {#if cover}
+              <img src={cover} alt="专辑封面" />
+            {:else}
+              <Music2 size={44} strokeWidth={1.3} />
+            {/if}
+          </div>
+          <h2 class="side-title">{ps.currentSongTitle || '暂无播放'}</h2>
+          <p class="side-artist">{ps.currentSongArtist || '—'}</p>
+        </aside>
+
+        <div class="lyrics-col">
+          <div class="lyrics" bind:this={scroller}>
+            {#if !lyrics || lyrics.lines.length === 0}
+              <div class="lyrics-empty">
+                <Disc3 size={34} strokeWidth={1.3} />
+                <p class="empty-title">暂无同步歌词</p>
+                <p class="empty-desc">本地歌曲会自动读取同名 .lrc；酷狗歌曲播放时自动在线获取并缓存。</p>
+              </div>
+            {:else}
+              <div class="lyric-tools">
+                <button type="button" onclick={() => nudgeOffset(-500)} title="歌词提前 0.5 秒">−0.5s</button>
+                <span class="lyric-offset-value" class:adjusted={offsetAdjust !== 0}>
+                  {offsetAdjust === 0
+                    ? '时间轴同步'
+                    : offsetAdjust > 0
+                      ? `延后 ${(offsetAdjust / 1000).toFixed(1)}s`
+                      : `提前 ${(-offsetAdjust / 1000).toFixed(1)}s`}
+                </span>
+                <button type="button" onclick={() => nudgeOffset(500)} title="歌词延后 0.5 秒">+0.5s</button>
+                {#if offsetAdjust !== 0}
+                  <button type="button" class="lyric-reset" onclick={resetOffset} title="恢复与 LRC 一致的原始时间轴">归零</button>
+                {/if}
+              </div>
+              <div class="lyric-lines">
+                {#each lyrics.lines as line, i (i)}
+                  <button
+                    type="button"
+                    bind:this={lineEls[i]}
+                    class="lyric-line"
+                    class:active={i === activeIndex}
+                    class:past={i < activeIndex}
+                    aria-current={i === activeIndex ? 'true' : undefined}
+                    onclick={() => seekTo(i)}
+                  >
+                    {line.text || '♪'}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
         </div>
       {/if}
     </div>
 
-    <!-- 底部：频谱 + 控制 + 进度 -->
-    <footer class="card-foot">
-      {#if mode === 'art'}
-        <div class="viz-head">
-          <span class="viz-title">实时频谱</span>
-          <div class="viz-modes" role="tablist" aria-label="频谱模式">
-            {#each VIZ_MODES as m (m.id)}
-              <button
-                role="tab"
-                aria-selected={vizMode === m.id}
-                class:active={vizMode === m.id}
-                onclick={() => setVizMode(m.id)}
-              >{m.label}</button>
-            {/each}
-          </div>
-          <button
-            class="quality"
-            title="性能模式：{QUALITY_LABEL[visualStore.quality]}（点击切换 高清 / 均衡 / 省电）"
-            aria-label="性能模式：{QUALITY_LABEL[visualStore.quality]}，点击切换"
-            onclick={() => visualStore.cycleQuality()}
-          >{QUALITY_LABEL[visualStore.quality]}</button>
-        </div>
-        <AudioVisualizer mode={vizMode} height={54} />
-      {/if}
-      <div class="controls">
-        <button class="icon-btn" onclick={cycleMode} title={modeTitle} aria-label={modeTitle}>
-          <ModeIcon size={17} />
-        </button>
-        <button class="icon-btn" onclick={prev} title="上一首" aria-label="上一首">
-          <SkipBack size={18} fill="currentColor" />
-        </button>
-        <button class="play-btn" onclick={togglePlay} title={ps.playing ? '暂停' : '播放'} aria-label={ps.playing ? '暂停' : '播放'}>
-          <span class="play-ico" class:on={!ps.playing}><Play size={20} fill="currentColor" /></span>
-          <span class="play-ico" class:on={ps.playing}><Pause size={20} fill="currentColor" /></span>
-        </button>
-        <button class="icon-btn" onclick={next} title="下一首" aria-label="下一首">
-          <SkipForward size={18} fill="currentColor" />
-        </button>
-        <button class="icon-btn fav" class:is-active={favDone} onclick={addFavorite} disabled={ps.currentSongId === null} title={favDone ? '已加入收藏' : '添加到收藏'} aria-label="添加到收藏">
-          {#if favDone}<Check size={17} />{:else}<Heart size={17} />{/if}
-        </button>
-      </div>
-
+    <!-- 底部交互进度条与控制栏 -->
+    <footer class="stage-foot">
       <div class="progress">
         <span class="time t-num">{formatDuration(displaySec)}</span>
         <div
           class="bar"
-          role="progressbar"
+          class:dragging
+          bind:this={barEl}
+          role="slider"
+          tabindex="0"
           aria-label="播放进度"
           aria-valuemin="0"
           aria-valuemax={Math.round(durationSec)}
-          aria-valuenow={Math.round(positionSec)}
+          aria-valuenow={Math.round(displaySec)}
+          onpointerdown={onBarDown}
+          onpointermove={onBarMove}
+          onpointerup={onBarUp}
+          onpointercancel={onBarUp}
         >
-          <div class="bar-fill" style="width:{progressPct}%"></div>
+          <div class="bar-track">
+            <div class="bar-fill" style="width:{progressPct}%"></div>
+            <div class="bar-knob" style="left:{progressPct}%"></div>
+          </div>
         </div>
         <span class="time t-num">{formatDuration(durationSec)}</span>
       </div>
 
-      <!-- 规格标签（对齐参考图底部右侧那一排小标签） -->
-      <div class="specs">
-        <span class="spec"><Heart size={11} /> {favDone ? '已收藏' : '收藏'}</span>
-        {#if formatLabel}<span class="spec">{formatLabel}</span>{/if}
-        {#each specLabels as s (s)}<span class="spec">{s}</span>{/each}
-        <span class="spec">队列 {ps.queueLen}</span>
-        <span class="spec">{modeTitle}</span>
+      <div class="controls">
+        <button class="ctl-btn" onclick={cycleMode} title={modeTitle} aria-label={modeTitle}>
+          <ModeIcon size={17} />
+        </button>
+        <button class="ctl-btn" onclick={prev} title="上一首" aria-label="上一首">
+          <SkipBack size={19} fill="currentColor" />
+        </button>
+        <button class="play-btn" onclick={togglePlay} title={ps.playing ? '暂停' : '播放'} aria-label={ps.playing ? '暂停' : '播放'}>
+          <span class="play-ico" class:on={!ps.playing}><Play size={21} fill="currentColor" style="margin-left:2px" /></span>
+          <span class="play-ico" class:on={ps.playing}><Pause size={21} fill="currentColor" /></span>
+        </button>
+        <button class="ctl-btn" onclick={next} title="下一首" aria-label="下一首">
+          <SkipForward size={19} fill="currentColor" />
+        </button>
+        <button
+          class="ctl-btn"
+          class:is-active={favDone}
+          onclick={addFavorite}
+          disabled={ps.currentSongId === null}
+          title={favDone ? '已加入收藏' : '添加到收藏'}
+          aria-label="添加到收藏"
+        >
+          {#if favDone}<Check size={17} />{:else}<Heart size={17} />{/if}
+        </button>
       </div>
     </footer>
   </div>
 </div>
 
 <style>
-  /* 整页：动态氛围背景 + 居中卡片（对齐参考图的双层结构） */
   .stage {
     position: relative;
     height: 100%;
-    display: grid;
-    place-items: center;
-    padding: 24px;
     overflow: hidden;
+    color: #ffffff;
   }
 
-  .close {
-    position: absolute;
-    top: 18px;
-    right: 20px;
-    z-index: 3;
+  .immersive {
+    position: relative;
+    z-index: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 18px 36px 22px;
+  }
+
+  /* 顶栏 */
+  .stage-head {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .head-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: var(--r-full);
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: rgba(255, 255, 255, 0.72);
+  }
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.45);
+  }
+  .live-pill.playing .live-dot {
+    background: #34d399;
+    box-shadow: 0 0 10px #34d399;
+  }
+  .spec-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--r-full);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.65);
+  }
+
+  .modes {
+    display: inline-flex;
+    gap: 3px;
+    padding: 3px;
+    border-radius: var(--r-full);
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+  .modes button {
+    height: 28px;
+    padding: 0 16px;
+    border: none;
+    border-radius: var(--r-full);
+    background: transparent;
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .modes button:hover:not(.active) {
+    color: #ffffff;
+  }
+  .modes button.active {
+    background: rgba(255, 255, 255, 0.2);
+    color: #ffffff;
+  }
+
+  .head-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .vinyl-btn,
+  .close-btn {
     display: grid;
     place-items: center;
     width: 34px;
     height: 34px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 50%;
-    background: rgba(20, 22, 28, 0.6);
-    color: var(--text-muted);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.78);
     cursor: pointer;
-    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      border-color var(--t-fast) var(--ease);
   }
-  .close:hover {
-    background: rgba(40, 44, 54, 0.9);
-    color: var(--text);
+  .vinyl-btn:hover,
+  .close-btn:hover {
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
   }
-
-  .card {
-    position: relative;
-    z-index: 1;
-    display: flex;
-    flex-direction: column;
-    width: min(1040px, 100%);
-    height: min(680px, 100%);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 22px;
-    /*
-     * 这里**刻意不用 backdrop-filter**：卡片内部有每帧重绘的波形 canvas，
-     * 而 backdrop-filter 会让浏览器在内部内容变化时重新采集并模糊背后画面，
-     * 结果是整个播放页持续闪烁（实测反馈）。改用较实的半透明底 + 边框，
-     * 视觉上几乎无差别，但没有每帧重新合成的成本。
-     */
-    background: rgba(15, 17, 22, 0.94);
-    /* 阴影只影响观感不影响布局：100px 模糊半径要栅格化一整圈大区域，收到 56px */
-    box-shadow: 0 24px 56px rgba(0, 0, 0, 0.55);
-    overflow: hidden;
+  .vinyl-btn.active {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.35);
+    color: #ffffff;
   }
 
-  .card-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 16px 22px 0;
-  }
-  .status {
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.14em;
-    color: var(--text-faint);
-  }
-  .modes {
-    display: flex;
-    gap: 4px;
-    padding: 3px;
-    border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.05);
-  }
-  .modes button {
-    padding: 5px 14px;
-    border: none;
-    border-radius: var(--r-full);
-    background: transparent;
-    color: var(--text-faint);
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.1em;
-    cursor: pointer;
-    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
-  }
-  .modes button.active {
-    background: rgba(255, 255, 255, 0.12);
-    color: var(--text);
-  }
-
-  .card-body {
+  /* 主体：艺术封面模式 */
+  .stage-body {
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
     align-items: center;
-    gap: 44px;
-    padding: 28px 44px;
-  }
-  .card-body.is-lyrics {
-    grid-template-columns: 1fr;
-    padding: 12px 0 0;
-    position: relative;
-  }
-  /* 上下淡出：用覆盖层替代 mask-image，避免整块歌词区失去图块化能力 */
-  .card-body.is-lyrics::before,
-  .card-body.is-lyrics::after {
-    content: '';
-    position: absolute;
-    left: 0;
-    right: 0;
-    height: 46px;
-    z-index: 1;
-    pointer-events: none;
-  }
-  .card-body.is-lyrics::before {
-    top: 12px;
-    background: linear-gradient(to bottom, rgba(15, 17, 22, 0.96), rgba(15, 17, 22, 0));
-  }
-  .card-body.is-lyrics::after {
-    bottom: 0;
-    background: linear-gradient(to top, rgba(15, 17, 22, 0.96), rgba(15, 17, 22, 0));
+    gap: 48px;
+    padding: 20px 8px;
   }
 
-  /*
-   * 封面槽：容器查询的参照物。
-   * 它自己不猜尺寸，宽高都由布局给定（宽 = 列宽，高 = 卡片扣掉头尾后的剩余高度），
-   * 所以里面的封面可以用 cqh 知道「这一列到底还剩多少空间」。
-   */
   .art-slot {
     align-self: stretch;
     justify-self: stretch;
@@ -581,139 +708,257 @@
     place-items: center;
     container-type: size;
   }
-
   .artwork {
-    /*
-     * 封面必须始终是正方形，否则画面一定被裁。
-     * 三条约束同时成立才是安全写法：
-     *   - 100cqh：载体高度（解决「窗口不高时封面撑破卡片被裁」）；
-     *   - 100%：列宽（解决「窗口很窄时正方形横向溢出」）；
-     *   - 380px：视觉上限。
-     * min() 取三者最小，再由 aspect-ratio 反推另一边，比例永远成立。
-     * 千万不要再写成 height + max-height：浏览器会让 max-height 直接覆盖
-     * aspect-ratio，得到宽 380、高 230 的横长方形——这正是前两次「封面被裁」的根因。
-     */
-    width: min(100%, 380px, 100cqh);
+    width: min(100%, 400px, 100cqh);
     aspect-ratio: 1;
-    /* 极端矮窗口下允许被压到很小：宁可小，也不要撑破卡片后被 overflow: hidden 裁掉 */
     min-width: 0;
     min-height: 0;
     display: grid;
     place-items: center;
-    border-radius: 16px;
+    border-radius: 22px;
     overflow: hidden;
-    background: rgba(255, 255, 255, 0.04);
-    color: var(--text-faint);
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.6);
-    transition: transform 220ms var(--ease), box-shadow 220ms var(--ease);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.45);
+    box-shadow:
+      0 18px 38px -10px rgba(0, 0, 0, 0.58),
+      0 0 32px -10px color-mix(in srgb, var(--halo, #7c75ff) 42%, transparent);
+    transition: transform 220ms var(--ease);
   }
   .artwork img {
     width: 100%;
     height: 100%;
-    /*
-     * contain 而不是 cover：正方形源图在正方形框里两者完全等价，
-     * 但万一源图不是正方形，contain 只会留白，绝不会把画面裁掉。
-     */
     object-fit: contain;
     display: block;
   }
   .artwork.vinyl {
     border-radius: 50%;
-    animation: vinyl-spin 20s linear infinite;
+    animation: vinyl-spin 22s linear infinite;
+  }
+  .artwork.vinyl:not(.playing) {
+    animation-play-state: paused;
   }
   @keyframes vinyl-spin {
-    to { transform: rotate(360deg); }
+    to {
+      transform: rotate(360deg);
+    }
   }
   @media (prefers-reduced-motion: reduce) {
-    .artwork.vinyl { animation: none; }
+    .artwork.vinyl {
+      animation: none;
+    }
   }
 
   .meta {
     min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
   }
   .song-title {
     margin: 0;
-    font-size: 40px;
-    font-weight: 700;
-    letter-spacing: -0.025em;
-    line-height: 1.1;
-    color: #fff;
+    font-size: clamp(28px, 3.6vw, 44px);
+    font-weight: 750;
+    letter-spacing: -0.03em;
+    line-height: 1.12;
+    color: #ffffff;
     overflow-wrap: anywhere;
   }
   .song-artist {
-    margin: 14px 0 0;
-    font-size: 16px;
-    color: rgba(255, 255, 255, 0.66);
+    margin: 0;
+    font-size: 16.5px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.72);
   }
   .badges {
     display: flex;
     gap: 8px;
-    margin-top: 20px;
     flex-wrap: wrap;
   }
-  .chip {
-    padding: 5px 12px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+  .glass-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 12px;
     border-radius: var(--r-full);
-    font-size: 11px;
-    color: rgba(255, 255, 255, 0.6);
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 11.5px;
+    font-weight: 550;
+    color: rgba(255, 255, 255, 0.78);
+  }
+  .glass-chip.fav {
+    background: rgba(251, 113, 133, 0.18);
+    border-color: rgba(251, 113, 133, 0.35);
+    color: #fda4af;
   }
 
+  /* 频谱仪表台 */
+  .viz-dock {
+    margin-top: 8px;
+    padding: 12px 14px 10px;
+    border-radius: 16px;
+    background: rgba(10, 12, 18, 0.42);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .viz-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .viz-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: rgba(255, 255, 255, 0.5);
+  }
+  .viz-modes {
+    margin-left: auto;
+    display: flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--r-full);
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .viz-modes button {
+    padding: 3px 10px;
+    border: none;
+    border-radius: var(--r-full);
+    background: transparent;
+    color: rgba(255, 255, 255, 0.55);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .viz-modes button.active {
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+  }
+  .quality {
+    padding: 3px 10px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: var(--r-full);
+    background: transparent;
+    color: rgba(255, 255, 255, 0.6);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .quality:hover {
+    border-color: rgba(255, 255, 255, 0.32);
+    color: #ffffff;
+  }
+
+  /* 歌词模式：双栏电影级排版 */
+  .stage-body.is-lyrics {
+    grid-template-columns: 270px minmax(0, 1fr);
+    gap: 40px;
+    padding: 16px 8px 8px;
+  }
+  .lyrics-side {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+  }
+  .side-art {
+    width: 100%;
+    max-width: 248px;
+    aspect-ratio: 1;
+    border-radius: 18px;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.45);
+    box-shadow: 0 16px 34px -10px rgba(0, 0, 0, 0.55);
+  }
+  .side-art.vinyl {
+    border-radius: 50%;
+  }
+  .side-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .side-title {
+    margin: 6px 0 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+    color: #ffffff;
+    overflow-wrap: anywhere;
+  }
+  .side-artist {
+    margin: 0;
+    font-size: 13.5px;
+    color: rgba(255, 255, 255, 0.66);
+  }
+
+  .lyrics-col {
+    position: relative;
+    height: 100%;
+    min-height: 0;
+    contain: layout style;
+  }
   .lyrics {
     height: 100%;
     overflow-y: auto;
-    padding: 8px 40px 24px;
-    /*
-     * 这里原来用 mask-image 做上下淡出，实测是个性能陷阱：
-     * 遮罩会让整块歌词区变成一个不可分块栅格化的图层，
-     * 任何一次重绘都要重画整张卡片（1200x760 @DPR1.25 ≈ 4.4 MB/帧）。
-     * 改成在容器上加两条渐变覆盖层（见 .card-body.is-lyrics::before/::after），
-     * 视觉一致，但内容可以正常按图块栅格化。
-     */
+    padding: 8px 20px 28px;
   }
   .lyric-lines {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    padding: 40% 0;
+    gap: 18px;
+    padding: 36% 0;
   }
   .lyric-line {
     display: block;
     width: 100%;
+    max-width: 90%;
     border: none;
     background: transparent;
     font: inherit;
-    text-align: center;
-    font-size: 17px;
-    line-height: 1.55;
-    color: rgba(255, 255, 255, 0.75);
+    text-align: left;
+    font-size: 21px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: rgba(255, 255, 255, 0.84);
     cursor: pointer;
     border-radius: var(--r-sm);
-    padding: 2px 8px;
-    opacity: 0.42;
-    /*
-     * 这里刻意不写 transition：
-     * - 原来有 font-size 的过渡（17px → 当前行 24px），字号动画每帧都要重排重绘，
-     *   叠加当时歌词区的 mask-image，会把整张卡片逐帧重栅格化，
-     *   实测切到歌词后 GPU 进程内存从 114 MB 一路涨到 829 MB 才停住。
-     * - 歌词本来就是「跳到当前行」，瞬时切换反而更跟手。
-     * 只保留 opacity 的静态取值（下面 .past / .active）。
-     */
+    padding: 3px 10px;
+    opacity: 0.36;
+    transform-origin: left center;
+    /* 跳过视口外歌词行的光栅化与 GPU 瓦片分配，显著降低长歌词内存占用 */
+    content-visibility: auto;
+    contain-intrinsic-size: auto 38px;
+    /* 固定 font-size，改用合成器 scale 高亮：零重排、避免 Skia 字形图集双尺寸膨胀 */
   }
   .lyric-line:hover {
-    color: #fff;
-    opacity: 0.8;
+    color: #ffffff;
+    opacity: 0.84;
   }
   .lyric-line.past {
-    opacity: 0.26;
+    opacity: 0.24;
   }
   .lyric-line.active {
-    color: #fff;
-    /* 一次性重排，不做过渡动画 */
-    font-size: 24px;
-    font-weight: 650;
+    color: #ffffff;
+    letter-spacing: -0.015em;
     opacity: 1;
-    filter: none;
+    transform: scale(1.1);
   }
 
   .lyrics-empty {
@@ -723,156 +968,176 @@
     justify-content: center;
     gap: 10px;
     height: 100%;
-    color: rgba(255, 255, 255, 0.5);
+    color: rgba(255, 255, 255, 0.52);
     text-align: center;
   }
   .empty-title {
     margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-    color: rgba(255, 255, 255, 0.8);
+    font-size: 16px;
+    font-weight: 650;
+    color: rgba(255, 255, 255, 0.85);
   }
   .empty-desc {
     margin: 0;
-    max-width: 320px;
-    font-size: 12px;
+    max-width: 340px;
+    font-size: 12.5px;
     line-height: 1.7;
   }
 
-  /* 歌词时间轴微调：吸顶显示，不随歌词滚动。
-     刻意不加 backdrop-filter：整块歌词区已经踩过"滤镜导致逐帧重栅格化"的坑。 */
   .lyric-tools {
     position: sticky;
     top: 0;
     z-index: 2;
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 6px;
-    width: fit-content;
-    margin: 0 auto 10px;
-    padding: 4px 8px;
+    margin-bottom: 12px;
+    padding: 4px 10px;
     border-radius: var(--r-full);
-    background: rgba(0, 0, 0, 0.45);
-    font-size: 10.5px;
-    color: rgba(255, 255, 255, 0.55);
+    background: rgba(12, 14, 20, 0.64);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.65);
   }
   .lyric-tools button {
-    padding: 2px 8px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 2px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: var(--r-full);
     background: transparent;
-    color: rgba(255, 255, 255, 0.72);
+    color: rgba(255, 255, 255, 0.78);
     font-size: 10.5px;
     cursor: pointer;
   }
   .lyric-tools button:hover {
-    border-color: rgba(255, 255, 255, 0.3);
-    color: #fff;
-  }
-  .lyric-tools .lyric-reset {
-    border-color: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.35);
+    color: #ffffff;
   }
   .lyric-offset-value {
-    min-width: 58px;
+    min-width: 64px;
     text-align: center;
     font-variant-numeric: tabular-nums;
   }
   .lyric-offset-value.adjusted {
-    color: #fff;
+    color: #ffffff;
+    font-weight: 600;
   }
 
-  .card-foot {
+  /* 底部控制 */
+  .stage-foot {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 0 44px 20px;
+    gap: 12px;
+    flex-shrink: 0;
+    padding: 6px 8px 0;
   }
-  .viz-head {
+  .progress {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
   }
-  .viz-title {
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: rgba(255, 255, 255, 0.42);
+  .time {
+    min-width: 38px;
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.56);
   }
-  .viz-modes {
-    margin-left: auto;
+  .time:last-child {
+    text-align: right;
+  }
+  .bar {
+    flex: 1;
+    height: 18px;
     display: flex;
-    gap: 2px;
-    padding: 2px;
-    border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.05);
-  }
-  .viz-modes button {
-    padding: 3px 10px;
-    border: none;
-    border-radius: var(--r-full);
-    background: transparent;
-    color: rgba(255, 255, 255, 0.5);
-    font-size: 10.5px;
+    align-items: center;
     cursor: pointer;
-    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+    outline: none;
   }
-  .viz-modes button.active {
-    background: rgba(255, 255, 255, 0.14);
-    color: #fff;
-  }
-  /* 性能模式：和频谱模式同一行，独立成一个胶囊，避免和模式切换混淆 */
-  .quality {
-    padding: 3px 10px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+  .bar-track {
+    position: relative;
+    width: 100%;
+    height: 4px;
     border-radius: var(--r-full);
-    background: transparent;
-    color: rgba(255, 255, 255, 0.5);
-    font-size: 10.5px;
-    cursor: pointer;
-    transition: border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+    background: rgba(255, 255, 255, 0.18);
+    transition: height var(--t-fast) var(--ease);
   }
-  .quality:hover {
-    border-color: rgba(255, 255, 255, 0.24);
-    color: #fff;
+  .bar:hover .bar-track,
+  .bar.dragging .bar-track {
+    height: 6px;
   }
+  .bar-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: var(--r-full);
+    background: #ffffff;
+  }
+  .bar-knob {
+    position: absolute;
+    top: 50%;
+    width: 0;
+    height: 0;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+    transform: translate(-50%, -50%);
+    transition: width var(--t-fast) var(--ease), height var(--t-fast) var(--ease);
+  }
+  .bar:hover .bar-knob,
+  .bar.dragging .bar-knob {
+    width: 13px;
+    height: 13px;
+  }
+
   .controls {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 16px;
+    gap: 18px;
   }
-  .controls :global(.icon-btn) {
-    width: 38px;
-    height: 38px;
+  .ctl-btn {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: rgba(255, 255, 255, 0.7);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.06);
+    color: rgba(255, 255, 255, 0.78);
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      transform var(--t-fast) var(--ease);
   }
-  .controls :global(.icon-btn:hover) {
-    background: rgba(255, 255, 255, 0.09);
-    color: #fff;
+  .ctl-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
   }
-  .controls :global(.icon-btn.is-active) {
-    color: var(--accent);
-    border-color: var(--accent);
+  .ctl-btn:active:not(:disabled) {
+    transform: scale(0.92);
+  }
+  .ctl-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .ctl-btn.is-active {
+    background: rgba(251, 113, 133, 0.2);
+    border-color: rgba(251, 113, 133, 0.45);
+    color: #fda4af;
   }
   .play-btn {
     position: relative;
     display: grid;
     place-items: center;
-    width: 54px;
-    height: 54px;
+    width: 56px;
+    height: 56px;
     border: none;
     border-radius: 50%;
-    background: #fff;
-    color: #14161c;
+    background: #ffffff;
+    color: #10131b;
     cursor: pointer;
-    transition: transform 140ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow var(--t-base) var(--ease);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    transition: transform 150ms var(--ease-spring), box-shadow var(--t-base) var(--ease);
   }
   .play-btn:hover {
     transform: scale(1.07);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
   }
   .play-btn:active {
     transform: scale(0.93);
@@ -883,8 +1148,8 @@
     display: grid;
     place-items: center;
     opacity: 0;
-    transform: scale(0.55) rotate(-70deg);
-    transition: opacity 170ms var(--ease), transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    transform: scale(0.55) rotate(-65deg);
+    transition: opacity 170ms var(--ease), transform 220ms var(--ease-spring);
     pointer-events: none;
   }
   .play-ico.on {
@@ -892,85 +1157,29 @@
     transform: scale(1) rotate(0deg);
   }
 
-  .progress {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-  .time {
-    min-width: 38px;
-    font-size: 11px;
-    color: rgba(255, 255, 255, 0.5);
-  }
-  .time:last-child {
-    text-align: right;
-  }
-  .bar {
-    flex: 1;
-    min-width: 0;
-    height: 3px;
-    border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.14);
-    overflow: hidden;
-  }
-  .bar-fill {
-    height: 100%;
-    border-radius: var(--r-full);
-    background: #fff;
-    transition: width 250ms linear;
-  }
-
-  .specs {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 4px;
-  }
-  .spec {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 3px 9px;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: var(--r-full);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: rgba(255, 255, 255, 0.45);
-  }
-
-  /*
-   * 矮窗口（常见笔记本 1366x768 去掉标题栏与播放条后就落在这个区间）：
-   * 底部一行规格标签和上面的控件信息完全重复，优先把高度让给封面，
-   * 否则封面会被压到一百多像素，观感比裁切还糟。
-   */
-  @media (max-height: 820px) {
-    .card-foot {
-      gap: 8px;
-      padding-bottom: 12px;
+  @media (max-width: 900px) {
+    .immersive {
+      padding: 14px 20px 18px;
     }
-    .specs {
-      display: none;
-    }
-  }
-
-  /* 窄窗口：改为上下堆叠，保证封面与信息都不被压扁 */
-  @media (max-width: 860px) {
-    .card-body {
+    .stage-body {
       grid-template-columns: 1fr;
       gap: 20px;
-      padding: 20px 24px;
       justify-items: center;
     }
-    /*
-     * 上下堆叠时行高是 auto，「剩余高度」无从谈起，改成显式的视口高度：
-     * 载体自己先定一个宽高，封面再取二者的较小值，仍是正方形。
-     */
+    .stage-body.is-lyrics {
+      grid-template-columns: 1fr;
+    }
+    .lyrics-side {
+      display: none;
+    }
+    .lyric-line {
+      text-align: center;
+      max-width: 100%;
+      transform-origin: center center;
+    }
     .art-slot {
       align-self: center;
-      width: min(70%, 260px);
+      width: min(68%, 260px);
       height: clamp(140px, 26vh, 260px);
       container-type: size;
     }
@@ -978,13 +1187,12 @@
       width: min(100%, 100cqh);
     }
     .meta {
+      align-items: center;
       text-align: center;
+      width: 100%;
     }
-    .song-title {
-      font-size: 28px;
-    }
-    .card-foot {
-      padding: 0 24px 16px;
+    .viz-dock {
+      width: 100%;
     }
   }
 </style>

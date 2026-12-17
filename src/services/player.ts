@@ -17,6 +17,16 @@ export const playerApi = {
     return invoke('mini_set_interacting', { interacting });
   },
 
+  /** 迷你播放器：固定/取消固定在桌面（固定后不自动隐藏） */
+  async setMiniPinned(pinned: boolean): Promise<boolean> {
+    return invoke('mini_set_pinned', { pinned });
+  },
+
+  /** 迷你播放器：主动隐藏 */
+  async hideMini(): Promise<void> {
+    return invoke('mini_hide');
+  },
+
   async playAll(): Promise<PlayerState> {
     return invoke('play_all');
   },

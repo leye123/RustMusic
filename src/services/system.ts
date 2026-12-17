@@ -14,6 +14,8 @@ export interface AppSettings {
   outputDevice: string;
   /** ReplayGain 模式：off / track / album */
   replaygainMode: string;
+  /** 云端播放音质：128 / 320 / flac / high */
+  audioQuality: string;
 }
 
 export interface OutputDevice {
@@ -72,6 +74,10 @@ export const systemApi = {
   /** 设置 ReplayGain 模式，返回规整后的值 */
   async setReplaygainMode(mode: string): Promise<string> {
     return invoke('set_replaygain_mode', { mode });
+  },
+  /** 设置云端播放音质（128 / 320 / flac / high），返回规整后的值 */
+  async setAudioQuality(quality: string): Promise<string> {
+    return invoke('set_audio_quality', { quality });
   },
   /** 当前实际生效的输出设备 */
   async getOutputDevice(): Promise<OutputDevice> {

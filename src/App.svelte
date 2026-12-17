@@ -1,24 +1,15 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, type Component } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { X, Info } from '@lucide/svelte';
+  import { X, Info, Loader2 } from '@lucide/svelte';
 
   import TitleBar from './components/layout/TitleBar.svelte';
   import Sidebar from './components/layout/Sidebar.svelte';
   import TopBar from './components/layout/TopBar.svelte';
   import PlayerBar from './components/PlayerBar.svelte';
   import SideQueue from './components/SideQueue.svelte';
-  import LyricsPanel from './components/LyricsPanel.svelte';
-
   import Home from './pages/Home.svelte';
-  import LocalMusic from './pages/LocalMusic.svelte';
-  import RecentPage from './pages/RecentPage.svelte';
-  import Favorites from './pages/Favorites.svelte';
-  import Playlists from './pages/Playlists.svelte';
-  import KugouPage from './pages/KugouPage.svelte';
-  import SettingsPage from './pages/SettingsPage.svelte';
-  import SearchPage from './pages/SearchPage.svelte';
 
   import { playerApi } from './services/player';
   import { playerStore } from './stores/player.svelte';
@@ -55,23 +46,50 @@
     search: { title: '搜索', desc: '同时搜索本地音乐库与酷狗曲库' },
   };
 
+  // 非首屏页面与全屏播放页按需加载：减小启动包体积，首次加载后缓存模块引用
+  type LazyKey = Exclude<NavId, 'home' | 'new'> | 'lyrics';
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type AnyComponent = Component<any>;
+  const lazyLoaders: Record<LazyKey, () => Promise<{ default: AnyComponent }>> = {
+    local: () => import('./pages/LocalMusic.svelte'),
+    recent: () => import('./pages/RecentPage.svelte'),
+    favorites: () => import('./pages/Favorites.svelte'),
+    playlists: () => import('./pages/Playlists.svelte'),
+    kugou: () => import('./pages/KugouPage.svelte'),
+    settings: () => import('./pages/SettingsPage.svelte'),
+    search: () => import('./pages/SearchPage.svelte'),
+    lyrics: () => import('./components/LyricsPanel.svelte'),
+  };
+  let loadedViews = $state<Partial<Record<LazyKey, AnyComponent>>>({});
+  const inflightLoads = new Map<LazyKey, Promise<void>>();
+
+  function ensureLoaded(key: LazyKey) {
+    if (loadedViews[key] || inflightLoads.has(key)) return;
+    const p = lazyLoaders[key]()
+      .then((mod) => {
+        loadedViews = { ...loadedViews, [key]: mod.default };
+      })
+      .catch((err) => {
+        console.error(`[app] 加载页面 ${key} 失败`, err);
+        noticeStore.show('页面加载失败，请重试', 4000);
+      })
+      .finally(() => {
+        inflightLoads.delete(key);
+      });
+    inflightLoads.set(key, p);
+  }
+
   let currentPage = $state<NavId>('home');
   let globalQuery = $state('');
   let searchQuery = $state('');
   let showNowPlaying = $state(false);
   let theme = $state<Theme>('dark');
-  /// 默认折叠成窄图标栏（对齐参考图的主界面结构），用户展开后会被记住
   let sidebarCollapsed = $state(true);
-  /// 右侧常驻播放队列（参考图的主界面结构），默认开启，可关闭并持久化
   let showSideQueue = $state(true);
   let appInfo = $state<AppInfo | null>(null);
 
-  // 统一提示条：播放错误 + 点播/队列操作失败（"点了没反应"类问题）
   const notice = noticeStore;
-  let unlistenPlayer: (() => void) | null = null;
-  let unlistenPlayerError: (() => void) | null = null;
-  let unlistenNav: (() => void) | null = null;
-  /// 托盘"播放队列"通过该计数通知播放栏打开队列面板
+  const queueCount = $derived(playerStore.state.queueLen);
   let queueSignal = $state(0);
 
   function showPlayerError(msg: string) {
@@ -79,7 +97,7 @@
   }
 
   function navigate(id: string) {
-    if (id === currentPage) return;
+    if (id === currentPage && !showNowPlaying) return;
     currentPage = id as NavId;
     showNowPlaying = false;
   }
@@ -111,8 +129,17 @@
     localStorage.setItem('rustmusic-side-queue', showSideQueue ? '1' : '0');
   }
 
-  // 主内容区的大面积氛围背景：跟随当前歌曲的专辑配色。
-  // 没有在播歌曲时退回品牌紫的极淡氛围，避免整片死黑。
+  $effect(() => {
+    if (showNowPlaying) {
+      ensureLoaded('lyrics');
+      return;
+    }
+    if (currentPage === 'home') return;
+    const key: LazyKey = currentPage === 'new' ? 'recent' : currentPage;
+    ensureLoaded(key);
+  });
+
+  // 主画布动态氛围背景：跟随当前播放专辑色板，无播放时回退至克制的品牌星云光晕
   const ambience = $derived(visualStore.backdrop ? visualStore.current : null);
   const ambienceStyle = $derived(
     ambience
@@ -121,30 +148,54 @@
   );
 
   onMount(() => {
+    let disposed = false;
+    let unlistenPlayer: (() => void) | null = null;
+    let unlistenPlayerError: (() => void) | null = null;
+    let unlistenNav: (() => void) | null = null;
+
     const saved = localStorage.getItem('rustmusic-theme');
     if (saved === 'light' || saved === 'dark') {
       theme = saved;
+    } else if (saved === 'system') {
+      theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     }
     document.documentElement.dataset.theme = theme;
+    const savedStyle = localStorage.getItem('rustmusic-style') || 'obsidian';
+    document.documentElement.dataset.style = savedStyle;
     sidebarCollapsed = localStorage.getItem('rustmusic-sidebar-collapsed') === '1';
     showSideQueue = localStorage.getItem('rustmusic-side-queue') !== '0';
 
     invoke<AppInfo>('get_app_info')
-      .then((info) => (appInfo = info))
+      .then((info) => {
+        if (!disposed) appInfo = info;
+      })
       .catch(() => {});
 
-    playerApi.onState((s) => {
-      playerStore.update(s);
-      // 播放状态变化时同步加载专辑氛围（store 内部有切歌竞态保护）
-      void visualStore.load(s.currentSongId ?? null);
-    }).then((un) => (unlistenPlayer = un));
-    playerApi.getState().then((s) => playerStore.update(s)).catch(() => {});
+    playerApi
+      .onState((s) => {
+        playerStore.update(s);
+        void visualStore.load(s.currentSongId ?? null);
+      })
+      .then((un) => {
+        if (disposed) un();
+        else unlistenPlayer = un;
+      })
+      .catch(() => {});
+
+    playerApi
+      .getState()
+      .then((s) => {
+        if (!disposed) playerStore.update(s);
+      })
+      .catch(() => {});
 
     listen<string>('player-error', (e) => showPlayerError(e.payload))
-      .then((un) => (unlistenPlayerError = un))
+      .then((un) => {
+        if (disposed) un();
+        else unlistenPlayerError = un;
+      })
       .catch(() => {});
 
-    // 托盘菜单 / 系统入口发来的页面跳转请求
     listen<string>('nav-request', (e) => {
       const page = e.payload;
       if (page === 'queue') {
@@ -154,13 +205,17 @@
         navigate(page);
       }
     })
-      .then((un) => (unlistenNav = un))
+      .then((un) => {
+        if (disposed) un();
+        else unlistenNav = un;
+      })
       .catch(() => {});
 
     return () => {
-      if (unlistenPlayer) unlistenPlayer();
-      if (unlistenPlayerError) unlistenPlayerError();
-      if (unlistenNav) unlistenNav();
+      disposed = true;
+      unlistenPlayer?.();
+      unlistenPlayerError?.();
+      unlistenNav?.();
       noticeStore.clear();
     };
   });
@@ -177,47 +232,93 @@
       ontoggle={toggleSidebar}
     />
 
-    <main class="main" style={ambienceStyle}>
-      <!-- 大面积动态氛围背景：颜色来自当前专辑封面，纯装饰 -->
-      <div class="app-ambience" class:has-album={!!ambience} aria-hidden="true"></div>
-      <TopBar
-        title={pageInfo[currentPage].title}
-        desc={pageInfo[currentPage].desc}
-        bind:query={globalQuery}
-        onsearch={runSearch}
-        {theme}
-        ontoggleTheme={toggleTheme}
-        sideQueueOpen={showSideQueue}
-        ontoggleSideQueue={toggleSideQueue}
-      />
+    <main class="main" class:is-immersive={showNowPlaying} style={ambienceStyle}>
+      <!-- 专辑驱动的大面积氛围光晕：沉浸歌词页自带独立背景，展开时卸载避免双层重叠占显存 -->
+      {#if !showNowPlaying}
+        <div class="app-ambience" class:has-album={!!ambience} aria-hidden="true"></div>
+      {/if}
+
+      {#if !showNowPlaying}
+        <TopBar
+          title={pageInfo[currentPage].title}
+          desc={pageInfo[currentPage].desc}
+          bind:query={globalQuery}
+          onsearch={runSearch}
+          {theme}
+          ontoggleTheme={toggleTheme}
+          sideQueueOpen={showSideQueue}
+          ontoggleSideQueue={toggleSideQueue}
+          {queueCount}
+        />
+      {/if}
 
       <div class="page-scroll" class:is-now-playing={showNowPlaying}>
         {#if showNowPlaying}
-          <div class="fade-in">
-            <LyricsPanel onclose={() => (showNowPlaying = false)} />
-          </div>
-        {:else}
-          <!-- 不再用 {#key currentPage} 强制整页重挂载：
-               同组件换 prop（如 RecentPage played→added）现在由页面自己响应，
-               入场动画移到全局 .page 上，页面挂载时自然重播。 -->
-          {#if currentPage === 'home'}
-            <Home onnavigate={navigate} />
-          {:else if currentPage === 'local'}
-            <LocalMusic />
-          {:else if currentPage === 'recent'}
-            <RecentPage kind="played" />
-          {:else if currentPage === 'new'}
-            <RecentPage kind="added" />
-          {:else if currentPage === 'favorites'}
-            <Favorites onnavigate={navigate} />
-          {:else if currentPage === 'playlists'}
-            <Playlists />
-          {:else if currentPage === 'kugou'}
-            <KugouPage />
-          {:else if currentPage === 'settings'}
-            <SettingsPage />
-          {:else if currentPage === 'search'}
-            <SearchPage query={searchQuery} />
+          {#if loadedViews.lyrics}
+            {@const LyricsView = loadedViews.lyrics}
+            <div class="fade-in">
+              <LyricsView onclose={() => (showNowPlaying = false)} />
+            </div>
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载沉浸播放页…</div>
+          {/if}
+        {:else if currentPage === 'home'}
+          <Home onnavigate={navigate} onopenNowPlaying={() => (showNowPlaying = true)} />
+        {:else if currentPage === 'local'}
+          {#if loadedViews.local}
+            {@const LocalView = loadedViews.local}
+            <LocalView />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
+          {/if}
+        {:else if currentPage === 'recent'}
+          {#if loadedViews.recent}
+            {@const RecentView = loadedViews.recent}
+            <RecentView kind="played" />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
+          {/if}
+        {:else if currentPage === 'new'}
+          {#if loadedViews.recent}
+            {@const RecentView = loadedViews.recent}
+            <RecentView kind="added" />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
+          {/if}
+        {:else if currentPage === 'favorites'}
+          {#if loadedViews.favorites}
+            {@const FavView = loadedViews.favorites}
+            <FavView onnavigate={navigate} />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
+          {/if}
+        {:else if currentPage === 'playlists'}
+          {#if loadedViews.playlists}
+            {@const PlaylistsView = loadedViews.playlists}
+            <PlaylistsView />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
+          {/if}
+        {:else if currentPage === 'kugou'}
+          {#if loadedViews.kugou}
+            {@const KugouView = loadedViews.kugou}
+            <KugouView />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
+          {/if}
+        {:else if currentPage === 'settings'}
+          {#if loadedViews.settings}
+            {@const SettingsView = loadedViews.settings}
+            <SettingsView />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
+          {/if}
+        {:else if currentPage === 'search'}
+          {#if loadedViews.search}
+            {@const SearchView = loadedViews.search}
+            <SearchView query={searchQuery} />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
           {/if}
         {/if}
       </div>
@@ -250,13 +351,15 @@
     display: flex;
     flex-direction: column;
     height: 100vh;
-    background: var(--bg);
+    background: var(--shell);
     color: var(--text);
   }
   .app-body {
     display: flex;
     min-height: 0;
     flex: 1;
+    gap: var(--shell-gap);
+    padding: 0 var(--shell-gap);
   }
   .main {
     position: relative;
@@ -265,37 +368,38 @@
     min-width: 0;
     flex: 1;
     overflow: hidden;
+    border-radius: var(--r-lg);
+    background: var(--bg);
+    border: 1px solid var(--border-soft);
+    box-shadow: var(--rim), var(--shell-shadow);
+  }
+  .main.is-immersive {
+    background: #0a0c12;
   }
   /*
-   * 大面积氛围背景：两块超大径向渐变 + 强模糊，铺满整个内容区。
-   * 用 transform 而不是改尺寸来做模糊扩散，避免触发大面积重排。
+   * 专辑驱动的顶部氛围光幕：仅用径向渐变平滑过渡，不加 filter: blur()，保持零 GPU 负担。
    */
   .app-ambience {
     position: absolute;
-    /* 原来超出容器四周各 20%（总面积 196%），三块径向渐变全都要栅格化；收到 6% 足够藏住边缘 */
-    inset: -6%;
+    inset: -8%;
     z-index: 0;
     pointer-events: none;
-    opacity: 0.5;
+    opacity: 0.42;
     background:
-      radial-gradient(46% 42% at 24% 18%, var(--amb-1, #6d6cf5) 0%, transparent 68%),
-      radial-gradient(50% 46% at 78% 26%, var(--amb-2, #3a3f6b) 0%, transparent 66%),
-      radial-gradient(60% 50% at 50% 96%, var(--amb-bg, #1a1e26) 0%, transparent 72%);
-    /*
-     * 刻意不加 filter: blur()：径向渐变本身已经是平滑过渡，模糊几乎看不出差别，
-     * 却要对一个超出容器 40% 的面积做实时模糊——纯开销。
-     */
-    transition: background 800ms var(--ease), opacity 800ms var(--ease);
+      radial-gradient(52% 40% at 18% 0%, var(--amb-1, #7c75ff) 0%, transparent 66%),
+      radial-gradient(48% 38% at 84% 6%, var(--amb-2, #38bdf8) 0%, transparent 64%),
+      radial-gradient(64% 45% at 50% 100%, var(--amb-bg, #151924) 0%, transparent 72%);
+    transition: background 900ms var(--ease), opacity 700ms var(--ease);
   }
-  /* 没有在播歌曲时更淡，避免抢内容 */
   .app-ambience:not(.has-album) {
-    opacity: 0.22;
-  }
-  /* 浅色主题：整页氛围只是"脏灰"，压到几乎看不出，保持白底通透 */
-  :global([data-theme='light']) .app-ambience {
     opacity: 0.16;
   }
-  /* 顶栏与滚动区必须压在背景之上 */
+  :global([data-theme='light']) .app-ambience {
+    opacity: 0.14;
+  }
+  :global([data-theme='light']) .app-ambience:not(.has-album) {
+    opacity: 0.08;
+  }
   .main > :global(.topbar),
   .page-scroll {
     position: relative;
@@ -305,7 +409,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 22px 28px 10px;
+    padding: 8px 26px 20px;
   }
   .page-scroll.is-now-playing {
     overflow: hidden;
@@ -316,34 +420,25 @@
     animation: page-in var(--t-page) var(--ease);
     height: 100%;
   }
-  @keyframes page-in {
-    from {
-      opacity: 0;
-      transform: translateY(4px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
 
   .toast {
     position: fixed;
-    right: 20px;
-    bottom: calc(var(--player-h) + 14px);
+    right: 22px;
+    bottom: calc(var(--player-h) + 22px);
     z-index: 80;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     max-width: 420px;
-    padding: 10px 12px;
+    padding: 10px 14px;
     border: 1px solid var(--border);
     border-radius: var(--r-md);
-    background: var(--panel);
+    background: var(--panel-elevated);
     color: var(--text);
-    font-size: 12px;
+    font-size: 12.5px;
     line-height: 1.5;
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.26);
+    box-shadow: var(--rim), var(--shadow-lg);
+    animation: menu-in var(--t-base) var(--ease);
   }
   .toast :global(svg) {
     flex-shrink: 0;
@@ -353,13 +448,14 @@
     margin-left: auto;
     display: grid;
     place-items: center;
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     border: none;
     border-radius: var(--r-xs);
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
   }
   .toast button:hover {
     background: var(--panel-hover);

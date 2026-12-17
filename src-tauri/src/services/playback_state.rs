@@ -251,6 +251,7 @@ mod tests {
             duration: 100,
             cover_url: None,
             external_url: None,
+            fee_type: None,
             added_at: None,
             synced_at: crate::domain::song::now_secs(),
         };

@@ -20,6 +20,7 @@ pub fn map_track(raw: &KugouRawTrackId) -> RemoteTrack {
         duration: 0,
         cover_url: None,
         external_url: None,
+        fee_type: None,
         added_at: None,
         synced_at: crate::domain::song::now_secs(),
     }

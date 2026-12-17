@@ -11,16 +11,20 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
 
 pub const LABEL: &str = "mini";
-// 比原来高 28px：多一行音量 + 播放模式，仍然只是任务栏上方的一条窄面板
-const WIDTH: f64 = 420.0;
-const HEIGHT: f64 = 148.0;
-/// 鼠标离开面板多久后隐藏
-const HIDE_DELAY_MS: u64 = 420;
+/// 窗口含四周 10px 透明阴影留白，避免无边框透明窗口裁切卡片投影
+const WIDTH: f64 = 396.0;
+const HEIGHT: f64 = 224.0;
+/// 鼠标离开面板多久后自动隐藏（更从容，避免移入过程误关）
+const HIDE_DELAY_MS: u64 = 750;
+/// 底部过渡桥接余量（px）：鼠标从任务栏托盘图标向上移向面板时不易中途消失
+const BOTTOM_BRIDGE_PX: f64 = 18.0;
 
 pub struct MiniPanel {
     visible: Arc<AtomicBool>,
-    /// 用户正在拖动进度条/按着鼠标：此时不做自动隐藏
+    /// 用户正在拖动进度条/音量或按着鼠标：此时不做自动隐藏
     interacting: Arc<AtomicBool>,
+    /// 用户主动固定在桌面：不自动隐藏，且悬停托盘不强行重置位置
+    pinned: Arc<AtomicBool>,
 }
 
 /// 建窗互斥：托盘 Enter 可能连发，保证只建一个窗口。
@@ -86,6 +90,7 @@ fn ensure_state(app: &AppHandle) {
     app.manage(MiniPanel {
         visible: Arc::new(AtomicBool::new(false)),
         interacting: Arc::new(AtomicBool::new(false)),
+        pinned: Arc::new(AtomicBool::new(false)),
     });
 }
 
@@ -132,41 +137,50 @@ fn show_at_cursor_now(app: &AppHandle) {
     let Some(win) = app.get_webview_window(LABEL) else {
         return;
     };
+    let already_pinned_visible = app
+        .try_state::<MiniPanel>()
+        .map(|p| p.pinned.load(Ordering::Relaxed) && p.visible.load(Ordering::Relaxed))
+        .unwrap_or(false);
+
     if let Some(panel) = app.try_state::<MiniPanel>() {
         panel.visible.store(true, Ordering::Relaxed);
         panel.interacting.store(false, Ordering::Relaxed);
     }
 
-    if let (Ok(cursor), Ok(size)) = (app.cursor_position(), win.outer_size()) {
-        let w = size.width as f64;
-        let h = size.height as f64;
-        let mut x = cursor.x - w / 2.0;
-        let mut y = cursor.y - h - 12.0;
+    // 已固定并显示时保留用户拖拽后的位置，不再拉回托盘上方
+    if !already_pinned_visible {
+        if let (Ok(cursor), Ok(size)) = (app.cursor_position(), win.outer_size()) {
+            let w = size.width as f64;
+            let h = size.height as f64;
+            let mut x = cursor.x - w / 2.0;
+            // 留白已包含 10px 阴影，贴近托盘上方减少鼠标跨越死区
+            let mut y = cursor.y - h - 4.0;
 
-        // 限制在当前屏幕内，避免贴边时跑到屏幕外
-        if let Ok(monitors) = app.available_monitors() {
-            if let Some(monitor) = monitors.into_iter().find(|m| {
-                let p = m.position();
-                let s = m.size();
-                cursor.x >= p.x as f64
-                    && cursor.x <= (p.x + s.width as i32) as f64
-                    && cursor.y >= p.y as f64
-                    && cursor.y <= (p.y + s.height as i32) as f64
-            }) {
-                let p = monitor.position();
-                let s = monitor.size();
-                x = x.clamp(
-                    p.x as f64 + 6.0,
-                    (p.x + s.width as i32) as f64 - w - 6.0,
-                );
-                y = y.clamp(
-                    p.y as f64 + 6.0,
-                    (p.y + s.height as i32) as f64 - h - 6.0,
-                );
+            // 限制在当前屏幕内，避免贴边时跑到屏幕外
+            if let Ok(monitors) = app.available_monitors() {
+                if let Some(monitor) = monitors.into_iter().find(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    cursor.x >= p.x as f64
+                        && cursor.x <= (p.x + s.width as i32) as f64
+                        && cursor.y >= p.y as f64
+                        && cursor.y <= (p.y + s.height as i32) as f64
+                }) {
+                    let p = monitor.position();
+                    let s = monitor.size();
+                    x = x.clamp(
+                        p.x as f64 + 4.0,
+                        (p.x + s.width as i32) as f64 - w - 4.0,
+                    );
+                    y = y.clamp(
+                        p.y as f64 + 4.0,
+                        (p.y + s.height as i32) as f64 - h - 4.0,
+                    );
+                }
             }
-        }
 
-        let _ = win.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+            let _ = win.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+        }
     }
 
     // 显示前先唤醒：挂起状态下直接 show 会看到空白面板
@@ -180,10 +194,19 @@ pub fn hide(app: &AppHandle) {
     if let Some(panel) = app.try_state::<MiniPanel>() {
         panel.visible.store(false, Ordering::Relaxed);
         panel.interacting.store(false, Ordering::Relaxed);
+        panel.pinned.store(false, Ordering::Relaxed);
     }
     crate::system::lifecycle::of(crate::system::lifecycle::MINI).on_hidden();
     if let Some(win) = app.get_webview_window(LABEL) {
         let _ = win.hide();
+    }
+}
+
+pub fn toggle(app: &AppHandle) {
+    if is_visible(app) {
+        hide(app);
+    } else {
+        show_at_cursor(app);
     }
 }
 
@@ -193,7 +216,13 @@ pub fn is_visible(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-/// 后台线程：鼠标离开面板（且不在交互中）一段时间后自动隐藏
+pub fn is_pinned(app: &AppHandle) -> bool {
+    app.try_state::<MiniPanel>()
+        .map(|p| p.pinned.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// 后台线程：鼠标离开面板（且未固定、不在交互中）一段时间后自动隐藏
 fn spawn_watcher(app: AppHandle) {
     std::thread::Builder::new()
         .name("rustmusic-mini-watch".into())
@@ -202,18 +231,15 @@ fn spawn_watcher(app: AppHandle) {
             loop {
                 std::thread::sleep(Duration::from_millis(90));
 
-                let (visible, interacting) = match app.try_state::<MiniPanel>() {
+                let (visible, interacting, pinned) = match app.try_state::<MiniPanel>() {
                     Some(panel) => (
                         panel.visible.load(Ordering::Relaxed),
                         panel.interacting.load(Ordering::Relaxed),
+                        panel.pinned.load(Ordering::Relaxed),
                     ),
                     None => continue,
                 };
-                if !visible {
-                    last_inside = Instant::now();
-                    continue;
-                }
-                if interacting {
+                if !visible || interacting || pinned {
                     last_inside = Instant::now();
                     continue;
                 }
@@ -227,10 +253,10 @@ fn spawn_watcher(app: AppHandle) {
                     continue;
                 };
 
-                let inside = cursor.x >= pos.x as f64
-                    && cursor.x <= (pos.x + size.width as i32) as f64
-                    && cursor.y >= pos.y as f64
-                    && cursor.y <= (pos.y + size.height as i32) as f64;
+                let inside = cursor.x >= pos.x as f64 - 4.0
+                    && cursor.x <= (pos.x + size.width as i32) as f64 + 4.0
+                    && cursor.y >= pos.y as f64 - 4.0
+                    && cursor.y <= (pos.y + size.height as i32) as f64 + BOTTOM_BRIDGE_PX;
 
                 if inside {
                     last_inside = Instant::now();
@@ -244,10 +270,26 @@ fn spawn_watcher(app: AppHandle) {
         .ok();
 }
 
-/// 前端在拖动进度条/按住鼠标时调用，避免拖到窗口外被自动隐藏
+/// 前端在拖动进度条/音量或按住鼠标时调用，避免拖到窗口外被自动隐藏
 #[tauri::command]
 pub fn mini_set_interacting(app: AppHandle, interacting: bool) {
     if let Some(panel) = app.try_state::<MiniPanel>() {
         panel.interacting.store(interacting, Ordering::Relaxed);
     }
+}
+
+/// 固定/取消固定迷你播放器：固定后保持桌面悬浮置顶，鼠标离开不再自动隐藏
+#[tauri::command]
+pub fn mini_set_pinned(app: AppHandle, pinned: bool) -> bool {
+    if let Some(panel) = app.try_state::<MiniPanel>() {
+        panel.pinned.store(pinned, Ordering::Relaxed);
+        return pinned;
+    }
+    false
+}
+
+/// 主动隐藏迷你播放器（点右上角关闭按钮时调用）
+#[tauri::command]
+pub fn mini_hide(app: AppHandle) {
+    hide(&app);
 }

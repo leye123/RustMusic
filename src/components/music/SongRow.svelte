@@ -33,15 +33,35 @@
     onselect,
     onmenu,
   }: Props = $props();
+
+  function handleRowClick(e: MouseEvent) {
+    if (!selectable || !onselect) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, a')) return;
+    onselect(song);
+  }
+
+  function handleRowKeydown(e: KeyboardEvent) {
+    if (!selectable || !onselect) return;
+    if (e.key === ' ' || e.key === 'Enter') {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, input, a')) return;
+      e.preventDefault();
+      onselect(song);
+    }
+  }
 </script>
 
 <div
   class="song-row"
   class:is-current={isCurrent}
+  class:is-selectable={selectable}
   class:is-selected={selectable && selected}
   role="row"
   aria-rowindex={rowIndex}
   aria-current={isCurrent ? 'true' : undefined}
+  onclick={handleRowClick}
+  onkeydown={handleRowKeydown}
   ondblclick={() => onplay?.(song)}
   oncontextmenu={(e) => {
     e.preventDefault();
@@ -76,7 +96,18 @@
   <div class="song-main" role="cell">
     <CoverImage path={song.coverPath} url={song.coverUrl} size={42} />
     <div class="song-main-text">
-      <div class="song-title" title={song.title}>{song.title}</div>
+      <div class="song-title-line">
+        <span class="song-title" title={song.title}>{song.title}</span>
+        {#if song.sourceType === 'remote' && song.feeType === 'vip'}
+          <span class="fee-tag vip" title="酷狗 VIP 专享曲目">VIP</span>
+        {:else if song.sourceType === 'remote' && song.feeType === 'paid'}
+          <span class="fee-tag paid" title="数字专辑或单曲单独付费">付费</span>
+        {:else if song.sourceType === 'remote' && song.feeType === 'free'}
+          <span class="fee-tag free" title="免费可播（标准音质免费）">免费</span>
+        {:else if song.sourceType === 'remote' && song.feeType === 'unavailable'}
+          <span class="fee-tag unavail" title="暂无版权或已下架">无版权</span>
+        {/if}
+      </div>
       {#if song.sourceType === 'remote'}
         <div class="song-sub">
           {song.providerId === 'kugou' ? '酷狗音乐' : (song.providerId ?? '云端音乐')}
@@ -120,6 +151,9 @@
 
 <style>
   /* 行样式在 app.css 全局定义，这里用 :global 覆盖选中态 */
+  :global(.song-row.is-selectable) {
+    cursor: pointer;
+  }
   :global(.song-row.is-selected),
   :global(.song-row.is-selected:hover) {
     background: var(--accent-soft);
@@ -136,5 +170,44 @@
   }
   .song-main-text {
     min-width: 0;
+    flex: 1;
+  }
+  .song-title-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .fee-tag {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    line-height: 1;
+  }
+  .fee-tag.vip {
+    background: var(--warning-soft);
+    border: 1px solid var(--warning-border);
+    color: var(--warning-text);
+  }
+  .fee-tag.paid {
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
+    color: var(--danger-text);
+  }
+  .fee-tag.free {
+    background: var(--success-soft);
+    border: 1px solid var(--success-border);
+    color: var(--success-text);
+  }
+  .fee-tag.unavail {
+    background: var(--panel-hover);
+    border: 1px solid var(--border);
+    color: var(--text-faint);
   }
 </style>

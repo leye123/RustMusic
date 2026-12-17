@@ -130,6 +130,9 @@ fn metadata_score(t: &RemoteTrack) -> u8 {
     if t.cover_url.as_deref().map(|u| !u.trim().is_empty()).unwrap_or(false) {
         score += 1;
     }
+    if t.fee_type.is_some() {
+        score += 1;
+    }
     if t.album_audio_id.is_some() {
         score += 8;
     }
@@ -421,6 +424,7 @@ fn map_track(v: &Value, provider_id: &str) -> Option<RemoteTrack> {
     // 播放地址接口必填的 MixSongID（列表里通常是 album_audio_id / audio_id）
     let album_audio_id = pick_i64(v, &["album_audio_id", "mixsongid", "audio_id", "MixSongID", "Audioid"])
         .filter(|id| *id > 0);
+    let fee_type = parse_fee_type(v, &hash);
 
     Some(RemoteTrack {
         id: 0,
@@ -433,9 +437,91 @@ fn map_track(v: &Value, provider_id: &str) -> Option<RemoteTrack> {
         duration,
         cover_url: cover,
         external_url,
+        fee_type,
         added_at,
         synced_at: now_secs(),
     })
+}
+
+/// 在 `relate_goods` 数组中查找对应标准音质（匹配主 hash 或 level==2）的权限码。
+/// 禁止取 320k / SQ 的权限，否则会把「标准免费、高品 VIP」误标成 VIP。
+fn relate_goods_standard_privilege(v: &Value, track_hash: &str) -> Option<i64> {
+    let goods = v.get("relate_goods")?.as_array()?;
+    let matched = goods
+        .iter()
+        .find(|item| {
+            pick_str(item, &["hash", "Hash"])
+                .map(|h| h.eq_ignore_ascii_case(track_hash))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            goods
+                .iter()
+                .find(|item| pick_i64(item, &["level", "Level"]) == Some(2))
+        })?;
+    pick_i64(matched, &["privilege", "Privilege"])
+}
+
+/// 从酷狗曲目 JSON 解析权益类别（免费 / VIP / 付费专辑 / 无版权）。
+///
+/// 酷狗实测字段语义（跨搜索接口 `v2/search/song`、榜单/歌单接口校验）：
+/// - `privilege` 为按位/枚举权限码（针对标准 128k 音质）：
+///   - `5`：无版权 / 已下架（`"unavailable"`）
+///   - `0`：完全免费（免费播放 + 免费下载 → `"free"`）
+///   - `8`（`0b1000`）：标准音质免费完整在线播放，仅下载或高音质需 VIP，
+///     且 `trans_param.musicpack_advance == 0`（实测匿名可播完整 MP3 → `"free"`）
+///   - `10`（`0b1010`，含第 1 位 `0x2` 在线播限制）：需 VIP 或单独付费购买：
+///     - `pay_type == 2` 或 `pkg_price == 0 && price > 0 && musicpack_advance != 1`：
+///       数字专辑 / 单曲单独付费（不包含在 VIP 音乐包内 → `"paid"`）
+///     - 其余（常见 `pay_type == 3, pkg_price == 1, musicpack_advance == 1`）：`"vip"`
+/// - ⚠️ 绝不使用 `trans_param.pay_block_tpl` 判断 VIP：酷狗对 `privilege == 0` 的完全免费
+///   歌曲也会固定下发 `pay_block_tpl: 1`；同样绝不回退读取 `pay_type_320`。
+fn parse_fee_type(v: &Value, track_hash: &str) -> Option<String> {
+    let privilege = pick_i64(v, &["privilege", "Privilege"])
+        .or_else(|| relate_goods_standard_privilege(v, track_hash));
+    let pay_type = pick_i64(v, &["pay_type", "PayType"]);
+    let pkg_price = pick_i64(v, &["pkg_price", "PkgPrice"]);
+    let price = pick_i64(v, &["price", "Price"]);
+    let musicpack_advance = v
+        .get("trans_param")
+        .and_then(|tp| pick_i64(tp, &["musicpack_advance"]));
+
+    if privilege == Some(5) {
+        return Some("unavailable".to_string());
+    }
+    if privilege == Some(0) {
+        return Some("free".to_string());
+    }
+    if privilege == Some(8) && musicpack_advance != Some(1) {
+        return Some("free".to_string());
+    }
+    if let Some(p) = privilege {
+        // 第 1 位（0x2）代表在线播放受限（如 10 = 8 | 2）；不含 5（已在上方处理）
+        if p > 0 && (p & 2) != 0 {
+            let is_standalone_paid = pay_type == Some(2)
+                || (pkg_price == Some(0)
+                    && price.unwrap_or(0) > 0
+                    && musicpack_advance != Some(1));
+            return Some(if is_standalone_paid { "paid" } else { "vip" }.to_string());
+        }
+        // 其他明确的未受限权限码（如 8 且带 musicpack_advance == 1）
+        if musicpack_advance == Some(1) {
+            return Some("vip".to_string());
+        }
+        return None;
+    }
+
+    // 接口未返回 privilege 时的保守回退（绝不依据 pay_block_tpl 猜测）
+    if musicpack_advance == Some(1) {
+        return Some("vip".to_string());
+    }
+    if pay_type == Some(2) && pkg_price == Some(0) {
+        return Some("paid".to_string());
+    }
+    if pay_type == Some(0) && musicpack_advance == Some(0) {
+        return Some("free".to_string());
+    }
+    None
 }
 
 /// 解析云歌单条目
@@ -1187,6 +1273,7 @@ mod tests {
             duration: 0,
             cover_url: None,
             external_url: None,
+            fee_type: None,
             added_at: None,
             synced_at: 0,
         };
@@ -1222,6 +1309,7 @@ mod tests {
             duration: 0,
             cover_url: None,
             external_url: None,
+            fee_type: None,
             added_at: None,
             synced_at: 0,
         };
@@ -1256,6 +1344,7 @@ mod tests {
             duration: dur,
             cover_url: None,
             external_url: None,
+            fee_type: None,
             added_at: None,
             synced_at: 0,
         };
@@ -1291,6 +1380,7 @@ mod tests {
             duration: 269,
             cover_url: cover.map(String::from),
             external_url: None,
+            fee_type: None,
             added_at: None,
             synced_at: 0,
         };
@@ -1368,6 +1458,127 @@ mod tests {
         assert_eq!(find_array(&v).unwrap().len(), 1);
         let v2 = json!({"info": [1, 2, 3]});
         assert_eq!(find_array(&v2).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn parse_fee_type_distinguishes_free_vip_paid_and_unavailable() {
+        // 1) 完全免费曲目：酷狗仍会下发 trans_param.pay_block_tpl=1，不能误判为 VIP
+        assert_eq!(
+            map_track(
+                &json!({
+                    "hash": "a",
+                    "SongName": "水中花",
+                    "Privilege": 0,
+                    "PayType": 0,
+                    "Price": 0,
+                    "PkgPrice": 0,
+                    "trans_param": {"pay_block_tpl": 1, "musicpack_advance": 0}
+                }),
+                "kugou"
+            )
+            .unwrap()
+            .fee_type
+            .as_deref(),
+            Some("free")
+        );
+        // 2) privilege=8：标准音质免费完整播（仅下载/高音质需 VIP），不能误标 VIP 或付费
+        assert_eq!(
+            map_track(
+                &json!({
+                    "hash": "b",
+                    "SongName": "白日梦醒",
+                    "Privilege": 8,
+                    "HQPrivilege": 10,
+                    "PayType": 3,
+                    "FailProcess": 4,
+                    "Price": 200,
+                    "PkgPrice": 1,
+                    "trans_param": {"pay_block_tpl": 1, "musicpack_advance": 0}
+                }),
+                "kugou"
+            )
+            .unwrap()
+            .fee_type
+            .as_deref(),
+            Some("free")
+        );
+        // 3) 标准 VIP 曲目（含音乐包 pkg_price=1、musicpack_advance=1）：应标为 vip 而非 paid
+        assert_eq!(
+            map_track(
+                &json!({
+                    "hash": "c",
+                    "SongName": "晴天",
+                    "Privilege": 10,
+                    "PayType": 3,
+                    "FailProcess": 4,
+                    "Price": 200,
+                    "PkgPrice": 1,
+                    "trans_param": {"pay_block_tpl": 1, "musicpack_advance": 1}
+                }),
+                "kugou"
+            )
+            .unwrap()
+            .fee_type
+            .as_deref(),
+            Some("vip")
+        );
+        // 4) 数字专辑 / 单独付费单曲（pay_type=2、pkg_price=0、price>0、musicpack_advance=0）
+        assert_eq!(
+            map_track(
+                &json!({
+                    "hash": "d",
+                    "SongName": "光点",
+                    "Privilege": 10,
+                    "PayType": 2,
+                    "FailProcess": 4,
+                    "Price": 300,
+                    "PkgPrice": 0,
+                    "trans_param": {"pay_block_tpl": 1, "musicpack_advance": 0}
+                }),
+                "kugou"
+            )
+            .unwrap()
+            .fee_type
+            .as_deref(),
+            Some("paid")
+        );
+        // 5) 无版权 / 下架
+        assert_eq!(
+            map_track(&json!({"hash": "e", "SongName": "好想爱这个世界啊", "Privilege": 5}), "kugou")
+                .unwrap()
+                .fee_type
+                .as_deref(),
+            Some("unavailable")
+        );
+        // 6) 云歌单 relate_goods 中按主 hash 匹配标准音质，不被 320k 的 privilege=10 污染
+        assert_eq!(
+            map_track(
+                &json!({
+                    "hash": "stdhash",
+                    "songname": "云歌单免费曲",
+                    "relate_goods": [
+                        {"hash": "stdhash", "level": 2, "privilege": 8},
+                        {"hash": "hqhash", "level": 4, "privilege": 10}
+                    ],
+                    "trans_param": {"pay_block_tpl": 1, "musicpack_advance": 0}
+                }),
+                "kugou"
+            )
+            .unwrap()
+            .fee_type
+            .as_deref(),
+            Some("free")
+        );
+        // 7) 仅有 pay_block_tpl=1 而无真实权限字段时返回 None，绝不猜测成 VIP
+        assert_eq!(
+            map_track(
+                &json!({"hash": "f", "songname": "未知权益", "trans_param": {"pay_block_tpl": 1}}),
+                "kugou"
+            )
+            .unwrap()
+            .fee_type,
+            None
+        );
     }
 }
 

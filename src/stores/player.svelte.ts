@@ -1,3 +1,5 @@
+import { convertFileSrc } from '@tauri-apps/api/core';
+import { mediaApi } from '../services/media';
 import type { PlayerState } from '../types/music';
 
 const initialState: PlayerState = {
@@ -19,24 +21,67 @@ const initialState: PlayerState = {
 class PlayerStore {
   state = $state<PlayerState>({ ...initialState });
   connected = $state(false);
+  /** 当前播放歌曲的共享封面 URL（多组件复用，避免 PlayerBar / SideQueue / LyricsPanel 重复拉取） */
+  currentCover = $state<string | null>(null);
+
+  private coverFor: number | null | undefined = undefined;
+  private coverSeq = 0;
+  private pendingCoverSong: number | null | undefined = undefined;
+
+  constructor() {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden || this.pendingCoverSong === undefined) return;
+        const id = this.pendingCoverSong;
+        this.pendingCoverSong = undefined;
+        void this.syncCover(id);
+      });
+    }
+  }
 
   update(next: PlayerState) {
     /*
-     * 后端每 250ms 推一次完整状态。以前这里无条件整体替换对象，
-     * 即使字段完全没变也会让所有读 state 的组件重新计算一遍。
-     * 先做一次浅比较：真的变了才替换（播放中 positionMs 一直在变，
-     * 所以这条路径不影响进度条；暂停/空闲时则完全不再触发更新）。
+     * 后端每 250ms 推一次完整状态。
+     * 以前是整体替换 `this.state = next`，导致播放中 positionMs 每次变化都会触发
+     * 所有读取 currentSongId / playing / queueLen / volume 的组件重算。
+     * 改为逐字段就地赋值：Svelte 5 细粒度响应式只会通知真正读取了变更字段的订阅者
+     * （例如进度条），列表/队列/封面/控制栏不再 4Hz 跟着重算。
      */
-    const cur = this.state;
-    let changed = false;
-    for (const key of Object.keys(next) as (keyof PlayerState)[]) {
-      if (cur[key] !== next[key]) {
-        changed = true;
-        break;
+    const cur = this.state as unknown as Record<string, unknown>;
+    const src = next as unknown as Record<string, unknown>;
+    for (const key of Object.keys(next)) {
+      if (cur[key] !== src[key]) {
+        cur[key] = src[key];
       }
     }
-    if (changed) this.state = next;
     this.connected = true;
+    void this.syncCover(next.currentSongId ?? null);
+  }
+
+  private async syncCover(songId: number | null) {
+    if (songId === this.coverFor && this.pendingCoverSong === undefined) return;
+    // 窗口隐藏时不拉封面：后台连播时避免无意义的磁盘读取与图片解码
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.pendingCoverSong = songId;
+      return;
+    }
+    this.pendingCoverSong = undefined;
+    this.coverFor = songId;
+    const seq = ++this.coverSeq;
+    if (songId === null) {
+      this.currentCover = null;
+      return;
+    }
+    try {
+      const p = await mediaApi.getCurrentCover();
+      if (seq === this.coverSeq) {
+        this.currentCover = p ? convertFileSrc(p) : null;
+      }
+    } catch {
+      if (seq === this.coverSeq) {
+        this.currentCover = null;
+      }
+    }
   }
 }
 

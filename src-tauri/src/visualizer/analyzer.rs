@@ -25,9 +25,17 @@ pub const FFT_SIZE: usize = 2048;
 const TAP_SIZE: usize = 8192;
 /// 分析帧间隔：约 30 FPS。前端绘制帧率可以更高，但数据源保持这个频率。
 const FRAME_MS: u64 = 33;
+/// 空闲/暂停/隐藏时的轮询间隔：减少后台唤醒次数
+const IDLE_POLL_MS: u64 = 120;
 /// 上升 / 下降时间常数（秒）
 const ATTACK_SECS: f32 = 0.015;
 const RELEASE_SECS: f32 = 0.22;
+
+/// 量化到 3 位小数：序列化 JSON 体积缩小约 3 倍，显著减轻 WebView2 V8 字符串 GC 压力
+#[inline]
+fn quantize3(v: f32) -> f32 {
+    (sanitize(v) * 1000.0).round() * 0.001
+}
 
 /// 音频回调 → 分析线程的无锁采样环。
 pub struct PcmTap {
@@ -68,6 +76,11 @@ impl PcmTap {
 
     fn channels(&self) -> usize {
         self.channels.load(Ordering::Relaxed) as usize
+    }
+
+    /// 当前累计写入样本位置：用于检测播放是否已暂停/停止（位置不变时停发频谱帧）
+    fn write_pos(&self) -> usize {
+        self.write.load(Ordering::Relaxed)
     }
 
     /// 读取最近 `out.len()` 帧并混成单声道。
@@ -138,31 +151,57 @@ pub fn spawn(app: AppHandle) {
         let mut sequence = 0u64;
         let mut last_at = Instant::now();
         let mut last_sr = 0u32;
+        let mut last_write_pos = 0usize;
+        let mut idle_ticks = 0u32;
         // 自适应参考峰值：缓慢衰减，保证安静段落也能看到细节
         let mut ref_peak = 1e-6f32;
+        // 复用帧结构体与 Vec，避免 30 FPS 循环里每帧反复分配堆内存
+        let mut frame = SpectrumFrame {
+            sequence: 0,
+            timestamp_ms: 0,
+            sample_rate: 48_000,
+            band_levels: vec![0.0f32; BAND_COUNT],
+            low_energy: 0.0,
+            mid_energy: 0.0,
+            high_energy: 0.0,
+            overall_rms: 0.0,
+            beat_pulse: 0.0,
+        };
 
         loop {
-            std::thread::sleep(Duration::from_millis(FRAME_MS));
-            if !is_enabled() {
-                // 关闭时彻底停工，并把平滑状态复位，避免再次打开时残留
+            if !is_enabled() || !crate::system::lifecycle::main_window_visible() {
+                // 关闭或主窗口隐藏时彻底停工、低频休眠，并把平滑状态复位
                 smoother.reset();
                 rhythm.reset();
                 ref_peak = 1e-6;
-                continue;
-            }
-            // 主窗口不可见时不做 FFT、不发帧：长时间最小化到托盘时，
-            // 旧实现仍以 30 FPS 计算并 emit 事件，纯属后台空转。
-            if !crate::system::lifecycle::main_window_visible() {
-                smoother.reset();
-                rhythm.reset();
+                idle_ticks = 0;
+                std::thread::sleep(Duration::from_millis(IDLE_POLL_MS));
                 continue;
             }
             let tap = tap();
             let sr = tap.sample_rate();
             let ch = tap.channels();
+            let wpos = tap.write_pos();
             if sr == 0 || ch == 0 {
+                std::thread::sleep(Duration::from_millis(IDLE_POLL_MS));
                 continue;
             }
+            // 音频暂停或停止时采样环不再推进：短暂休眠并停止发帧（前端自然衰减至零后停掉 rAF）
+            if wpos == last_write_pos {
+                idle_ticks = idle_ticks.saturating_add(1);
+                if idle_ticks >= 3 {
+                    smoother.reset();
+                    rhythm.reset();
+                    std::thread::sleep(Duration::from_millis(IDLE_POLL_MS));
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(FRAME_MS));
+                continue;
+            }
+            last_write_pos = wpos;
+            idle_ticks = 0;
+
+            std::thread::sleep(Duration::from_millis(FRAME_MS));
             // 采样率变化（切歌 / 换设备）：频段映射必须重建，否则越界
             if sr != last_sr {
                 mapper = BandMapper::new(sr as f32, FFT_SIZE, BAND_COUNT);
@@ -200,19 +239,19 @@ pub fn spawn(app: AppHandle) {
             let pulse = rhythm.update(mag, dt);
 
             sequence += 1;
-            let frame = SpectrumFrame {
-                sequence,
-                timestamp_ms: now_ms(),
-                sample_rate: sr,
-                band_levels: smoothed.iter().map(|v| sanitize(*v)).collect(),
-                low_energy: sanitize(lo * scale),
-                mid_energy: sanitize(mid * scale),
-                high_energy: sanitize(hi * scale),
-                overall_rms: sanitize(rms * 3.0),
-                beat_pulse: sanitize(pulse),
-            };
-            // 只发分析结果，绝不发原始 PCM
-            let _ = app.emit("spectrum-frame", &frame);
+            frame.sequence = sequence;
+            frame.timestamp_ms = now_ms();
+            frame.sample_rate = sr;
+            for (dst, src) in frame.band_levels.iter_mut().zip(smoothed.iter()) {
+                *dst = quantize3(*src);
+            }
+            frame.low_energy = quantize3(lo * scale);
+            frame.mid_energy = quantize3(mid * scale);
+            frame.high_energy = quantize3(hi * scale);
+            frame.overall_rms = quantize3(rms * 3.0);
+            frame.beat_pulse = quantize3(pulse);
+            // 只定向发给主窗口，绝不广播给隐藏的迷你播放器窗口
+            let _ = app.emit_to(crate::system::lifecycle::MAIN, "spectrum-frame", &frame);
         }
     });
 }

@@ -18,6 +18,11 @@
   let loadingCloud = $state(false);
   let localError = $state<string | null>(null);
   let cloudError = $state<string | null>(null);
+  let localSearchSeq = 0;
+  let cloudSearchSeq = 0;
+
+  // 派生数组缓存：避免模板更新时反复重建整份云端列表
+  const cloudSongs = $derived(cloudTracks.map(toCloudSong));
 
   function toCloudSong(t: RemoteTrack, index: number): Song {
     return {
@@ -31,6 +36,7 @@
       sourceType: 'remote',
       providerId: t.providerId,
       remoteId: t.remoteId,
+      feeType: t.feeType ?? null,
       localPath: null,
       fileMtime: null,
       fileSize: null,
@@ -43,39 +49,50 @@
   }
 
   async function searchLocal(keyword: string) {
+    const seq = ++localSearchSeq;
     loadingLocal = true;
     localError = null;
     try {
       const page = await libraryApi.querySongs(keyword, 100, 0);
+      if (seq !== localSearchSeq) return;
       localSongs = page.songs;
       localTotal = page.total;
     } catch (e) {
+      if (seq !== localSearchSeq) return;
       localError = messageOf(e);
       localSongs = [];
     } finally {
-      loadingLocal = false;
+      if (seq === localSearchSeq) loadingLocal = false;
     }
   }
 
   async function searchCloud(keyword: string) {
+    const seq = ++cloudSearchSeq;
     loadingCloud = true;
     cloudError = null;
     try {
-      cloudTracks = await providerApi.searchSongs(keyword, 40);
+      const res = await providerApi.searchSongs(keyword, 40);
+      if (seq !== cloudSearchSeq) return;
+      cloudTracks = res;
     } catch (e) {
+      if (seq !== cloudSearchSeq) return;
       cloudError = messageOf(e);
       cloudTracks = [];
     } finally {
-      loadingCloud = false;
+      if (seq === cloudSearchSeq) loadingCloud = false;
     }
   }
 
   $effect(() => {
     const keyword = query.trim();
     if (!keyword) {
+      localSearchSeq += 1;
+      cloudSearchSeq += 1;
       localSongs = [];
       cloudTracks = [];
       localTotal = 0;
+      loadingLocal = false;
+      loadingCloud = false;
       return;
     }
     void searchLocal(keyword);
@@ -156,12 +173,19 @@
 </script>
 
 <div class="page">
-  <div class="page-info">
-    {#if query.trim()}
-      “{query.trim()}” · 本地 {localTotal} 首 · 酷狗 {cloudTracks.length} 首
-    {:else}
-      在顶部搜索框输入歌曲、歌手或专辑
-    {/if}
+  <div class="search-hero">
+    <div class="search-emblem"><Search size={20} /></div>
+    <div class="search-copy">
+      {#if query.trim()}
+        <span class="search-kicker">SEARCH RESULTS</span>
+        <h2 class="search-title">“{query.trim()}”</h2>
+        <p class="page-desc t-num">本地 {localTotal} 首 · 酷狗 {cloudTracks.length} 首</p>
+      {:else}
+        <span class="search-kicker">UNIFIED SEARCH</span>
+        <h2 class="search-title">全局音乐搜索</h2>
+        <p class="page-desc">在顶部搜索框输入歌名、歌手或专辑，同时检索本地库与酷狗曲库</p>
+      {/if}
+    </div>
   </div>
 
   {#if !query.trim()}
@@ -213,7 +237,7 @@
         <div class="error-banner"><span>{cloudError}</span></div>
       {/if}
       <SongList
-        songs={cloudTracks.map(toCloudSong)}
+        songs={cloudSongs}
         loading={loadingCloud}
         emptyText={loadingCloud ? '搜索中…' : '酷狗曲库没有匹配结果'}
         maxHeight="min(46vh, 420px)"
@@ -229,3 +253,47 @@
     </section>
   {/if}
 </div>
+
+<style>
+  .search-hero {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 18px 22px;
+    border-radius: var(--r-xl);
+    border: 1px solid var(--border-soft);
+    background:
+      radial-gradient(90% 160% at 0% 0%, var(--accent-soft-2) 0%, transparent 62%),
+      linear-gradient(180deg, var(--panel-2) 0%, var(--panel) 100%);
+    box-shadow: var(--rim), var(--card-shadow);
+  }
+  .search-emblem {
+    width: 48px;
+    height: 48px;
+    border-radius: var(--r-lg);
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+    color: #ffffff;
+    box-shadow: 0 10px 24px -10px var(--accent-glow);
+    flex-shrink: 0;
+  }
+  .search-copy {
+    min-width: 0;
+  }
+  .search-kicker {
+    font-size: 10px;
+    font-weight: 750;
+    letter-spacing: 0.14em;
+    color: var(--accent);
+  }
+  .search-title {
+    margin: 2px 0 0;
+    font-size: 20px;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+</style>

@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
-    Heart, Play, Shuffle, RefreshCw, Loader2, Cloud, ListMusic, Search, X, Info,
-    ChevronRight, ListPlus,
+    Heart, HeartOff, Play, Shuffle, RefreshCw, Loader2, Cloud, ListMusic, Search, X, Info,
+    ChevronRight, ListPlus, ListChecks, CheckCheck,
   } from '@lucide/svelte';
   import SongList from '../components/music/SongList.svelte';
   import PlaylistPicker from '../components/music/PlaylistPicker.svelte';
@@ -34,12 +34,19 @@
   let notice = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let pickerSongs = $state<Song[] | null>(null);
 
+  // ---- 本地收藏多选 ----
+  let localSelectMode = $state(false);
+  let localSelectedIds = $state<Set<number>>(new Set());
+
   // ---- 云平台状态 ----
   let status = $state<AuthorizationStatus>('disconnected');
   let lastSyncAt = $state<number | null>(null);
   let syncing = $state(false);
 
-  /// 云端歌单分组：每个歌单独立维护加载状态，歌曲按歌单归属展示
+  type CloudFeeFilter = 'all' | 'free' | 'vip' | 'paid';
+  let cloudFeeFilter = $state<CloudFeeFilter>('all');
+
+  /// 云端歌单分组：每个歌单独立维护加载与多选状态，歌曲按歌单归属展示
   interface CloudGroup {
     remoteId: string;
     name: string;
@@ -48,9 +55,13 @@
     loading: boolean;
     loaded: boolean;
     tracks: Song[];
+    selectMode: boolean;
+    selectedIds: Set<number>;
   }
   let groups = $state<CloudGroup[]>([]);
   let favOpen = $state(true);
+  let favSelectMode = $state(false);
+  let favSelectedIds = $state<Set<number>>(new Set());
 
   /// 正在取消的歌曲，防止快速重复点击
   const removing = new Set<number>();
@@ -64,6 +75,23 @@
       `${s.title} ${s.artist} ${s.album}`.toLowerCase().includes(q),
     );
   });
+
+  const selectedLocalSongs = $derived(
+    filteredLocal.filter((s) => localSelectedIds.has(s.id)),
+  );
+
+  function filterCloud(list: Song[]): Song[] {
+    if (cloudFeeFilter === 'all') return list;
+    return list.filter((s) => s.feeType === cloudFeeFilter);
+  }
+
+  const filteredCloudFav = $derived(filterCloud(cloudSongs));
+  const selectedCloudFavSongs = $derived(
+    filteredCloudFav.filter((s) => favSelectedIds.has(s.id)),
+  );
+  const needsFeeResync = $derived(
+    status === 'connected' && cloudSongs.length > 0 && cloudSongs.every((s) => !s.feeType),
+  );
 
   function notify(kind: 'ok' | 'err', text: string) {
     notice = { kind, text };
@@ -127,6 +155,8 @@
       loading: false,
       loaded: false,
       tracks: [],
+      selectMode: false,
+      selectedIds: new Set(),
     };
   }
 
@@ -164,6 +194,7 @@
       sourceType: 'remote',
       providerId: t.providerId,
       remoteId: t.remoteId,
+      feeType: t.feeType ?? null,
       localPath: null,
       fileMtime: null,
       fileSize: null,
@@ -257,6 +288,155 @@
     pickerSongs = filteredLocal;
   }
 
+  function toggleLocalSelectMode() {
+    localSelectMode = !localSelectMode;
+    localSelectedIds = new Set();
+  }
+
+  function toggleLocalSong(song: Song) {
+    const next = new Set(localSelectedIds);
+    if (next.has(song.id)) next.delete(song.id);
+    else next.add(song.id);
+    localSelectedIds = next;
+  }
+
+  function selectAllLocal() {
+    if (selectedLocalSongs.length === filteredLocal.length && filteredLocal.length > 0) {
+      localSelectedIds = new Set();
+    } else {
+      localSelectedIds = new Set(filteredLocal.map((s) => s.id));
+    }
+  }
+
+  function invertLocal() {
+    const next = new Set<number>();
+    for (const s of filteredLocal) {
+      if (!localSelectedIds.has(s.id)) next.add(s.id);
+    }
+    localSelectedIds = next;
+  }
+
+  async function playSelectedLocal() {
+    const list = selectedLocalSongs;
+    if (list.length === 0) return;
+    try {
+      await playerApi.playLocalIds(list.map((s) => s.id));
+      notify('ok', `已开始播放选中的 ${list.length} 首歌曲`);
+    } catch (e) {
+      notify('err', `播放失败：${String(e)}`);
+    }
+  }
+
+  async function queueSelectedLocal() {
+    const list = selectedLocalSongs;
+    if (list.length === 0) return;
+    try {
+      await playerApi.queueAddLocal(list.map((s) => s.id));
+      notify('ok', `已将选中的 ${list.length} 首加入播放队列`);
+    } catch (e) {
+      notify('err', `加入队列失败：${String(e)}`);
+    }
+  }
+
+  function pickSelectedLocal() {
+    const list = selectedLocalSongs;
+    if (list.length === 0) return;
+    pickerSongs = list;
+  }
+
+  async function unfavoriteSelectedLocal() {
+    const list = selectedLocalSongs;
+    if (list.length === 0) return;
+    let removed = 0;
+    try {
+      for (const s of list) {
+        removed += await manageApi.removeFavorite(s.id);
+      }
+      localSelectedIds = new Set();
+      await loadLocal();
+      if (localSongs.length === 0) localSelectMode = false;
+      notify('ok', `已取消收藏 ${removed} 首歌曲`);
+    } catch (e) {
+      notify('err', `批量取消收藏失败：${String(e)}`);
+    }
+  }
+
+  // ---- 云平台「我喜欢」& 云歌单多选 ----
+
+  function toggleFavSelectMode() {
+    favSelectMode = !favSelectMode;
+    favSelectedIds = new Set();
+    if (favSelectMode) favOpen = true;
+  }
+
+  function toggleFavSong(song: Song) {
+    const next = new Set(favSelectedIds);
+    if (next.has(song.id)) next.delete(song.id);
+    else next.add(song.id);
+    favSelectedIds = next;
+  }
+
+  function selectAllFav() {
+    if (selectedCloudFavSongs.length === filteredCloudFav.length && filteredCloudFav.length > 0) {
+      favSelectedIds = new Set();
+    } else {
+      favSelectedIds = new Set(filteredCloudFav.map((s) => s.id));
+    }
+  }
+
+  function invertFav() {
+    const next = new Set<number>();
+    for (const s of filteredCloudFav) {
+      if (!favSelectedIds.has(s.id)) next.add(s.id);
+    }
+    favSelectedIds = next;
+  }
+
+  function visibleGroupTracks(g: CloudGroup): Song[] {
+    return filterCloud(g.tracks);
+  }
+
+  function selectedGroupTracks(g: CloudGroup): Song[] {
+    return visibleGroupTracks(g).filter((s) => g.selectedIds.has(s.id));
+  }
+
+  async function toggleGroupSelectMode(g: CloudGroup) {
+    if (g.selectMode) {
+      g.selectMode = false;
+      g.selectedIds = new Set();
+      return;
+    }
+    g.selectMode = true;
+    g.selectedIds = new Set();
+    g.open = true;
+    if (!g.loaded) await loadGroup(g);
+  }
+
+  function toggleGroupSong(g: CloudGroup, song: Song) {
+    const next = new Set(g.selectedIds);
+    if (next.has(song.id)) next.delete(song.id);
+    else next.add(song.id);
+    g.selectedIds = next;
+  }
+
+  function selectAllGroup(g: CloudGroup) {
+    const visible = visibleGroupTracks(g);
+    const sel = selectedGroupTracks(g);
+    if (visible.length > 0 && sel.length === visible.length) {
+      g.selectedIds = new Set();
+    } else {
+      g.selectedIds = new Set(visible.map((s) => s.id));
+    }
+  }
+
+  function invertGroup(g: CloudGroup) {
+    const next = new Set<number>();
+    for (const s of visibleGroupTracks(g)) {
+      if (!g.selectedIds.has(s.id)) next.add(s.id);
+    }
+    g.selectedIds = next;
+  }
+
   // ---- 云平台操作 ----
 
   async function syncCloud() {
@@ -279,11 +459,17 @@
   async function ensureTracks(g: CloudGroup): Promise<Song[] | null> {
     if (!g.loaded) await loadGroup(g);
     if (!g.loaded) return null;
-    if (g.tracks.length === 0) {
-      notify('err', `歌单「${g.name}」没有可用的歌曲`);
+    const list = filterCloud(g.tracks);
+    if (list.length === 0) {
+      notify(
+        'err',
+        cloudFeeFilter === 'all'
+          ? `歌单「${g.name}」没有可用的歌曲`
+          : `当前筛选条件下，歌单「${g.name}」没有匹配歌曲`,
+      );
       return null;
     }
-    return g.tracks;
+    return list;
   }
 
   async function playCloudGroup(g: CloudGroup) {
@@ -361,20 +547,24 @@
   });
 </script>
 
-<div class="favorites-page">
-  <div class="toolbar">
-    <div class="heading">
-      <Heart size={18} />
-      <span>我的收藏</span>
+<div class="page favorites-page">
+  <div class="fav-hero">
+    <div class="fav-emblem"><Heart size={24} fill="currentColor" /></div>
+    <div class="fav-copy">
+      <span class="fav-kicker">COLLECTION</span>
+      <h2 class="fav-title">我的收藏</h2>
+      <p class="fav-sub t-num">
+        本地收藏 {localSongs.length} 首 · 云端收藏 {status === 'connected' ? cloudSongs.length : 0} 首
+      </p>
     </div>
-    <div class="tabs" role="tablist">
+    <div class="seg-tabs" role="tablist">
       <button
         class:active={tab === 'local'}
         role="tab"
         aria-selected={tab === 'local'}
         onclick={() => (tab = 'local')}
       >
-        本地收藏 <span class="n">{localSongs.length}</span>
+        本地收藏 <span class="n t-num">{localSongs.length}</span>
       </button>
       <button
         class:active={tab === 'cloud'}
@@ -382,7 +572,7 @@
         aria-selected={tab === 'cloud'}
         onclick={() => (tab = 'cloud')}
       >
-        云平台收藏 <span class="n">{status === 'connected' ? cloudSongs.length : 0}</span>
+        云平台收藏 <span class="n t-num">{status === 'connected' ? cloudSongs.length : 0}</span>
       </button>
     </div>
   </div>
@@ -406,18 +596,55 @@
       <button class="btn" onclick={addLocalToPlaylist} disabled={filteredLocal.length === 0}>
         <ListMusic size={14} /> 添加到歌单
       </button>
-      <div class="search">
+      <button
+        class="btn"
+        class:active-toggle={localSelectMode}
+        onclick={toggleLocalSelectMode}
+        disabled={filteredLocal.length === 0}
+      >
+        <ListChecks size={14} /> {localSelectMode ? '退出多选' : '批量选择'}
+      </button>
+      <div class="search search-box-field">
         <Search size={14} />
         <input type="text" placeholder="搜索收藏歌曲" bind:value={query} />
         {#if query}
-          <button class="icon-btn" onclick={() => (query = '')} title="清除"><X size={13} /></button>
+          <button class="icon-btn tiny" onclick={() => (query = '')} title="清除" aria-label="清除搜索"><X size={13} /></button>
         {/if}
       </div>
     </div>
 
+    {#if localSelectMode}
+      <div class="batch-bar">
+        <span class="batch-count t-num">已选 <strong>{selectedLocalSongs.length}</strong> / {filteredLocal.length} 首</span>
+        <button class="btn compact" onclick={selectAllLocal}>
+          <CheckCheck size={13} /> {selectedLocalSongs.length === filteredLocal.length && filteredLocal.length > 0 ? '取消全选' : '全选'}
+        </button>
+        <button class="btn compact" onclick={invertLocal}>反选</button>
+        {#if selectedLocalSongs.length > 0}
+          <button class="btn compact" onclick={() => (localSelectedIds = new Set())}>清空</button>
+        {/if}
+        <span class="batch-sep"></span>
+        <button class="btn primary compact" onclick={playSelectedLocal} disabled={selectedLocalSongs.length === 0}>
+          <Play size={13} fill="currentColor" /> 播放选中
+        </button>
+        <button class="btn compact" onclick={queueSelectedLocal} disabled={selectedLocalSongs.length === 0}>
+          <ListPlus size={13} /> 加入队列
+        </button>
+        <button class="btn compact" onclick={pickSelectedLocal} disabled={selectedLocalSongs.length === 0}>
+          <ListMusic size={13} /> 加入歌单
+        </button>
+        <button class="btn danger compact" onclick={unfavoriteSelectedLocal} disabled={selectedLocalSongs.length === 0}>
+          <HeartOff size={13} /> 取消收藏
+        </button>
+      </div>
+    {/if}
+
     <SongList
       songs={filteredLocal}
       loading={loadingLocal}
+      selectable={localSelectMode}
+      selected={localSelectedIds}
+      onselect={toggleLocalSong}
       emptyText={query ? '没有匹配的收藏歌曲' : '还没有收藏的本地歌曲'}
       emptyDesc={query ? '' : '在歌曲列表右键「添加到收藏」即可加入这里'}
       onplay={(song) => playerApi.playSong(song.id).catch((e) => notify('err', String(e)))}
@@ -456,6 +683,18 @@
       {:else if loadingCloud && groups.length === 0 && cloudSongs.length === 0}
         <div class="loading"><Loader2 size={14} class="rm-spin" /> 读取云端数据…</div>
       {:else}
+        <div class="cloud-filter-bar">
+          <div class="fee-tabs" role="tablist" aria-label="按曲目权益筛选">
+            <button class:active={cloudFeeFilter === 'all'} onclick={() => (cloudFeeFilter = 'all')}>全部</button>
+            <button class:active={cloudFeeFilter === 'free'} onclick={() => (cloudFeeFilter = 'free')}>免费</button>
+            <button class:active={cloudFeeFilter === 'vip'} onclick={() => (cloudFeeFilter = 'vip')}>VIP</button>
+            <button class:active={cloudFeeFilter === 'paid'} onclick={() => (cloudFeeFilter = 'paid')}>付费</button>
+          </div>
+          {#if needsFeeResync}
+            <span class="muted">提示：点击上方「同步收藏」即可更新已有曲目的 VIP / 免费标识</span>
+          {/if}
+        </div>
+
         <!-- 我喜欢：云端收藏歌曲，和云歌单并列，不合并 -->
         <div class="group">
           <div class="group-head">
@@ -468,23 +707,59 @@
               <Heart size={15} />
               <span class="group-name">我喜欢</span>
             </button>
-            <button class="mini" onclick={() => playGroup(cloudSongs, '我喜欢')} disabled={cloudSongs.length === 0}>
+            <button class="mini" onclick={() => playGroup(filteredCloudFav, '我喜欢')} disabled={filteredCloudFav.length === 0}>
               <Play size={12} fill="currentColor" /> 播放
             </button>
-            <button class="mini" onclick={() => queueGroup(cloudSongs, '我喜欢')} disabled={cloudSongs.length === 0}>
+            <button class="mini" onclick={() => queueGroup(filteredCloudFav, '我喜欢')} disabled={filteredCloudFav.length === 0}>
               <ListPlus size={12} /> 入队
             </button>
-            <button class="mini" onclick={() => pickGroup(cloudSongs, '我喜欢')} disabled={cloudSongs.length === 0}>
+            <button class="mini" onclick={() => pickGroup(filteredCloudFav, '我喜欢')} disabled={filteredCloudFav.length === 0}>
               <ListMusic size={12} /> 存到歌单
             </button>
-            <span class="group-count">{cloudSongs.length} 首</span>
+            <button
+              class="mini"
+              class:active={favSelectMode}
+              onclick={toggleFavSelectMode}
+              disabled={cloudSongs.length === 0}
+              title="勾选多首歌曲后播放或加入歌单"
+            >
+              <ListChecks size={12} /> {favSelectMode ? '完成' : '多选'}
+            </button>
+            <span class="group-count">
+              {#if cloudFeeFilter !== 'all'}{filteredCloudFav.length} / {/if}{cloudSongs.length} 首
+            </span>
           </div>
           {#if favOpen}
+            {#if favSelectMode && filteredCloudFav.length > 0}
+              <div class="batch-bar compact-bar">
+                <span class="batch-count t-num">已选 <strong>{selectedCloudFavSongs.length}</strong> / {filteredCloudFav.length} 首</span>
+                <button class="btn compact" onclick={selectAllFav}>
+                  <CheckCheck size={13} /> {selectedCloudFavSongs.length === filteredCloudFav.length ? '取消全选' : '全选'}
+                </button>
+                <button class="btn compact" onclick={invertFav}>反选</button>
+                {#if selectedCloudFavSongs.length > 0}
+                  <button class="btn compact" onclick={() => (favSelectedIds = new Set())}>清空</button>
+                {/if}
+                <span class="batch-sep"></span>
+                <button class="btn primary compact" onclick={() => playGroup(selectedCloudFavSongs, '我喜欢（已选）')} disabled={selectedCloudFavSongs.length === 0}>
+                  <Play size={13} fill="currentColor" /> 播放选中
+                </button>
+                <button class="btn compact" onclick={() => queueGroup(selectedCloudFavSongs, '我喜欢（已选）')} disabled={selectedCloudFavSongs.length === 0}>
+                  <ListPlus size={13} /> 加入队列
+                </button>
+                <button class="btn compact" onclick={() => pickGroup(selectedCloudFavSongs, '我喜欢（已选）')} disabled={selectedCloudFavSongs.length === 0}>
+                  <ListMusic size={13} /> 加入歌单
+                </button>
+              </div>
+            {/if}
             <SongList
-              songs={cloudSongs}
+              songs={filteredCloudFav}
               loading={loadingCloud}
-              emptyText="「我喜欢」还没有歌曲"
-              emptyDesc="点击上方「同步收藏」从酷狗拉取"
+              selectable={favSelectMode}
+              selected={favSelectedIds}
+              onselect={toggleFavSong}
+              emptyText={cloudFeeFilter !== 'all' && cloudSongs.length > 0 ? '当前筛选条件下没有匹配歌曲' : '「我喜欢」还没有歌曲'}
+              emptyDesc={cloudFeeFilter !== 'all' && cloudSongs.length > 0 ? '可切换筛选条件或点击「同步收藏」刷新曲目权益标识' : '点击上方「同步收藏」从酷狗拉取'}
               onplay={playCloudSong}
               onqueue={(song) => song.remoteId && playerApi.queueAddRemote([song.remoteId])}
               hideAddFavorite
@@ -494,6 +769,8 @@
 
         <!-- 云歌单：一个歌单一个分组，按各自 remote_id 取曲目 -->
         {#each groups as g (g.remoteId)}
+          {@const visibleTracks = visibleGroupTracks(g)}
+          {@const chosenTracks = selectedGroupTracks(g)}
           <div class="group">
             <div class="group-head">
               <button
@@ -529,7 +806,18 @@
               >
                 <ListMusic size={12} /> 存到歌单
               </button>
-              <span class="group-count">{g.trackCount} 首</span>
+              <button
+                class="mini"
+                class:active={g.selectMode}
+                onclick={() => toggleGroupSelectMode(g)}
+                disabled={g.loading || g.trackCount === 0}
+                title="勾选该歌单中的多首歌曲后播放或加入歌单"
+              >
+                <ListChecks size={12} /> {g.selectMode ? '完成' : '多选'}
+              </button>
+              <span class="group-count">
+                {#if g.loaded && cloudFeeFilter !== 'all'}{visibleTracks.length} / {/if}{g.trackCount} 首
+              </span>
               {#if g.loading}<Loader2 size={13} class="rm-spin" />{/if}
             </div>
             {#if g.open}
@@ -549,9 +837,34 @@
                     歌单显示 {g.trackCount} 首，本地已映射 {g.tracks.length} 首（部分曲目可能已失效，可重新同步）
                   </p>
                 {/if}
+                {#if g.selectMode && visibleTracks.length > 0}
+                  <div class="batch-bar compact-bar">
+                    <span class="batch-count t-num">已选 <strong>{chosenTracks.length}</strong> / {visibleTracks.length} 首</span>
+                    <button class="btn compact" onclick={() => selectAllGroup(g)}>
+                      <CheckCheck size={13} /> {chosenTracks.length === visibleTracks.length ? '取消全选' : '全选'}
+                    </button>
+                    <button class="btn compact" onclick={() => invertGroup(g)}>反选</button>
+                    {#if chosenTracks.length > 0}
+                      <button class="btn compact" onclick={() => (g.selectedIds = new Set())}>清空</button>
+                    {/if}
+                    <span class="batch-sep"></span>
+                    <button class="btn primary compact" onclick={() => playGroup(chosenTracks, `${g.name}（已选）`)} disabled={chosenTracks.length === 0}>
+                      <Play size={13} fill="currentColor" /> 播放选中
+                    </button>
+                    <button class="btn compact" onclick={() => queueGroup(chosenTracks, `${g.name}（已选）`)} disabled={chosenTracks.length === 0}>
+                      <ListPlus size={13} /> 加入队列
+                    </button>
+                    <button class="btn compact" onclick={() => pickGroup(chosenTracks, `${g.name}（已选）`)} disabled={chosenTracks.length === 0}>
+                      <ListMusic size={13} /> 加入歌单
+                    </button>
+                  </div>
+                {/if}
                 <SongList
-                  songs={g.tracks}
-                  emptyText="该歌单暂无歌曲"
+                  songs={visibleTracks}
+                  selectable={g.selectMode}
+                  selected={g.selectedIds}
+                  onselect={(song) => toggleGroupSong(g, song)}
+                  emptyText={cloudFeeFilter !== 'all' ? '当前筛选条件下该歌单没有匹配歌曲' : '该歌单暂无歌曲'}
                   onplay={playCloudSong}
                   onqueue={(song) => song.remoteId && playerApi.queueAddRemote([song.remoteId])}
                   hideAddFavorite
@@ -580,43 +893,318 @@
 {/if}
 
 <style>
-  .favorites-page { display: flex; flex-direction: column; gap: 12px; max-width: 1100px; margin: 0 auto; }
-  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .heading { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
-  .tabs { display: flex; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
-  .tabs button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; font-size: 12.5px; border: none; background: var(--panel); color: var(--text-muted); cursor: pointer; }
-  .tabs button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .tabs .n { font-size: 11px; opacity: 0.75; }
-  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .search { display: flex; align-items: center; gap: 6px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text-muted); }
-  .search input { border: none; background: transparent; outline: none; color: var(--text); font-size: 12px; width: 180px; }
-  .notice { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 9px; font-size: 12px; background: var(--accent-soft); color: var(--accent); }
-  .notice.err { background: #fee2e2; color: #991b1b; }
-  .notice .icon-btn { margin-left: auto; }
-  :global([data-theme='dark']) .notice.err { background: #451e1e; color: #fca5a5; }
-  .platform { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
-  .platform-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .platform-name { font-weight: 600; font-size: 13.5px; }
-  .status { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--panel-hover); color: var(--text-muted); }
-  .status.ok { background: var(--accent-soft); color: var(--accent); }
-  .muted { color: var(--text-muted); font-size: 11.5px; }
-  .tip { margin: 2px 0 0; }
-  .empty-platform { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 34px 12px; color: var(--text-muted); }
-  .empty-platform .t { margin: 6px 0 0; font-size: 13px; color: var(--text); }
-  .empty-platform .muted { margin: 0; }
-  .loading { display: flex; align-items: center; gap: 6px; padding: 18px; justify-content: center; color: var(--text-muted); font-size: 12px; }
-  .loading.small { padding: 10px; }
-  .group { display: flex; flex-direction: column; gap: 8px; }
-  .group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); font-size: 12.5px; }
-  /* 展开/收起做成真按钮：之前是 div[role=button] 里再塞三个 button，嵌套交互元素不成立 */
-  .group-toggle { display: inline-flex; align-items: center; gap: 8px; padding: 0; border: none; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-  .group-name { font-weight: 600; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .group-count { margin-left: auto; color: var(--text-muted); font-size: 11px; }
-  .group-toggle :global(.chev) { transition: transform 0.15s; color: var(--text-muted); }
-  .group-toggle :global(.chev.open) { transform: rotate(90deg); }
-  .mini { display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px; font-size: 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; }
-  .mini:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
-  .mini:disabled { opacity: 0.45; cursor: not-allowed; }
-  .group-empty { padding: 14px; border: 1px dashed var(--border); border-radius: 10px; font-size: 12px; color: var(--text-muted); }
-  .mismatch { margin: 2px 0 0; }
+  .favorites-page {
+    gap: 18px;
+  }
+  .fav-hero {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 18px 22px;
+    border-radius: var(--r-xl);
+    border: 1px solid var(--border-soft);
+    background:
+      radial-gradient(90% 160% at 0% 0%, var(--rose-soft) 0%, transparent 62%),
+      linear-gradient(180deg, var(--panel-2) 0%, var(--panel) 100%);
+    box-shadow: var(--rim), var(--card-shadow);
+    flex-wrap: wrap;
+  }
+  .fav-emblem {
+    width: 54px;
+    height: 54px;
+    border-radius: var(--r-lg);
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, #f43f5e 0%, #fb7185 100%);
+    color: #ffffff;
+    box-shadow: 0 10px 24px -10px rgba(244, 63, 94, 0.65);
+    flex-shrink: 0;
+  }
+  .fav-copy {
+    min-width: 0;
+    margin-right: auto;
+  }
+  .fav-kicker {
+    font-size: 10px;
+    font-weight: 750;
+    letter-spacing: 0.14em;
+    color: var(--rose);
+  }
+  .fav-title {
+    margin: 2px 0 0;
+    font-size: 20px;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+  }
+  .fav-sub {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .seg-tabs .n {
+    font-size: 11px;
+    opacity: 0.72;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .search {
+    width: 220px;
+  }
+  .notice {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 13px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--accent-border);
+    font-size: 12.5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .notice.err {
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--danger-text);
+  }
+  .notice .icon-btn {
+    margin-left: auto;
+  }
+  .platform {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px 18px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-lg);
+    background: var(--panel);
+    box-shadow: var(--edge-highlight), var(--card-shadow);
+  }
+  .platform-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .platform-name {
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .status {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 9px;
+    border-radius: var(--r-full);
+    background: var(--panel-hover);
+    color: var(--text-muted);
+  }
+  .status.ok {
+    background: var(--success-soft);
+    color: var(--success-text);
+  }
+  .muted {
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+  .tip {
+    margin: 2px 0 0;
+  }
+  .empty-platform {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 36px 16px;
+    border-radius: var(--r-md);
+    border: 1px dashed var(--border);
+    color: var(--text-muted);
+  }
+  .empty-platform .t {
+    margin: 4px 0 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .empty-platform .muted {
+    margin: 0;
+  }
+  .loading {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 18px;
+    justify-content: center;
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+  .loading.small {
+    padding: 12px;
+  }
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .group-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 13px;
+    border-radius: var(--r-md);
+    background: var(--bg);
+    border: 1px solid var(--border-soft);
+    font-size: 12.5px;
+    transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+  }
+  .group-head:hover {
+    border-color: var(--border);
+  }
+  .group-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .group-name {
+    font-weight: 600;
+    max-width: 360px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .group-count {
+    margin-left: auto;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .group-toggle :global(.chev) {
+    transition: transform var(--t-fast) var(--ease);
+    color: var(--text-muted);
+  }
+  .group-toggle :global(.chev.open) {
+    transform: rotate(90deg);
+  }
+  .mini {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    font-weight: 500;
+    border-radius: var(--r-xs);
+    border: 1px solid var(--border-soft);
+    background: var(--panel);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      background var(--t-fast) var(--ease);
+  }
+  .mini:hover:not(:disabled),
+  .mini.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .mini:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  .btn.active-toggle {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .cloud-filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .fee-tabs {
+    display: inline-flex;
+    gap: 3px;
+    padding: 3px;
+    border-radius: var(--r-full);
+    background: var(--bg);
+    border: 1px solid var(--border-soft);
+  }
+  .fee-tabs button {
+    padding: 4px 12px;
+    font-size: 11.5px;
+    font-weight: 500;
+    border-radius: var(--r-full);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .fee-tabs button.active {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    font-weight: 600;
+  }
+  .batch-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--accent-border);
+    background: color-mix(in srgb, var(--accent-soft) 55%, var(--panel));
+  }
+  .batch-bar.compact-bar {
+    padding: 8px 12px;
+  }
+  .batch-count {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    margin-right: 4px;
+  }
+  .batch-count strong {
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .batch-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--border);
+    margin: 0 2px;
+  }
+  .btn.compact {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .btn.danger {
+    color: var(--danger-text);
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
+  }
+  .btn.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger-soft) 80%, var(--danger));
+  }
+  .group-empty {
+    padding: 16px;
+    border: 1px dashed var(--border);
+    border-radius: var(--r-md);
+    font-size: 12px;
+    color: var(--text-muted);
+    text-align: center;
+  }
+  .mismatch {
+    margin: 2px 0 0;
+  }
 </style>

@@ -88,26 +88,28 @@
   onMount(loadPlaylists);
 </script>
 
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape') onclose(); }} />
+
 <div
   class="backdrop"
   onclick={(e) => { if (e.target === e.currentTarget) onclose(); }}
-  onkeydown={(e) => { if (e.key === 'Escape') onclose(); }}
   role="presentation"
 >
-  <div class="picker" role="dialog" aria-label="加入歌单">
+  <div class="picker" role="dialog" aria-modal="true" aria-label="加入歌单">
     <div class="head">
       <h3>加入歌单</h3>
-      <span class="count">{total} 首</span>
+      <span class="chip">{total} 首</span>
       <button class="icon-btn" onclick={onclose} title="关闭" aria-label="关闭"><X size={15} /></button>
     </div>
 
     <div class="create">
       <input
+        class="field"
         bind:value={newName}
         placeholder="新建歌单并加入"
         onkeydown={(e) => { if (e.key === 'Enter') createAndAdd(); }}
       />
-      <button class="btn" onclick={createAndAdd} disabled={creating || !newName.trim()}>
+      <button class="btn primary" onclick={createAndAdd} disabled={creating || !newName.trim()}>
         {#if creating}<Loader2 size={13} class="rm-spin" />{:else}<Plus size={13} />{/if}
         新建
       </button>
@@ -139,20 +141,114 @@
 </div>
 
 <style>
-  .backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.42); display: grid; place-items: center; z-index: 60; }
-  .picker { width: 420px; max-height: 70vh; display: flex; flex-direction: column; gap: 10px; padding: 16px; border-radius: 14px; background: var(--panel); border: 1px solid var(--border); }
-  .head { display: flex; align-items: center; gap: 8px; }
-  .head h3 { margin: 0; font-size: 15px; }
-  .count { font-size: 11px; color: var(--text-muted); }
-  .head .icon-btn { margin-left: auto; }
-  .create { display: flex; gap: 6px; }
-  .create input { flex: 1; min-width: 0; padding: 7px 9px; font-size: 12px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
-  .list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-  .row { display: flex; align-items: center; gap: 8px; padding: 8px 9px; font-size: 12.5px; border-radius: 7px; border: none; background: transparent; color: var(--text); cursor: pointer; text-align: left; }
-  .row:hover:not(:disabled) { background: var(--panel-hover); }
-  .row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .row .n { font-size: 11px; color: var(--text-muted); }
-  .empty { padding: 22px 8px; text-align: center; font-size: 12px; color: var(--text-muted); display: flex; align-items: center; justify-content: center; gap: 6px; }
-  .err { margin: 0; font-size: 12px; color: #b91c1c; }
-  .foot { display: flex; justify-content: flex-end; }
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.48);
+    display: grid;
+    place-items: center;
+    z-index: 60;
+    animation: modal-fade var(--t-fast) var(--ease);
+  }
+  .picker {
+    width: min(430px, calc(100vw - 32px));
+    max-height: 70vh;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 18px 20px;
+    border-radius: var(--r-lg);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-lg);
+    animation: modal-pop var(--t-base) var(--ease);
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .head h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .head .icon-btn {
+    margin-left: auto;
+  }
+  .create {
+    display: flex;
+    gap: 8px;
+  }
+  .create .field {
+    flex: 1;
+    min-width: 0;
+    height: 34px;
+    font-size: 12.5px;
+  }
+  .list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 2px 0;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 10px;
+    font-size: 13px;
+    border-radius: var(--r-sm);
+    border: none;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    text-align: left;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .row:hover:not(:disabled) {
+    background: var(--panel-hover);
+  }
+  .row:active:not(:disabled) {
+    background: var(--selected);
+  }
+  .row .name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .row .n {
+    font-size: 11px;
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .empty {
+    padding: 26px 8px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .err {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--r-sm);
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
+    font-size: 12px;
+    color: var(--danger-text);
+  }
+  .foot {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 4px;
+    border-top: 1px solid var(--divider);
+  }
 </style>

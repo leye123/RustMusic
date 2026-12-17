@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2 } from '@lucide/svelte';
   import { listen } from '@tauri-apps/api/event';
   import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
   import { libraryApi } from '../services/library';
+  import { visualStore, QUALITY_LABEL, type VisualQuality } from '../stores/visual.svelte';
 
   let settings = $state<AppSettings | null>(null);
   let error = $state<string | null>(null);
@@ -35,6 +36,43 @@
     } catch (e) {
       deviceError = String(e);
     }
+  }
+
+  const audioQualityOptions = [
+    { value: '128', label: '标准 128k', desc: '体积小、加载快' },
+    { value: '320', label: '高品质 320k', desc: 'HQ 高码率' },
+    { value: 'flac', label: '无损 FLAC', desc: 'SQ 录音室级' },
+    { value: 'high', label: 'Hi-Res', desc: '高解析度优先' },
+  ];
+
+  async function changeAudioQuality(quality: string) {
+    if (!settings) return;
+    deviceError = null;
+    try {
+      const actual = await systemApi.setAudioQuality(quality);
+      settings.audioQuality = actual;
+      flashSaved();
+    } catch (e) {
+      deviceError = String(e);
+    }
+  }
+
+  // ---- 多风格视觉皮肤 ----
+  const styleOptions = [
+    { id: 'obsidian', name: '曜石霓虹', desc: '深邃曜石与电光紫', bg: '#0d0f16', accent: 'linear-gradient(135deg,#7c75ff,#a78bfa)' },
+    { id: 'aurora', name: '午夜极光', desc: '极光青蓝与冷冽夜空', bg: '#091119', accent: 'linear-gradient(135deg,#22d3ee,#60a5fa)' },
+    { id: 'vinyl', name: '黑胶暖棕', desc: '模拟胶片与暖琥珀金', bg: '#14100d', accent: 'linear-gradient(135deg,#f59e0b,#fb923c)' },
+    { id: 'emerald', name: '翠玉松林', desc: '沉静森林与翡翠微光', bg: '#0b130e', accent: 'linear-gradient(135deg,#10b981,#34d399)' },
+    { id: 'rose', name: '玫瑰鎏金', desc: '丝绒暗红与绯红流光', bg: '#150d11', accent: 'linear-gradient(135deg,#fb7185,#f43f5e)' },
+    { id: 'minimal', name: '极简纯黑', desc: 'OLED 零干扰黑白灰', bg: '#09090b', accent: 'linear-gradient(135deg,#f4f4f5,#a1a1aa)' },
+  ];
+  let currentStyle = $state('obsidian');
+
+  function chooseStyle(id: string) {
+    currentStyle = id;
+    document.documentElement.dataset.style = id;
+    localStorage.setItem('rustmusic-style', id);
+    flashSaved();
   }
 
   async function changeDevice(id: string) {
@@ -147,11 +185,13 @@
   }
 
   onMount(() => {
+    let disposed = false;
     void loadHidden();
     void loadDevices();
     systemApi
       .getEqMeta()
       .then((m) => {
+        if (disposed) return;
         if (m.bands.length) eqBands = m.bands;
         eqMax = m.maxGainDb;
       })
@@ -159,24 +199,35 @@
     systemApi
       .getEqSettings()
       .then((s) => {
+        if (disposed) return;
         eqEnabled = s.enabled;
         eqGains = [...s.gains];
       })
       .catch(() => {});
     // 启动时可能已经有一个在跑的定时器（设置页关掉再打开）
-    systemApi.getSleepTimer().then((s) => (sleepRemaining = s)).catch(() => {});
+    systemApi
+      .getSleepTimer()
+      .then((s) => {
+        if (!disposed) sleepRemaining = s;
+      })
+      .catch(() => {});
     // 本地每秒递减；后端到点会发事件把剩余时间归零，两者不会打架
     const tick = setInterval(() => {
       if (sleepRemaining > 0) sleepRemaining = Math.max(0, sleepRemaining - 1);
     }, 1000);
     let unlisten: (() => void) | null = null;
     listen<{ active: boolean; remainingSecs: number }>('sleep-timer', (e) => {
+      if (disposed) return;
       sleepRemaining = e.payload.remainingSecs;
       if (!e.payload.active) sleepChoice = null;
     })
-      .then((un) => (unlisten = un))
+      .then((un) => {
+        if (disposed) un();
+        else unlisten = un;
+      })
       .catch(() => {});
     return () => {
+      disposed = true;
       clearInterval(tick);
       unlisten?.();
     };
@@ -263,10 +314,21 @@
     }
   }
 
+  let savedTimer: ReturnType<typeof setTimeout> | null = null;
+
   function flashSaved() {
     saved = true;
-    setTimeout(() => (saved = false), 1500);
+    if (savedTimer) clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => {
+      saved = false;
+      savedTimer = null;
+    }, 1600);
   }
+
+  onDestroy(() => {
+    if (eqTimer) clearTimeout(eqTimer);
+    if (savedTimer) clearTimeout(savedTimer);
+  });
 
   function applyThemeLocal(theme: string) {
     const dark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -318,32 +380,104 @@
   }
 
   onMount(() => {
+    currentStyle = localStorage.getItem('rustmusic-style') || 'obsidian';
     void load();
     void loadStorage();
   });
 </script>
 
-<div class="settings-page">
+<div class="page settings-page">
   {#if error}
     <div class="error">{error}</div>
   {/if}
-  {#if saved}<div class="saved"><Check size={14} /> 已保存</div>{/if}
+  {#if saved}<div class="saved" role="status"><Check size={14} /> 已保存</div>{/if}
 
   <section class="card">
-    <div class="head"><Palette size={18} /><h3>外观主题</h3></div>
-    <p class="muted">选择应用主题。深色/浅色主题影响整个界面。</p>
-    <div class="options">
-      {#each themeOptions as opt (opt.value)}
-        <button class="option" class:active={settings?.theme === opt.value} onclick={() => chooseTheme(opt.value)}>
-          {opt.label}
-        </button>
-      {/each}
+    <div class="head"><span class="head-ico tone-indigo"><Palette size={16} /></span><h3>外观与样式</h3></div>
+    <p class="muted">自由组合明暗模式与视觉皮肤，实时生效于主窗口与迷你播放器。</p>
+
+    <div class="setting-row">
+      <div>
+        <p class="row-title">明暗模式</p>
+        <p class="muted">切换深色、浅色或跟随系统自动切换。</p>
+      </div>
+      <div class="options inline">
+        {#each themeOptions as opt (opt.value)}
+          <button class="option" class:active={settings?.theme === opt.value} onclick={() => chooseTheme(opt.value)}>
+            {opt.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="style-section">
+      <p class="row-title">界面风格皮肤</p>
+      <div class="style-grid">
+        {#each styleOptions as s (s.id)}
+          <button
+            type="button"
+            class="style-card"
+            class:active={currentStyle === s.id}
+            onclick={() => chooseStyle(s.id)}
+          >
+            <span class="style-swatch" style="background:{s.bg}">
+              <span class="swatch-orb" style="background:{s.accent}"></span>
+              <span class="swatch-bar" style="background:{s.accent}"></span>
+            </span>
+            <span class="style-meta">
+              <span class="style-name">{s.name}</span>
+              <span class="style-desc">{s.desc}</span>
+            </span>
+            {#if currentStyle === s.id}
+              <span class="style-check"><Check size={13} /></span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <p class="row-title">动态专辑氛围光幕</p>
+        <p class="muted">根据当前播放封面实时渲染柔和背景光晕。</p>
+      </div>
+      <div class="options inline">
+        <button class="option" class:active={visualStore.backdrop} onclick={() => { visualStore.setBackdrop(true); flashSaved(); }}>开启</button>
+        <button class="option" class:active={!visualStore.backdrop} onclick={() => { visualStore.setBackdrop(false); flashSaved(); }}>关闭</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <p class="row-title">沉浸页黑胶唱片旋转</p>
+        <p class="muted">将播放详情页的专辑封面切换为旋转黑胶样式。</p>
+      </div>
+      <div class="options inline">
+        <button class="option" class:active={visualStore.vinyl} onclick={() => { visualStore.setVinyl(true); flashSaved(); }}>开启</button>
+        <button class="option" class:active={!visualStore.vinyl} onclick={() => { visualStore.setVinyl(false); flashSaved(); }}>关闭</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <p class="row-title">视觉性能档位</p>
+        <p class="muted">控制频谱帧率、3D 封面倾斜与氛围光斑的 GPU 占用。</p>
+      </div>
+      <div class="options inline">
+        {#each (['high', 'balanced', 'low'] as VisualQuality[]) as q (q)}
+          <button
+            class="option"
+            class:active={visualStore.quality === q}
+            onclick={() => { visualStore.setQuality(q); flashSaved(); }}
+          >{QUALITY_LABEL[q]}</button>
+        {/each}
+      </div>
     </div>
   </section>
 
   <section class="card">
     <div class="head">
-      <HardDrive size={18} /><h3>存储位置</h3>
+      <span class="head-ico tone-teal"><HardDrive size={16} /></span><h3>存储位置</h3>
       {#if storage?.isCustom}<span class="badge">自定义</span>{/if}
     </div>
     <p class="muted">
@@ -393,7 +527,7 @@
 
       <div class="migrate-row">
         <input
-          class="path-input"
+          class="field path-input"
           type="text"
           placeholder="目标目录，例如 D://RustMusicData"
           bind:value={targetDir}
@@ -434,7 +568,7 @@
   </section>
 
   <section class="card">
-    <div class="head"><LogOut size={18} /><h3>窗口与退出</h3></div>
+    <div class="head"><span class="head-ico tone-rose"><LogOut size={16} /></span><h3>窗口与退出</h3></div>
     <div class="setting-row">
       <div>
         <p class="row-title">关闭按钮行为</p>
@@ -481,7 +615,7 @@
   </section>
 
   <section class="card">
-    <div class="head"><Volume2 size={18} /><h3>音频输出</h3></div>
+    <div class="head"><span class="head-ico tone-indigo"><Volume2 size={16} /></span><h3>音频输出</h3></div>
     <div class="setting-row">
       <div>
         <p class="row-title">输出设备</p>
@@ -504,6 +638,24 @@
     </div>
     <div class="setting-row">
       <div>
+        <p class="row-title">云端播放音质（酷狗曲库）</p>
+        <p class="muted">
+          选择在线试听与缓存的首选音质；若当前歌曲或账号权益不支持所选高音质，会自动平滑降级以确保可播。
+        </p>
+      </div>
+      <div class="options inline">
+        {#each audioQualityOptions as q (q.value)}
+          <button
+            class="option"
+            class:active={(settings?.audioQuality ?? '128') === q.value}
+            onclick={() => changeAudioQuality(q.value)}
+            title={q.desc}
+          >{q.label}</button>
+        {/each}
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
         <p class="row-title">响度归一化（ReplayGain）</p>
         <p class="muted">
           按标签里的 ReplayGain 增益统一不同专辑的响度，并对峰值做限制避免削波。
@@ -520,7 +672,7 @@
   </section>
 
   <section class="card">
-    <div class="head"><FolderOpen size={18} /><h3>音乐库</h3></div>
+    <div class="head"><span class="head-ico tone-teal"><FolderOpen size={16} /></span><h3>音乐库</h3></div>
     <div class="setting-row">
       <div>
         <p class="row-title">目录变化自动扫描</p>
@@ -570,7 +722,7 @@
   </section>
 
   <section class="card">
-    <div class="head"><SlidersHorizontal size={18} /><h3>均衡器</h3></div>
+    <div class="head"><span class="head-ico tone-indigo"><SlidersHorizontal size={16} /></span><h3>均衡器</h3></div>
     <div class="setting-row">
       <div>
         <p class="row-title">10 段均衡（RBJ 峰值滤波）</p>
@@ -596,15 +748,26 @@
     </div>
     <div class="eq-bands" class:bypassed={!eqEnabled}>
       {#each eqBands as band, i (band)}
+        {@const gain = eqGains[i] ?? 0}
+        {@const pct = ((gain + eqMax) / (2 * eqMax)) * 100}
+        {@const fillBottom = gain >= 0 ? 50 : pct}
+        {@const fillHeight = Math.abs(pct - 50)}
         <div class="eq-band">
-          <span class="eq-db">{(eqGains[i] ?? 0) > 0 ? '+' : ''}{(eqGains[i] ?? 0).toFixed(0)}</span>
+          <span class="eq-db" class:nonzero={gain !== 0}>{gain > 0 ? '+' : ''}{gain.toFixed(0)}</span>
           <div class="eq-slider">
+            <div class="eq-rail" aria-hidden="true">
+              <div class="eq-zero"></div>
+              <div class="eq-track">
+                <div class="eq-fill" style="bottom:{fillBottom}%;height:{fillHeight}%"></div>
+              </div>
+              <div class="eq-thumb" style="bottom:{pct}%"></div>
+            </div>
             <input
               type="range"
               min={-eqMax}
               max={eqMax}
               step="1"
-              value={eqGains[i] ?? 0}
+              value={gain}
               aria-label={`${formatEqFreq(band)} 赫兹增益`}
               oninput={(e) => setEqGain(i, Number((e.currentTarget as HTMLInputElement).value))}
             />
@@ -616,7 +779,7 @@
   </section>
 
   <section class="card">
-    <div class="head"><Timer size={18} /><h3>睡眠定时器</h3></div>
+    <div class="head"><span class="head-ico tone-rose"><Timer size={16} /></span><h3>睡眠定时器</h3></div>
     <div class="setting-row">
       <div>
         <p class="row-title">到点自动暂停</p>
@@ -643,7 +806,7 @@
   </section>
 
   <section class="card">
-    <div class="head"><Keyboard size={18} /><h3>全局快捷键</h3></div>
+    <div class="head"><span class="head-ico tone-teal"><Keyboard size={16} /></span><h3>全局快捷键</h3></div>
     <p class="muted">以下快捷键在应用后台时同样有效。</p>
     <div class="shortcut-list">
       {#each DEFAULT_SHORTCUTS as sc (sc.keys)}
@@ -656,88 +819,529 @@
   </section>
 
   <section class="card">
-    <div class="head"><Mic2 size={18} /><h3>系统媒体控制</h3></div>
+    <div class="head"><span class="head-ico tone-indigo"><Mic2 size={16} /></span><h3>系统媒体控制</h3></div>
     <p class="muted">已接入 Windows 系统媒体控制（SMTC）：音量浮层、锁屏与蓝牙耳机按键都能控制播放，并显示歌曲名、歌手、专辑与封面。</p>
     <p class="muted">任务栏缩略图提供「上一首 / 播放暂停 / 下一首」三个原生按钮；隐藏主窗口后这些控制仍然可用。</p>
   </section>
 </div>
 
 <style>
-  .settings-page { display: flex; flex-direction: column; gap: 16px; max-width: 760px; margin: 0 auto; }
-  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-  .head h3 { margin: 0; font-size: 15px; }
-  .options { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
-  .options.inline { margin-top: 0; }
-  .option { padding: 7px 14px; font-size: 13px; border-radius: 10px; border: 1px solid transparent; background: var(--panel-hover); color: var(--text-muted); cursor: pointer; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease); }
-  .option:hover { background: var(--selected); color: var(--text); }
-  .option.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
-  .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--divider); }
-  .row-title { margin: 0 0 4px; font-size: 13px; font-weight: 500; }
-  .value { font-size: 12px; color: var(--text-muted); }
-  .shortcut-list { margin-top: 14px; border: 1px solid var(--border-soft); border-radius: var(--r-md); overflow: hidden; }
-  .shortcut-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--divider); font-size: 13px; }
-  .shortcut-row:last-child { border-bottom: none; }
-  kbd { padding: 3px 8px; border-radius: 8px; background: var(--panel-hover); border: 1px solid var(--border-soft); font-size: 11px; font-family: inherit; color: var(--text-muted); }
-  .badge { padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; }
-  .path-box { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: var(--r-md); background: var(--bg); }
-  .path-label { display: block; font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
-  .path { font-size: 12px; word-break: break-all; }
-  .usage { display: flex; gap: 16px; margin-top: 10px; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
-  .usage strong { color: var(--text); }
-  .migrate-row { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
-  .path-input { flex: 1; min-width: 220px; padding: 8px 12px; font-size: 13px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg); color: var(--text); outline: none; }
-  .path-input:focus { border-color: var(--accent); }
-  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
-  .cache-list { margin-top: 12px; border: 1px solid var(--border-soft); border-radius: var(--r-md); overflow: hidden; }
-  .cache-row { display: grid; grid-template-columns: 1fr auto 64px; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--divider); font-size: 12px; }
-  .cache-row:last-child { border-bottom: none; }
-  .cache-name { color: var(--text); }
-  .cache-size { color: var(--text-muted); font-variant-numeric: tabular-nums; }
-  .cache-keep { color: var(--text-muted); font-size: 11px; text-align: center; }
-  .link-btn { border: none; background: transparent; color: var(--accent); font-size: 12px; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
-  .link-btn:hover:not(:disabled) { background: var(--accent-soft); }
-  .link-btn:disabled { color: var(--text-muted); cursor: default; opacity: 0.6; }
-  .cache-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
-  .cache-actions .btn { margin-top: 0; }
-  .small { font-size: 11px; }
-  .msg { margin-top: 12px; padding: 10px 12px; border-radius: 8px; font-size: 12px; line-height: 1.5; }
-  .msg.ok { background: #dcfce7; color: #166534; }
-  .msg.err { background: #fee2e2; color: #991b1b; }
-  .hint { margin-top: 12px; }
-  .hint code { background: var(--panel-hover); padding: 1px 5px; border-radius: 4px; }
-  .error { padding: 10px 14px; border-radius: 8px; background: #fee2e2; color: #991b1b; font-size: 12px; }
-  .saved { display: flex; align-items: center; gap: 6px; padding: 10px 14px; border-radius: 8px; background: #dcfce7; color: #166534; font-size: 12px; }
+  .settings-page {
+    max-width: 860px;
+    gap: 16px;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .head-ico {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--r-sm);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .head-ico.tone-indigo {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .head-ico.tone-rose {
+    background: var(--rose-soft);
+    color: var(--rose);
+  }
+  .head-ico.tone-teal {
+    background: var(--teal-soft);
+    color: var(--teal);
+  }
+  .head h3 {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .options {
+    display: flex;
+    gap: 6px;
+    margin-top: 14px;
+    flex-wrap: wrap;
+  }
+  .options.inline {
+    margin-top: 0;
+    flex-shrink: 0;
+  }
+  .option {
+    padding: 6px 14px;
+    font-size: 12.5px;
+    font-weight: 550;
+    border-radius: var(--r-full);
+    border: 1px solid var(--border-soft);
+    background: var(--panel-hover);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      border-color var(--t-fast) var(--ease);
+  }
+  .option:hover {
+    background: var(--selected);
+    color: var(--text);
+  }
+  .option.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent-border);
+    font-weight: 650;
+  }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--divider);
+    flex-wrap: wrap;
+  }
+  .setting-row:last-of-type {
+    border-bottom: none;
+    padding-bottom: 4px;
+  }
+  .row-title {
+    margin: 0 0 4px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .value {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .shortcut-list {
+    margin-top: 14px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-md);
+    overflow: hidden;
+  }
+  .shortcut-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--divider);
+    font-size: 13px;
+  }
+  .shortcut-row:last-child {
+    border-bottom: none;
+  }
+  kbd {
+    padding: 3px 9px;
+    border-radius: var(--r-xs);
+    background: var(--panel-hover);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    font-family: inherit;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+  .badge {
+    padding: 2px 8px;
+    border-radius: var(--r-full);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .path-box {
+    margin-top: 14px;
+    padding: 10px 13px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-md);
+    background: var(--bg);
+  }
+  .path-label {
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+  }
+  .path {
+    font-size: 12px;
+    word-break: break-all;
+  }
+  .usage {
+    display: flex;
+    gap: 16px;
+    margin-top: 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .usage strong {
+    color: var(--text);
+  }
+  .migrate-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 14px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .path-input {
+    flex: 1;
+    min-width: 220px;
+    height: 34px;
+  }
+  .btn-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .cache-list {
+    margin-top: 12px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-md);
+    overflow: hidden;
+  }
+  .cache-row {
+    display: grid;
+    grid-template-columns: 1fr auto 64px;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 13px;
+    border-bottom: 1px solid var(--divider);
+    font-size: 12.5px;
+  }
+  .cache-row:last-child {
+    border-bottom: none;
+  }
+  .cache-name {
+    color: var(--text);
+  }
+  .cache-size {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .cache-keep {
+    color: var(--text-faint);
+    font-size: 11px;
+    text-align: center;
+  }
+  .link-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 3px 6px;
+    border-radius: var(--r-xs);
+    transition: background var(--t-fast) var(--ease);
+  }
+  .link-btn:hover:not(:disabled) {
+    background: var(--accent-soft);
+  }
+  .link-btn:disabled {
+    color: var(--text-muted);
+    cursor: default;
+    opacity: 0.5;
+  }
+  .cache-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+    flex-wrap: wrap;
+  }
+  .small {
+    font-size: 11.5px;
+  }
+  .msg {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .msg.ok {
+    border: 1px solid var(--success-border);
+    background: var(--success-soft);
+    color: var(--success-text);
+  }
+  .msg.err {
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--danger-text);
+  }
+  .err {
+    margin: 10px 0 0;
+    font-size: 12px;
+    color: var(--danger-text);
+  }
+  .hint {
+    margin-top: 12px;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  .hint code {
+    background: var(--panel-hover);
+    padding: 1px 6px;
+    border-radius: var(--r-xs);
+  }
+  /* 悬浮保存提示：避免插入文档流时把整页设置项向下推造成跳动 */
+  .saved {
+    position: fixed;
+    left: 50%;
+    bottom: calc(var(--player-h) + 16px);
+    transform: translateX(-50%);
+    z-index: 65;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: var(--r-full);
+    border: 1px solid var(--success-border);
+    background: var(--panel);
+    color: var(--success-text);
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: var(--shadow-md);
+    animation: toast-in var(--t-base) var(--ease);
+  }
   .device-select {
-    min-width: 220px; max-width: 320px; padding: 7px 10px;
-    border: 1px solid var(--border); border-radius: 8px;
-    background: var(--panel); color: var(--text); font-size: 12.5px;
+    min-width: 220px;
+    max-width: 320px;
+    height: 36px;
+    padding: 0 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--input-bg);
+    color: var(--text);
+    font-size: 12.5px;
+    outline: none;
+    cursor: pointer;
+    transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+  }
+  .device-select:hover {
+    border-color: var(--text-faint);
+  }
+  .device-select:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
   }
 
-  /* 均衡器：10 段竖排滑块（旋转 90°，避免依赖各浏览器对垂直 range 的支持差异） */
-  .eq-presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }
-  .eq-bands { display: flex; justify-content: space-between; gap: 4px; padding: 6px 4px 0; }
-  .eq-bands.bypassed { opacity: 0.55; }
-  .eq-band { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 30px; }
-  .eq-db { font-size: 10.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-  .eq-freq { font-size: 10px; color: var(--text-muted); }
-  .eq-slider { width: 30px; height: 120px; display: grid; place-items: center; }
-  .eq-slider input {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 120px;
-    height: 4px;
-    transform: rotate(-90deg);
-    background: var(--border);
-    border-radius: 999px;
-    cursor: pointer;
+  /* 风格皮肤卡片网格 */
+  .style-section {
+    padding: 14px 0;
+    border-bottom: 1px solid var(--divider);
   }
-  .eq-slider input::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    appearance: none;
+  .style-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .style-card {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-soft);
+    background: var(--bg);
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease),
+      transform var(--t-fast) var(--ease);
+  }
+  .style-card:hover {
+    border-color: var(--border);
+    background: var(--panel-hover);
+    transform: translateY(-1px);
+  }
+  .style-card.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .style-swatch {
+    position: relative;
+    width: 42px;
+    height: 36px;
+    flex-shrink: 0;
+    border-radius: var(--r-sm);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 6px;
+  }
+  .swatch-orb {
     width: 12px;
     height: 12px;
     border-radius: 50%;
+  }
+  .swatch-bar {
+    width: 100%;
+    height: 4px;
+    border-radius: var(--r-full);
+    opacity: 0.85;
+  }
+  .style-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .style-name {
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .style-desc {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .style-check {
+    margin-left: auto;
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
     background: var(--accent);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+    color: var(--accent-contrast);
+  }
+
+  /* 均衡器：10 列精确等分网格 + 数学对齐垂直推子（彻底消除 rotate 造成的错位） */
+  .eq-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 6px 0 14px;
+  }
+  .eq-bands {
+    display: grid;
+    grid-template-columns: repeat(10, minmax(0, 1fr));
+    gap: 6px;
+    padding: 16px 12px 14px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-soft);
+    background: var(--bg);
+    transition: opacity var(--t-base) var(--ease);
+  }
+  .eq-bands.bypassed {
+    opacity: 0.45;
+  }
+  .eq-band {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .eq-db {
+    font-size: 11px;
+    font-weight: 600;
+    height: 18px;
+    line-height: 18px;
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .eq-db.nonzero {
+    color: var(--accent);
+  }
+  .eq-freq {
+    font-size: 11px;
+    font-weight: 550;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .eq-slider {
+    position: relative;
+    width: 32px;
+    height: 140px;
+    flex-shrink: 0;
+  }
+  .eq-rail {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 7.5px;
+    bottom: 7.5px;
+    pointer-events: none;
+  }
+  .eq-zero {
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    top: 50%;
+    height: 1px;
+    background: var(--border);
+  }
+  .eq-track {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    width: 4px;
+    transform: translateX(-50%);
+    border-radius: var(--r-full);
+    background: color-mix(in srgb, var(--text-faint) 24%, transparent);
+    overflow: hidden;
+  }
+  .eq-fill {
+    position: absolute;
+    left: 0;
+    right: 0;
+    border-radius: var(--r-full);
+    background: linear-gradient(180deg, var(--accent-2) 0%, var(--accent) 100%);
+  }
+  .eq-thumb {
+    position: absolute;
+    left: 50%;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: #ffffff;
+    border: 2.5px solid var(--accent);
+    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.34);
+    transform: translate(-50%, 50%);
+    transition: transform var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+  }
+  .eq-slider:hover .eq-thumb {
+    transform: translate(-50%, 50%) scale(1.14);
+  }
+  .eq-slider:has(input:focus-visible) .eq-thumb {
+    box-shadow: var(--focus-ring), 0 2px 7px rgba(0, 0, 0, 0.34);
+  }
+  .eq-slider input {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 140px;
+    height: 30px;
+    margin: 0;
+    transform: translate(-50%, -50%) rotate(-90deg);
+    opacity: 0;
+    cursor: pointer;
+    z-index: 2;
+  }
+  .eq-slider input::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 15px;
+    height: 15px;
+  }
+  @media (max-width: 640px) {
+    .eq-bands {
+      overflow-x: auto;
+      grid-template-columns: repeat(10, 44px);
+    }
   }
 </style>

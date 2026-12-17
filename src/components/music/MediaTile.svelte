@@ -75,7 +75,7 @@
   .tile {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
     padding: 0;
     border: none;
     background: transparent;
@@ -83,26 +83,18 @@
     cursor: pointer;
     min-width: 0;
   }
-  /* 尺寸、背景与图片填充统一交给 CoverImage（size=0 填充父容器并锁定 1:1） */
   .art {
     position: relative;
     border-radius: var(--r-lg);
     overflow: hidden;
-    /* 悬停时轻微上浮 + 3D 倾斜（角度由内联 transform 提供，这里只做过渡） */
-    transition: transform 200ms var(--ease), box-shadow 200ms var(--ease);
-    /*
-     * 这里刻意不写 will-change：首页一屏十几张 tile，常驻 will-change 会让每张
-     * 都单独提升成合成层（各自一张 GPU 纹理），而这些变换只在鼠标悬停时才发生。
-     * 悬停时才提示浏览器，滚动/静止时保持普通图层。
-     */
+    border: 1px solid var(--border-soft);
+    box-shadow: var(--card-shadow);
+    transition: transform 220ms var(--ease), box-shadow 220ms var(--ease);
   }
   .tile:hover .art {
     will-change: transform;
+    box-shadow: var(--card-shadow-hover);
   }
-  .tile:hover .art {
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.44);
-  }
-  /* 悬停时封面轻微放大：配合上浮与 3D 倾斜，给出「被拿起来」的手感 */
   .tile:hover :global(.cover img) {
     transform: scale(1.06);
   }
@@ -110,45 +102,45 @@
     .tile:hover :global(.cover img) {
       transform: none;
     }
-  }
-  @media (prefers-reduced-motion: reduce) {
     .art {
       transition: none;
     }
   }
   .play-overlay {
     position: absolute;
-    right: 8px;
-    bottom: 8px;
+    right: 10px;
+    bottom: 10px;
     display: grid;
     place-items: center;
-    width: 30px;
-    height: 30px;
+    width: 36px;
+    height: 36px;
     border-radius: 50%;
-    background: var(--accent);
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
     color: var(--accent-contrast);
     opacity: 0;
-    transform: translateY(4px);
-    transition: opacity var(--t-base) var(--ease), transform var(--t-base) var(--ease);
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+    transform: translateY(6px) scale(0.92);
+    transition: opacity var(--t-base) var(--ease), transform 220ms var(--ease-spring);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.42);
   }
-  .tile:hover .play-overlay {
+  .tile:hover .play-overlay,
+  .tile:focus-visible .play-overlay {
     opacity: 1;
-    transform: translateY(0);
+    transform: translateY(0) scale(1);
   }
   .text {
     display: flex;
     flex-direction: column;
     gap: 2px;
     min-width: 0;
+    padding: 0 2px;
   }
   .name {
-    font-size: 13px;
-    font-weight: 550;
+    font-size: 13.5px;
+    font-weight: 600;
     color: var(--text);
   }
   .sub {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-muted);
   }
   .truncate {
