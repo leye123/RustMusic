@@ -62,12 +62,20 @@
     errorMsg = '';
     try {
       const direct = songs.filter((s) => s.id > 0).map((s) => s.id);
-      const remote = songs
-        .filter((s) => s.id <= 0 && s.remoteId)
-        .map((s) => s.remoteId as string);
+      const remoteByProvider = new Map<string, string[]>();
+      for (const s of songs) {
+        if (s.id <= 0 && s.remoteId) {
+          const pid = s.providerId || 'kugou';
+          const bucket = remoteByProvider.get(pid) ?? [];
+          bucket.push(s.remoteId);
+          remoteByProvider.set(pid, bucket);
+        }
+      }
       let added = 0;
       if (direct.length > 0) added += await manageApi.addToPlaylist(playlistId, direct);
-      if (remote.length > 0) added += await manageApi.addRemoteToPlaylist(playlistId, remote);
+      for (const [pid, rids] of remoteByProvider) {
+        added += await manageApi.addRemoteToPlaylist(playlistId, rids, pid);
+      }
 
       const skipped = total - added;
       const name = playlists.find((p) => p.id === playlistId)?.name ?? '歌单';

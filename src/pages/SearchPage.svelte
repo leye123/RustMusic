@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Music2, Cloud, Loader2, Play, ListPlus, Search } from '@lucide/svelte';
+  import { Music2, Cloud, Disc3, Loader2, Play, ListPlus, Search } from '@lucide/svelte';
   import { libraryApi } from '../services/library';
   import { providerApi, type RemoteTrack } from '../services/provider';
   import { playerApi } from '../services/player';
@@ -13,20 +13,25 @@
 
   let localSongs = $state<Song[]>([]);
   let cloudTracks = $state<RemoteTrack[]>([]);
+  let neteaseTracks = $state<RemoteTrack[]>([]);
   let localTotal = $state(0);
   let loadingLocal = $state(false);
   let loadingCloud = $state(false);
+  let loadingNetease = $state(false);
   let localError = $state<string | null>(null);
   let cloudError = $state<string | null>(null);
+  let neteaseError = $state<string | null>(null);
   let localSearchSeq = 0;
   let cloudSearchSeq = 0;
+  let neteaseSearchSeq = 0;
 
   // 派生数组缓存：避免模板更新时反复重建整份云端列表
-  const cloudSongs = $derived(cloudTracks.map(toCloudSong));
+  const cloudSongs = $derived(cloudTracks.map((t, i) => toCloudSong(t, i, -2_000_000)));
+  const neteaseSongs = $derived(neteaseTracks.map((t, i) => toCloudSong(t, i, -3_000_000)));
 
-  function toCloudSong(t: RemoteTrack, index: number): Song {
+  function toCloudSong(t: RemoteTrack, index: number, idBase: number): Song {
     return {
-      id: -2_000_000 - index,
+      id: idBase - index,
       title: t.title,
       artist: t.artist,
       album: t.album,
@@ -83,20 +88,41 @@
     }
   }
 
+  async function searchNetease(keyword: string) {
+    const seq = ++neteaseSearchSeq;
+    loadingNetease = true;
+    neteaseError = null;
+    try {
+      const res = await providerApi.searchNeteaseSongs(keyword, 40);
+      if (seq !== neteaseSearchSeq) return;
+      neteaseTracks = res;
+    } catch (e) {
+      if (seq !== neteaseSearchSeq) return;
+      neteaseError = messageOf(e);
+      neteaseTracks = [];
+    } finally {
+      if (seq === neteaseSearchSeq) loadingNetease = false;
+    }
+  }
+
   $effect(() => {
     const keyword = query.trim();
     if (!keyword) {
       localSearchSeq += 1;
       cloudSearchSeq += 1;
+      neteaseSearchSeq += 1;
       localSongs = [];
       cloudTracks = [];
+      neteaseTracks = [];
       localTotal = 0;
       loadingLocal = false;
       loadingCloud = false;
+      loadingNetease = false;
       return;
     }
     void searchLocal(keyword);
     void searchCloud(keyword);
+    void searchNetease(keyword);
   });
 
   async function playLocal(song: Song) {
@@ -135,39 +161,50 @@
     }
   }
 
-  async function playCloud(t: RemoteTrack) {
+  async function playCloud(t: RemoteTrack, list: RemoteTrack[]) {
+    const pid = t.providerId || 'kugou';
+    const ids = list.map((x) => x.remoteId);
     try {
-      await playerApi.playRemote(t.remoteId);
+      if (ids.length > 1) {
+        await playerApi.playRemoteIds(ids, t.remoteId, pid);
+      } else {
+        await playerApi.playRemote(t.remoteId, pid);
+      }
     } catch (e) {
-      cloudError = messageOf(e);
+      if (pid === 'netease') neteaseError = messageOf(e);
+      else cloudError = messageOf(e);
     }
   }
 
   async function queueCloud(t: RemoteTrack) {
+    const pid = t.providerId || 'kugou';
     try {
-      await playerApi.queueAddRemote([t.remoteId]);
+      await playerApi.queueAddRemote([t.remoteId], pid);
     } catch (e) {
-      cloudError = messageOf(e);
+      if (pid === 'netease') neteaseError = messageOf(e);
+      else cloudError = messageOf(e);
     }
   }
 
-  async function playCloudAll() {
-    const ids = cloudTracks.map((t) => t.remoteId);
+  async function playCloudAll(list: RemoteTrack[], pid: 'kugou' | 'netease') {
+    const ids = list.map((t) => t.remoteId);
     if (ids.length === 0) return;
     try {
-      await playerApi.playRemoteIds(ids, ids[0]);
+      await playerApi.playRemoteIds(ids, ids[0], pid);
     } catch (e) {
-      cloudError = messageOf(e);
+      if (pid === 'netease') neteaseError = messageOf(e);
+      else cloudError = messageOf(e);
     }
   }
 
-  async function queueCloudAll() {
-    const ids = cloudTracks.map((t) => t.remoteId);
+  async function queueCloudAll(list: RemoteTrack[], pid: 'kugou' | 'netease') {
+    const ids = list.map((t) => t.remoteId);
     if (ids.length === 0) return;
     try {
-      await playerApi.queueAddRemote(ids);
+      await playerApi.queueAddRemote(ids, pid);
     } catch (e) {
-      cloudError = messageOf(e);
+      if (pid === 'netease') neteaseError = messageOf(e);
+      else cloudError = messageOf(e);
     }
   }
 </script>
@@ -179,11 +216,11 @@
       {#if query.trim()}
         <span class="search-kicker">SEARCH RESULTS</span>
         <h2 class="search-title">“{query.trim()}”</h2>
-        <p class="page-desc t-num">本地 {localTotal} 首 · 酷狗 {cloudTracks.length} 首</p>
+        <p class="page-desc t-num">本地 {localTotal} 首 · 酷狗 {cloudTracks.length} 首 · 网易云 {neteaseTracks.length} 首</p>
       {:else}
         <span class="search-kicker">UNIFIED SEARCH</span>
         <h2 class="search-title">全局音乐搜索</h2>
-        <p class="page-desc">在顶部搜索框输入歌名、歌手或专辑，同时检索本地库与酷狗曲库</p>
+        <p class="page-desc">在顶部搜索框输入歌名、歌手或专辑，同时检索本地库、酷狗与网易云曲库</p>
       {/if}
     </div>
   </div>
@@ -192,7 +229,7 @@
     <div class="empty-state">
       <Search size={26} strokeWidth={1.5} />
       <span class="empty-title">输入关键词开始搜索</span>
-      <span class="empty-desc">同时搜索本地音乐库与酷狗曲库，结果可以直接播放或加入队列。</span>
+      <span class="empty-desc">同时搜索本地音乐库、酷狗与网易云曲库，结果可以直接播放或加入队列。</span>
     </div>
   {:else}
     <section>
@@ -228,8 +265,8 @@
         <div class="section-actions">
           {#if loadingCloud}<Loader2 size={14} class="rm-spin t-muted" />{/if}
           {#if cloudTracks.length > 0}
-            <button class="btn ghost sm" onclick={queueCloudAll}><ListPlus size={13} /> 全部入队</button>
-            <button class="btn sm" onclick={playCloudAll}><Play size={13} fill="currentColor" /> 播放全部</button>
+            <button class="btn ghost sm" onclick={() => queueCloudAll(cloudTracks, 'kugou')}><ListPlus size={13} /> 全部入队</button>
+            <button class="btn sm" onclick={() => playCloudAll(cloudTracks, 'kugou')}><Play size={13} fill="currentColor" /> 播放全部</button>
           {/if}
         </div>
       </div>
@@ -243,10 +280,42 @@
         maxHeight="min(46vh, 420px)"
         onplay={(song) => {
           const t = cloudTracks.find((x) => x.remoteId === song.remoteId);
-          if (t) playCloud(t);
+          if (t) playCloud(t, cloudTracks);
         }}
         onqueue={(song) => {
           const t = cloudTracks.find((x) => x.remoteId === song.remoteId);
+          if (t) queueCloud(t);
+        }}
+      />
+    </section>
+
+    <section>
+      <div class="section-head">
+        <Disc3 size={16} class="t-muted" />
+        <span class="section-title">网易云音乐</span>
+        <span class="chip">{neteaseTracks.length}</span>
+        <div class="section-actions">
+          {#if loadingNetease}<Loader2 size={14} class="rm-spin t-muted" />{/if}
+          {#if neteaseTracks.length > 0}
+            <button class="btn ghost sm" onclick={() => queueCloudAll(neteaseTracks, 'netease')}><ListPlus size={13} /> 全部入队</button>
+            <button class="btn sm" onclick={() => playCloudAll(neteaseTracks, 'netease')}><Play size={13} fill="currentColor" /> 播放全部</button>
+          {/if}
+        </div>
+      </div>
+      {#if neteaseError}
+        <div class="error-banner"><span>{neteaseError}</span></div>
+      {/if}
+      <SongList
+        songs={neteaseSongs}
+        loading={loadingNetease}
+        emptyText={loadingNetease ? '搜索中…' : '网易云曲库没有匹配结果'}
+        maxHeight="min(46vh, 420px)"
+        onplay={(song) => {
+          const t = neteaseTracks.find((x) => x.remoteId === song.remoteId);
+          if (t) playCloud(t, neteaseTracks);
+        }}
+        onqueue={(song) => {
+          const t = neteaseTracks.find((x) => x.remoteId === song.remoteId);
           if (t) queueCloud(t);
         }}
       />

@@ -56,7 +56,12 @@ pub async fn get_lyrics(state: State<'_, AppState>, song_id: i64) -> Result<Lyri
     };
 
     let dir = state.data_dir.join("remote_lyrics");
-    let stem = crate::providers::kugou::playback::sanitize_cache_name(&track.remote_id);
+    let raw_stem = crate::providers::kugou::playback::sanitize_cache_name(&track.remote_id);
+    let stem = if track.provider_id == "netease" {
+        format!("ne_{}", raw_stem)
+    } else {
+        raw_stem
+    };
     let file = dir.join(format!("{}.lrc", stem));
     let miss = dir.join(format!("{}.lrc.miss", stem));
     // 已有歌词：直接用。空文件不算——旧实现把"获取失败"写成空 .lrc，
@@ -71,21 +76,28 @@ pub async fn get_lyrics(state: State<'_, AppState>, song_id: i64) -> Result<Lyri
         return Ok(Lyrics::empty());
     }
 
-    let keyword = if track.artist.trim().is_empty() {
-        track.title.clone()
+    let fetched = if track.provider_id == "netease" {
+        state
+            .providers
+            .netease_auth()
+            .fetch_lyrics(&track.remote_id)
+            .await
     } else {
-        format!("{} - {}", track.artist, track.title)
-    };
-    let auth = state.providers.kugou_community_auth();
-    match auth
-        .fetch_lyrics(
+        let keyword = if track.artist.trim().is_empty() {
+            track.title.clone()
+        } else {
+            format!("{} - {}", track.artist, track.title)
+        };
+        let auth = state.providers.kugou_community_auth();
+        auth.fetch_lyrics(
             &track.remote_id,
             track.album_audio_id.unwrap_or(0),
             track.duration,
             &keyword,
         )
         .await
-    {
+    };
+    match fetched {
         Ok(lrc) if !lrc.trim().is_empty() => {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(&file, &lrc);
@@ -180,8 +192,8 @@ pub async fn get_current_cover(state: State<'_, AppState>) -> Result<Option<Stri
         .clone()
         .filter(|u| !u.trim().is_empty());
 
-    // 历史数据可能没有封面：按 hash 向封面接口补一次，并写回数据库
-    if cover_url.is_none() {
+    // 历史酷狗数据可能没有封面：按 hash 向封面接口补一次，并写回数据库
+    if cover_url.is_none() && track.provider_id == "kugou" {
         let auth = state.providers.kugou_community_auth();
         if let Ok(map) = auth.fetch_covers(std::slice::from_ref(&track.remote_id)).await {
             if let Some(url) = map.get(&track.remote_id) {
@@ -259,6 +271,7 @@ pub async fn remote_cover_paths(
     state: State<'_, AppState>,
     remote_ids: Vec<String>,
     prefetch: Option<bool>,
+    provider_id: Option<String>,
 ) -> Result<std::collections::HashMap<String, String>, String> {
     use std::collections::HashMap;
 
@@ -275,7 +288,12 @@ pub async fn remote_cover_paths(
             return Ok(out);
         };
         for rid in &remote_ids {
-            let Ok(Some(track)) = sync_repo::find_remote_track(&conn, "kugou", rid) else {
+            let found = if let Some(ref pid) = provider_id {
+                sync_repo::find_remote_track(&conn, pid, rid).ok().flatten()
+            } else {
+                sync_repo::find_remote_track_any(&conn, rid).ok().flatten()
+            };
+            let Some(track) = found else {
                 continue;
             };
             let Some(url) = track.cover_url.filter(|u| !u.trim().is_empty()) else {
@@ -321,11 +339,13 @@ pub async fn remote_cover_paths(
 pub async fn prefetch_remote_covers(
     state: State<'_, AppState>,
     limit: Option<u32>,
+    provider_id: Option<String>,
 ) -> Result<u32, String> {
+    let provider = provider_id.unwrap_or_else(|| "kugou".to_string());
     let limit = limit.unwrap_or(120).clamp(1, 1000) as i64;
     let tracks = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        sync_repo::list_tracks_with_cover(&conn, "kugou", limit)
+        sync_repo::list_tracks_with_cover(&conn, &provider, limit)
             .map_err(|e| e.to_string())?
     };
     let dir = state.data_dir.join("remote_covers");

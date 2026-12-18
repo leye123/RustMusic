@@ -1,6 +1,6 @@
 [package]
 name = "rustmusic"
-version = "0.7.1"
+version = "0.7.3"
 description = "RustMusic - 轻量级桌面音乐播放器"
 authors = ["RustMusic"]
 edition = "2021"
@@ -56,6 +56,8 @@ sha1 = "0.10"
 hex = "0.4"
 rand = "0.8"
 num-bigint = "0.4"
+# 网易云二维码扫码登录本地矢量渲染（纯 Rust 零重依赖）
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # 迷你播放器窗口：设置 WS_EX_NOACTIVATE，避免悬浮面板抢焦点（Windows）
 [target.'cfg(windows)'.dependencies]

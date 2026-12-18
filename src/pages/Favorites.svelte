@@ -22,9 +22,12 @@
   }
   let { onnavigate }: Props = $props();
 
-  /// 收藏类型只有两种：本地 / 云平台。酷狗是云平台里的来源，不与之平级。
+  /// 收藏类型只有两种：本地 / 云平台；云平台下支持酷狗音乐与网易云音乐切换。
   type Tab = 'local' | 'cloud';
+  type CloudProviderId = 'kugou' | 'netease';
   let tab = $state<Tab>('local');
+  let cloudProvider = $state<CloudProviderId>('kugou');
+  const cloudProviderLabel = $derived(cloudProvider === 'netease' ? '网易云音乐' : '酷狗音乐');
 
   let localSongs = $state<Song[]>([]);
   let cloudSongs = $state<Song[]>([]);
@@ -113,11 +116,13 @@
   }
 
   /// 只刷新账号状态与最近同步时间（开销小）
-  async function refreshCloudMeta() {
-    status = await providerApi
-      .getStatus('kugou')
+  async function refreshCloudMeta(pid: CloudProviderId = cloudProvider) {
+    const nextStatus = await providerApi
+      .getStatus(pid)
       .catch(() => 'disconnected' as AuthorizationStatus);
-    const history = await providerApi.syncHistory('kugou').catch(() => []);
+    const history = await providerApi.syncHistory(pid).catch(() => []);
+    if (pid !== cloudProvider) return;
+    status = nextStatus;
     lastSyncAt = history.find((h) => h.finishedAt)?.finishedAt ?? null;
     if (status !== 'connected') {
       cloudSongs = [];
@@ -125,24 +130,35 @@
     }
   }
 
-  async function loadCloud() {
+  async function loadCloud(pid: CloudProviderId = cloudProvider) {
     loadingCloud = true;
     try {
-      await refreshCloudMeta();
-      if (status !== 'connected') return;
+      await refreshCloudMeta(pid);
+      if (pid !== cloudProvider || status !== 'connected') return;
 
       const [tracks, playlists] = await Promise.all([
-        providerApi.remoteFavorites('kugou').catch(() => [] as RemoteTrack[]),
-        providerApi.remotePlaylists('kugou').catch(() => [] as RemotePlaylist[]),
+        providerApi.remoteFavorites(pid).catch(() => [] as RemoteTrack[]),
+        providerApi.remotePlaylists(pid).catch(() => [] as RemotePlaylist[]),
       ]);
+      if (pid !== cloudProvider) return;
       cloudSongs = dedupe(tracks.map(mapRemote));
       groups = playlists.map(toGroup);
       await hydrateCloudCovers();
     } catch (e) {
       notify('err', `读取云平台收藏失败：${String(e)}`);
     } finally {
-      loadingCloud = false;
+      if (pid === cloudProvider) loadingCloud = false;
     }
+  }
+
+  function switchCloudProvider(pid: CloudProviderId) {
+    if (pid === cloudProvider) return;
+    cloudProvider = pid;
+    cloudSongs = [];
+    groups = [];
+    favSelectMode = false;
+    favSelectedIds = new Set();
+    void loadCloud(pid);
   }
 
   /// 一个云端歌单 = 一个分组；用 remote_id 做 key，同名歌单不会被合并
@@ -163,9 +179,10 @@
   /// 展开时才拉歌曲：按歌单自身的 remote_id 取映射，不会混入其他歌单
   async function loadGroup(g: CloudGroup) {
     if (g.loaded || g.loading) return;
+    const pid = cloudProvider;
     g.loading = true;
     try {
-      const tracks = await providerApi.remotePlaylistTracks('kugou', g.remoteId);
+      const tracks = await providerApi.remotePlaylistTracks(pid, g.remoteId);
       g.tracks = dedupe(tracks.map(mapRemote));
       await hydrateCovers(g.tracks, (next) => (g.tracks = next));
       g.loaded = true;
@@ -230,7 +247,7 @@
     const ids = list.map((s) => s.remoteId).filter((id): id is string => !!id);
     if (ids.length === 0) return;
     const map = await mediaApi
-      .remoteCoverPaths(ids)
+      .remoteCoverPaths(ids, false, cloudProvider)
       .catch(() => ({}) as Record<string, string>);
     if (Object.keys(map).length === 0) return;
     apply(
@@ -441,9 +458,10 @@
 
   async function syncCloud() {
     syncing = true;
+    const pid = cloudProvider;
     try {
-      const rep = await providerApi.syncKugou();
-      await loadCloud();
+      const rep = pid === 'netease' ? await providerApi.syncNetease() : await providerApi.syncKugou();
+      await loadCloud(pid);
       notify(
         'ok',
         `同步完成：${groups.length} 个云歌单 + ${cloudSongs.length} 首「我喜欢」（新增 ${rep.added} · 更新 ${rep.updated}）`,
@@ -487,8 +505,8 @@
     if (tracks) pickGroup(tracks, g.name);
   }
 
-  /// 播放一组云端歌曲（歌单或「我喜欢」）
-  async function playGroup(list: Song[], label: string, shuffle = false) {
+  /// 播放一组云端歌曲（歌单或「我喜欢」）；遇到 VIP 歌曲由播放引擎自动顺延跳过至歌单结束
+  async function playGroup(list: Song[], label: string, shuffle = false, startRemoteId?: string) {
     const ordered = shuffle ? [...list].sort(() => Math.random() - 0.5) : list;
     const ids = ordered.map((s) => s.remoteId).filter((id): id is string => !!id);
     if (ids.length === 0) {
@@ -496,8 +514,10 @@
       return;
     }
     try {
-      await playerApi.playRemoteIds(ids);
-      notify('ok', `已加入播放队列：${label}（${ids.length} 首）`);
+      await playerApi.playRemoteIds(ids, startRemoteId ?? ids[0], cloudProvider);
+      if (!startRemoteId) {
+        notify('ok', `已加入播放队列：${label}（${ids.length} 首）`);
+      }
     } catch (e) {
       notify('err', `播放失败：${String(e)}`);
     }
@@ -507,7 +527,7 @@
     const ids = list.map((s) => s.remoteId).filter((id): id is string => !!id);
     if (ids.length === 0) return;
     try {
-      await playerApi.queueAddRemote(ids);
+      await playerApi.queueAddRemote(ids, cloudProvider);
       notify('ok', `已加入播放队列：${label}（${ids.length} 首）`);
     } catch (e) {
       notify('err', `加入队列失败：${String(e)}`);
@@ -522,9 +542,15 @@
     pickerSongs = list;
   }
 
-  function playCloudSong(song: Song) {
+  function playCloudSongInList(list: Song[], song: Song, label: string) {
     if (!song.remoteId) return;
-    playerApi.playRemote(song.remoteId).catch((e) => notify('err', `播放失败：${String(e)}`));
+    if (list.length > 1) {
+      void playGroup(list, label, false, song.remoteId);
+    } else {
+      playerApi
+        .playRemote(song.remoteId, song.providerId ?? cloudProvider)
+        .catch((e) => notify('err', `播放失败：${String(e)}`));
+    }
   }
 
   function formatTime(ts: number | null): string {
@@ -533,7 +559,15 @@
   }
 
   onMount(async () => {
-    await Promise.all([loadLocal(), loadCloud()]);
+    const [, kgStatus, neStatus] = await Promise.all([
+      loadLocal(),
+      providerApi.getStatus('kugou').catch(() => 'disconnected' as AuthorizationStatus),
+      providerApi.getStatus('netease').catch(() => 'disconnected' as AuthorizationStatus),
+    ]);
+    if (kgStatus !== 'connected' && neStatus === 'connected') {
+      cloudProvider = 'netease';
+    }
+    await loadCloud(cloudProvider);
   });
 
   $effect(() => {
@@ -655,8 +689,24 @@
   {:else}
     <section class="platform">
       <div class="platform-head">
-        <Cloud size={16} />
-        <span class="platform-name">酷狗音乐</span>
+        <div class="seg-tabs" role="tablist" aria-label="切换云音乐平台">
+          <button
+            class:active={cloudProvider === 'kugou'}
+            role="tab"
+            aria-selected={cloudProvider === 'kugou'}
+            onclick={() => switchCloudProvider('kugou')}
+          >
+            酷狗音乐
+          </button>
+          <button
+            class:active={cloudProvider === 'netease'}
+            role="tab"
+            aria-selected={cloudProvider === 'netease'}
+            onclick={() => switchCloudProvider('netease')}
+          >
+            网易云音乐
+          </button>
+        </div>
         <span class="status" class:ok={status === 'connected'}>
           {status === 'connected' ? '已连接' : status === 'expired' ? '登录已过期' : '未连接'}
         </span>
@@ -670,15 +720,15 @@
             {syncing ? '同步中…' : '同步收藏'}
           </button>
         {:else}
-          <button class="btn" onclick={() => onnavigate?.('kugou')}>去连接</button>
+          <button class="btn" onclick={() => onnavigate?.(cloudProvider)}>去连接</button>
         {/if}
       </div>
 
       {#if status !== 'connected'}
         <div class="empty-platform">
           <Cloud size={24} />
-          <p class="t">尚未连接音乐平台</p>
-          <p class="muted">连接酷狗账号后，可以同步该账号收藏的歌曲与歌单。</p>
+          <p class="t">尚未连接{cloudProviderLabel}</p>
+          <p class="muted">扫码连接{cloudProviderLabel}账号后，可以同步该账号收藏的歌曲与歌单。</p>
         </div>
       {:else if loadingCloud && groups.length === 0 && cloudSongs.length === 0}
         <div class="loading"><Loader2 size={14} class="rm-spin" /> 读取云端数据…</div>
@@ -759,9 +809,9 @@
               selected={favSelectedIds}
               onselect={toggleFavSong}
               emptyText={cloudFeeFilter !== 'all' && cloudSongs.length > 0 ? '当前筛选条件下没有匹配歌曲' : '「我喜欢」还没有歌曲'}
-              emptyDesc={cloudFeeFilter !== 'all' && cloudSongs.length > 0 ? '可切换筛选条件或点击「同步收藏」刷新曲目权益标识' : '点击上方「同步收藏」从酷狗拉取'}
-              onplay={playCloudSong}
-              onqueue={(song) => song.remoteId && playerApi.queueAddRemote([song.remoteId])}
+              emptyDesc={cloudFeeFilter !== 'all' && cloudSongs.length > 0 ? '可切换筛选条件或点击「同步收藏」刷新曲目权益标识' : `点击上方「同步收藏」从${cloudProviderLabel}拉取`}
+              onplay={(song) => playCloudSongInList(filteredCloudFav, song, '我喜欢')}
+              onqueue={(song) => song.remoteId && playerApi.queueAddRemote([song.remoteId], cloudProvider)}
               hideAddFavorite
             />
           {/if}
@@ -865,8 +915,8 @@
                   selected={g.selectedIds}
                   onselect={(song) => toggleGroupSong(g, song)}
                   emptyText={cloudFeeFilter !== 'all' ? '当前筛选条件下该歌单没有匹配歌曲' : '该歌单暂无歌曲'}
-                  onplay={playCloudSong}
-                  onqueue={(song) => song.remoteId && playerApi.queueAddRemote([song.remoteId])}
+                  onplay={(song) => playCloudSongInList(visibleTracks, song, g.name)}
+                  onqueue={(song) => song.remoteId && playerApi.queueAddRemote([song.remoteId], cloudProvider)}
                   hideAddFavorite
                 />
               {/if}
@@ -875,10 +925,10 @@
         {/each}
 
         {#if groups.length === 0}
-          <div class="group-empty">云端还没有歌单；同步后会按酷狗歌单逐个出现。</div>
+          <div class="group-empty">云端还没有歌单；同步后会按{cloudProviderLabel}歌单逐个出现。</div>
         {/if}
 
-        <p class="muted tip">云端收藏为只读同步；取消收藏请到酷狗客户端操作。</p>
+        <p class="muted tip">云端收藏为只读同步；取消收藏请到对应官方客户端操作。</p>
       {/if}
     </section>
   {/if}
@@ -988,10 +1038,6 @@
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
-  }
-  .platform-name {
-    font-weight: 600;
-    font-size: 14px;
   }
   .status {
     font-size: 11px;

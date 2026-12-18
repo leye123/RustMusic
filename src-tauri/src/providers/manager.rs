@@ -9,12 +9,15 @@ use crate::domain::UserProfile;
 use super::capabilities::CapabilityInfo;
 use super::errors::{ProviderError, Result};
 use super::kugou::{community_auth::CommunityAuth, KugouProvider};
+use super::netease::{auth::NeteaseAuth, NeteaseProvider};
 use super::traits::MusicProvider;
 
 pub struct ProviderManager {
     providers: HashMap<String, Arc<dyn MusicProvider>>,
     /// 酷狗社区接口登录（opt-in，非官方授权），单独持有以便命令层访问
     kugou_community_auth: Arc<CommunityAuth>,
+    /// 网易云社区协议登录（纯 Rust 原生直连，仅二维码扫码），单独持有以便命令层访问
+    netease_auth: Arc<NeteaseAuth>,
 }
 
 impl ProviderManager {
@@ -22,15 +25,21 @@ impl ProviderManager {
         let mut manager = Self {
             providers: HashMap::new(),
             kugou_community_auth: Arc::new(CommunityAuth::new()),
+            netease_auth: Arc::new(NeteaseAuth::new()),
         };
-        // 第一阶段仅注册酷狗
         manager.register(Arc::new(KugouProvider::new()));
+        manager.register(Arc::new(NeteaseProvider::new()));
         manager
     }
 
     /// 酷狗社区接口登录实例（opt-in）
     pub fn kugou_community_auth(&self) -> &Arc<CommunityAuth> {
         &self.kugou_community_auth
+    }
+
+    /// 网易云音乐原生直连认证实例
+    pub fn netease_auth(&self) -> &Arc<NeteaseAuth> {
+        &self.netease_auth
     }
 
     /// 注册一个 Provider（新增平台时在此机制下扩展）
@@ -97,7 +106,8 @@ mod tests {
     fn manager_registers_kugou() {
         let m = ProviderManager::new();
         assert!(m.get("kugou").is_some());
-        assert_eq!(m.list_providers().len(), 1);
+        assert!(m.get("netease").is_some());
+        assert_eq!(m.list_providers().len(), 2);
     }
 
     #[tokio::test]

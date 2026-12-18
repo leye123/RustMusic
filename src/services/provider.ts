@@ -67,6 +67,10 @@ export const providerApi = {
   async syncKugou(): Promise<SyncReport> {
     return invoke('sync_kugou');
   },
+  /** 同步网易云云数据（我喜欢的音乐 + 全部歌单），返回真实同步报告 */
+  async syncNetease(): Promise<SyncReport> {
+    return invoke('sync_netease');
+  },
   async remoteFavorites(providerId: string): Promise<RemoteTrack[]> {
     return invoke('get_remote_favorites', { providerId });
   },
@@ -80,6 +84,10 @@ export const providerApi = {
   /** 搜索酷狗歌曲（结果会写入远程表，可直接播放/入队） */
   async searchSongs(keyword: string, limit = 30): Promise<RemoteTrack[]> {
     return invoke('search_kugou_songs', { keyword, limit });
+  },
+  /** 搜索网易云歌曲（结果会写入远程表，可直接播放/入队） */
+  async searchNeteaseSongs(keyword: string, limit = 30): Promise<RemoteTrack[]> {
+    return invoke('search_netease_songs', { keyword, limit });
   },
   /** 某个云歌单内的歌曲（按云端顺序） */
   async remotePlaylistTracks(providerId: string, playlistRemoteId: string): Promise<RemoteTrack[]> {

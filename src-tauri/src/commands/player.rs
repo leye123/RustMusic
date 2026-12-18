@@ -234,7 +234,7 @@ pub fn get_recently_played(state: State<'_, AppState>, limit: i64) -> Result<Vec
         // 查询失败不能静默吞掉，否则界面看起来像"历史被清空"
         Err(e) => eprintln!("[recent] 读取本地播放历史失败: {}", e),
     }
-    match sync_repo::recently_played_remote(&conn, "kugou", limit) {
+    match sync_repo::recently_played_remote_all(&conn, limit) {
         Ok(remote) => {
             for (track, played_at) in remote {
                 merged.push((played_at, remote_track_to_song(&track)));
@@ -247,35 +247,44 @@ pub fn get_recently_played(state: State<'_, AppState>, limit: i64) -> Result<Vec
     Ok(merged.into_iter().map(|(_, s)| s).collect())
 }
 
-/// 播放云端歌曲：解析酷狗播放地址 → 下载到本地缓存 → 交给本地解码引擎。
+/// 播放云端歌曲：按平台（酷狗 / 网易云）解析直链 → 下载到本地缓存 → 交给本地解码引擎。
 ///
 /// 复用现有播放链路的好处是进度、seek、音量、播放模式全部无需改动；
-/// 缓存文件名按歌曲 hash 固定，重复播放不会重复下载。
+/// 缓存文件名按平台与歌曲标识固定，重复播放不会重复下载。
 #[tauri::command]
 pub async fn play_remote_song(
     app: AppHandle,
     state: State<'_, AppState>,
     remote_id: String,
+    provider_id: Option<String>,
 ) -> Result<PlayerState, String> {
     let track = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        sync_repo::find_remote_track(&conn, "kugou", &remote_id)
-            .map_err(|e| e.to_string())?
+        if let Some(ref pid) = provider_id {
+            sync_repo::find_remote_track(&conn, pid, &remote_id).map_err(|e| e.to_string())?
+        } else {
+            sync_repo::find_remote_track_any(&conn, &remote_id).map_err(|e| e.to_string())?
+        }
     }
-    .ok_or_else(|| "未找到该云端歌曲，请先在「我的收藏 → 酷狗」同步".to_string())?;
+    .ok_or_else(|| "未找到该云端歌曲，请先在对应平台页同步或重新搜索".to_string())?;
 
-    let auth = state.providers.kugou_community_auth();
-
-    // 解析直链 + 下载缓存（内部会补 MixSongID 并做 hash 规范化）
     let cache_dir = playback::audio_cache_dir(&state.data_dir);
-    let file = playback::ensure_cached_audio_async(
-        auth,
-        &state.db,
-        &cache_dir,
-        &track.remote_id,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let file = if track.provider_id == "netease" {
+        let auth = state.providers.netease_auth();
+        crate::providers::netease::playback::ensure_cached_audio_async(
+            auth,
+            &state.db,
+            &cache_dir,
+            &track.remote_id,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        let auth = state.providers.kugou_community_auth();
+        playback::ensure_cached_audio_async(auth, &state.db, &cache_dir, &track.remote_id)
+            .await
+            .map_err(|e| e.to_string())?
+    };
 
     // 云端歌曲使用稳定的负数 id，避免与本地歌曲 id 冲突
     let song = Song {
@@ -433,18 +442,20 @@ pub fn play_local_ids(
     Ok(ps)
 }
 
-/// 播放一批云端歌曲：整队列入队，引擎在切到某首时才解析并缓存
+/// 播放一批云端歌曲：整队列入队，引擎在切到某首时才解析并缓存（遇到 VIP 曲目自动跳过至下一首）
 #[tauri::command]
 pub async fn play_remote_ids(
     app: AppHandle,
     state: State<'_, AppState>,
     remote_ids: Vec<String>,
     start_remote_id: Option<String>,
+    provider_id: Option<String>,
 ) -> Result<PlayerState, String> {
+    let provider = provider_id.unwrap_or_else(|| "kugou".to_string());
     let tracks = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
         // 批量查询：按传入顺序取用，保留重复项（重复曲目在队列里是合法的）
-        let map = sync_repo::find_remote_tracks(&conn, "kugou", &remote_ids)
+        let map = sync_repo::find_remote_tracks(&conn, &provider, &remote_ids)
             .map_err(|e| e.to_string())?;
         remote_ids
             .iter()
@@ -452,24 +463,14 @@ pub async fn play_remote_ids(
             .collect::<Vec<_>>()
     };
     if tracks.is_empty() {
-        return Err("没有可播放的云端歌曲，请先在「我的收藏 → 酷狗」同步".to_string());
+        return Err("没有可播放的云端歌曲，请先在对应平台同步或重新搜索".to_string());
     }
     let songs: Vec<Song> = tracks.iter().map(remote_track_to_song).collect();
     let start = start_remote_id
         .and_then(|rid| songs.iter().position(|s| s.remote_id.as_deref() == Some(rid.as_str())))
         .unwrap_or(0);
-    // 预缓存起始曲目：避免解码线程在切歌时长时间阻塞（其余曲目在切到时按需缓存）
-    if let Some(rid) = songs.get(start).and_then(|s| s.remote_id.clone()) {
-        let auth = state.providers.kugou_community_auth();
-        let dir = playback::audio_cache_dir(&state.data_dir);
-        // 限时预缓存：解析不到就交给引擎按"跳过"策略处理，不阻塞界面
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(6),
-            playback::ensure_cached_audio_async(auth, &state.db, &dir, &rid),
-        )
-        .await;
-    }
-    // 阻塞发送挪到阻塞线程池（理由同 play_remote_song）；契约不变。
+    // PlayQueue 会在引擎控制线程异步解析并缓存（且自动跳过 VIP 曲目），
+    // 不再在此处做 6 秒即掐断的重复预缓存，避免中途丢弃已下字节并触发二次重下。
     let app_for_audio = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_for_audio.state::<AppState>();
@@ -563,11 +564,13 @@ pub fn queue_add_remote(
     app: AppHandle,
     state: State<'_, AppState>,
     remote_ids: Vec<String>,
+    provider_id: Option<String>,
 ) -> Result<PlayerState, String> {
+    let provider = provider_id.unwrap_or_else(|| "kugou".to_string());
     let mut queue = state.queue();
     let tracks = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        let map = sync_repo::find_remote_tracks(&conn, "kugou", &remote_ids)
+        let map = sync_repo::find_remote_tracks(&conn, &provider, &remote_ids)
             .map_err(|e| e.to_string())?;
         remote_ids
             .iter()

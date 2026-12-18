@@ -24,8 +24,10 @@ pub struct AppSettings {
     pub output_device: String,
     /// ReplayGain 模式：off / track / album
     pub replaygain_mode: String,
-    /// 云端默认播放音质：128（标准）/ 320（高品质）/ flac（无损）/ high（Hi-Res）
+    /// 酷狗云端默认播放音质：128（标准）/ 320（高品质）/ flac（无损）/ high（Hi-Res）
     pub audio_quality: String,
+    /// 网易云端默认播放音质：128（标准）/ 320（极高）/ flac（无损）/ high（Hi-Res）
+    pub netease_audio_quality: String,
 }
 
 fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
@@ -44,6 +46,7 @@ fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
                 .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
         )
         .to_string(),
+        netease_audio_quality: crate::providers::netease::playback::preferred_netease_quality(&conn),
     })
 }
 
@@ -186,7 +189,7 @@ pub fn set_replaygain_mode(
     Ok(parsed.as_key().to_string())
 }
 
-/// 设置云端播放音质档位（128 / 320 / flac / high），下一次解析云端曲目时生效
+/// 设置酷狗云端播放音质档位（128 / 320 / flac / high），下一次解析酷狗曲目时生效
 #[tauri::command]
 pub fn set_audio_quality(
     state: State<'_, AppState>,
@@ -199,6 +202,23 @@ pub fn set_audio_quality(
         .lock()
         .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
     settings_repo::set(&conn, "audio_quality", normalized)
+        .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    Ok(normalized.to_string())
+}
+
+/// 设置网易云端播放音质档位（128 / 320 / flac / high），下一次解析网易云曲目时生效
+#[tauri::command]
+pub fn set_netease_audio_quality(
+    state: State<'_, AppState>,
+    quality: String,
+) -> Result<String, AppError> {
+    let normalized = crate::providers::kugou::playback::normalize_audio_quality(&quality);
+    let conn = state
+        .db
+        .conn
+        .lock()
+        .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+    settings_repo::set(&conn, "netease_audio_quality", normalized)
         .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
     Ok(normalized.to_string())
 }

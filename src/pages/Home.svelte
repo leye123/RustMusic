@@ -81,7 +81,7 @@
 
   function play(song: Song) {
     if (song.sourceType === 'remote' && song.remoteId) {
-      playerApi.playRemote(song.remoteId).catch((e) => noticeStore.show(String(e)));
+      playerApi.playRemote(song.remoteId, song.providerId).catch((e) => noticeStore.show(String(e)));
     } else if (song.id > 0) {
       playerApi.playSong(song.id).catch((e) => noticeStore.show(String(e)));
     }
@@ -89,13 +89,19 @@
 
   function playAll(list: Song[]) {
     const locals = list.filter((s) => s.sourceType === 'local' && s.id > 0).map((s) => s.id);
-    const remotes = list.filter((s) => s.sourceType === 'remote' && s.remoteId).map((s) => s.remoteId!);
     if (locals.length > 0) {
       playerApi.playLocalIds(locals).catch(console.error);
       return;
     }
-    if (remotes.length > 0) {
-      playerApi.playRemoteIds(remotes).catch(console.error);
+    const firstRemote = list.find((s) => s.sourceType === 'remote' && s.remoteId);
+    if (firstRemote) {
+      const pid = firstRemote.providerId || 'kugou';
+      const remotes = list
+        .filter((s) => s.sourceType === 'remote' && s.remoteId && (s.providerId || 'kugou') === pid)
+        .map((s) => s.remoteId!);
+      if (remotes.length > 0) {
+        playerApi.playRemoteIds(remotes, remotes[0], pid).catch(console.error);
+      }
     }
   }
 

@@ -1051,7 +1051,7 @@ fn control_loop(
                         source = open_with_skip(
                             &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
                         );
-                        state.playing.store(true, Ordering::Relaxed);
+                        state.playing.store(source.is_some(), Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
                     }
@@ -1063,7 +1063,7 @@ fn control_loop(
                         source = open_with_skip(
                             &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
                         );
-                        state.playing.store(true, Ordering::Relaxed);
+                        state.playing.store(source.is_some(), Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
                     }
@@ -1075,7 +1075,7 @@ fn control_loop(
                         source = open_with_skip(
                             &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
                         );
-                        state.playing.store(true, Ordering::Relaxed);
+                        state.playing.store(source.is_some(), Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
                     }
@@ -1320,8 +1320,15 @@ fn control_loop(
     }
 }
 
-/// 打开当前歌曲；若该曲无法播放（本地文件丢失 / 云端受版权限制），
-/// 自动跳到下一首并通知 UI，最多尝试整队列一遍，避免死循环。
+/// 打开当前歌曲；若该曲无法播放（本地文件丢失 / 云端受版权或 VIP 限制），
+/// 自动跳到下一首并通知 UI。
+///
+/// 跳过规则：
+/// - 频控 / 登录失效：立即暂停并提示（继续跳过只会加重风控）；
+/// - 非 VIP 账号遇到 VIP 曲目（`BlockReason::VipRequired`）：不受 `MAX_CONSECUTIVE_SKIP`
+///   8 首上限限制，一直自动顺延跳过至下一首可播曲目，直到歌单结束（顺播到末尾或整队列
+///   全遍历一遍后停止，绝不死循环）；
+/// - 其他可跳过故障（损坏文件 / 未知错误等）：连续超过 `MAX_CONSECUTIVE_SKIP` 时暂停保护。
 fn open_with_skip(
     queue: &mut PlayQueue,
     ring: &PcmRingBuffer,
@@ -1332,12 +1339,33 @@ fn open_with_skip(
     target: TargetFormat,
 ) -> Option<PlaybackSource> {
     let total = queue.songs.len().max(1);
-    // 连续失败上限：避免整张歌单都不可播时长时间没有声音
+    // 非 VIP 连续故障上限：避免整张损坏歌单长时间无声空转
     const MAX_CONSECUTIVE_SKIP: usize = 8;
     let mut attempts = 0usize;
+    let mut non_vip_attempts = 0usize;
+    let mut vip_skips = 0usize;
+    let mut last_vip_msg: Option<String> = None;
+
+    let emit_notice = |msg: String| {
+        if let Ok(slot) = error_cb.lock() {
+            if let Some(cb) = slot.as_ref() {
+                cb(msg);
+            }
+        }
+    };
+
     loop {
         match open_current(queue, ring, state, meta, resolver, target) {
-            OpenOutcome::Opened(dec) => return Some(dec),
+            OpenOutcome::Opened(dec) => {
+                if vip_skips == 1 {
+                    if let Some(msg) = last_vip_msg {
+                        emit_notice(msg);
+                    }
+                } else if vip_skips > 1 {
+                    emit_notice(format!("已自动跳过 {} 首 VIP 歌曲，继续播放下一首可播曲目", vip_skips));
+                }
+                return Some(dec);
+            }
             OpenOutcome::Failed(block) => {
                 attempts += 1;
 
@@ -1349,14 +1377,15 @@ fn open_with_skip(
                         );
                         eprintln!("[audio] {}", msg);
                         state.playing.store(false, Ordering::Relaxed);
-                        if let Ok(slot) = error_cb.lock() {
-                            if let Some(cb) = slot.as_ref() {
-                                cb(msg);
-                            }
-                        }
+                        emit_notice(msg);
                         return None;
                     }
                 }
+
+                let is_vip = matches!(
+                    block.as_ref().map(|b| b.reason),
+                    Some(BlockReason::VipRequired)
+                );
 
                 // 可跳过的原因（版权 / 会员 / 加密格式 / 未知）：提示后切下一首
                 if let Some(song) = queue.current_song() {
@@ -1379,22 +1408,42 @@ fn open_with_skip(
                         }
                     };
                     eprintln!("[audio] {}", msg);
-                    if let Ok(slot) = error_cb.lock() {
-                        if let Some(cb) = slot.as_ref() {
-                            cb(msg);
-                        }
+                    if is_vip {
+                        vip_skips += 1;
+                        last_vip_msg = Some(msg);
+                    } else {
+                        non_vip_attempts += 1;
+                        emit_notice(msg);
                     }
+                } else if is_vip {
+                    vip_skips += 1;
+                } else {
+                    non_vip_attempts += 1;
                 }
 
-                if attempts >= MAX_CONSECUTIVE_SKIP {
-                    if let Ok(slot) = error_cb.lock() {
-                        if let Some(cb) = slot.as_ref() {
-                            cb("连续多首歌曲无法播放，已暂停播放（可查看每首的失败原因）".to_string());
-                        }
-                    }
+                if !is_vip && non_vip_attempts >= MAX_CONSECUTIVE_SKIP {
+                    state.playing.store(false, Ordering::Relaxed);
+                    emit_notice(
+                        "连续多首歌曲无法播放，已暂停播放（可查看每首的失败原因）".to_string(),
+                    );
                     return None;
                 }
-                if attempts >= total || queue.next().is_none() {
+
+                // 顺序播放模式下到达歌单最后一首即止，不回绕到开头
+                let at_sequential_end = queue.mode == PlayMode::Sequential
+                    && queue
+                        .current
+                        .map(|idx| idx + 1 >= queue.songs.len())
+                        .unwrap_or(true);
+
+                if at_sequential_end || attempts >= total || queue.next().is_none() {
+                    state.playing.store(false, Ordering::Relaxed);
+                    if vip_skips > 0 {
+                        emit_notice(format!(
+                            "已跳过 {} 首 VIP 歌曲，歌单内已无更多可播曲目",
+                            vip_skips
+                        ));
+                    }
                     return None;
                 }
             }
@@ -2348,5 +2397,137 @@ mod duration_correction_tests {
         assert_eq!(corrected_duration_ms(299_000, 332_000), Some(332_000));
         // 反向：元数据比实际长 10 秒
         assert_eq!(corrected_duration_ms(300_000, 290_000), Some(290_000));
+    }
+}
+
+#[cfg(test)]
+mod vip_skip_tests {
+    use super::*;
+    use crate::domain::song::SourceType;
+
+    fn tiny_wav(path: &std::path::Path) {
+        let sr: u32 = 44100;
+        let samples: usize = 4410; // 0.1s 静音单声道 16-bit PCM
+        let data_bytes = (samples * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        buf.resize(44 + data_bytes as usize, 0);
+        std::fs::write(path, buf).unwrap();
+    }
+
+    fn remote_song(id: i64, remote_id: &str) -> Song {
+        Song {
+            id,
+            title: format!("Track {}", remote_id),
+            artist: "Tester".into(),
+            album: String::new(),
+            duration: 180,
+            cover_path: None,
+            source_type: SourceType::Remote,
+            provider_id: Some("netease".into()),
+            remote_id: Some(remote_id.into()),
+            local_path: None,
+            file_mtime: None,
+            file_size: None,
+            created_at: 0,
+        }
+    }
+
+    fn test_state() -> Arc<PlayerStateInner> {
+        Arc::new(PlayerStateInner {
+            playing: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
+            volume: AtomicU32::new(80),
+            sample_rate: AtomicU32::new(48000),
+            channels: AtomicU32::new(2),
+            duration_ms: AtomicU64::new(0),
+            seek_offset_ms: AtomicU64::new(0),
+            position_ms: AtomicU64::new(0),
+            mode: AtomicU32::new(0),
+            src_sample_rate: AtomicU32::new(0),
+            src_bits: AtomicU32::new(0),
+            level: AtomicU32::new(0),
+            current_path: std::sync::Mutex::new(None),
+            rg_gain: AtomicU32::new(1.0f32.to_bits()),
+            rg_mode: AtomicU32::new(0),
+        })
+    }
+
+    #[test]
+    fn skips_more_than_8_consecutive_vip_songs_to_reach_free_track() {
+        let wav = std::env::temp_dir().join(format!("rm_vip_skip_{}.wav", std::process::id()));
+        tiny_wav(&wav);
+        let wav_for_res = wav.clone();
+
+        let mut songs: Vec<Song> = (0..12)
+            .map(|i| remote_song(-1_000_100 - i, &format!("vip_{}", i)))
+            .collect();
+        songs.push(remote_song(-1_000_999, "free_last"));
+
+        let mut queue = PlayQueue::new();
+        queue.set_mode(PlayMode::Sequential);
+        queue.set_songs(songs, Some(0));
+
+        let ring = PcmRingBuffer::new(1024);
+        let state = test_state();
+        let meta = std::sync::Mutex::new((String::new(), String::new(), 0usize, None));
+        let notices: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notices_cb = notices.clone();
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> = Arc::new(std::sync::Mutex::new(
+            Some(Box::new(move |m| {
+                notices_cb.lock().unwrap().push(m);
+            })),
+        ));
+        let resolver: Option<RemoteResolver> = Some(Arc::new(move |_pid, rid| {
+            if rid.starts_with("vip_") {
+                Err(PlaybackBlock::vip("需网易云黑胶 VIP"))
+            } else {
+                Ok(wav_for_res.clone())
+            }
+        }));
+        let target = TargetFormat { sample_rate: 48000, channels: 2 };
+
+        let opened = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target);
+        assert!(opened.is_some(), "跳过 12 首 VIP 后应成功播放第 13 首免费歌曲");
+        assert_eq!(queue.current, Some(12));
+        let msgs = notices.lock().unwrap();
+        assert_eq!(msgs.len(), 1, "连续跳过多首 VIP 应合并为单条汇总提示，避免弹窗刷屏");
+        assert!(msgs[0].contains("12"));
+
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn all_vip_playlist_stops_cleanly_at_end() {
+        let songs: Vec<Song> = (0..11)
+            .map(|i| remote_song(-1_000_200 - i, &format!("vip_{}", i)))
+            .collect();
+        let mut queue = PlayQueue::new();
+        queue.set_mode(PlayMode::Sequential);
+        queue.set_songs(songs, Some(0));
+
+        let ring = PcmRingBuffer::new(1024);
+        let state = test_state();
+        let meta = std::sync::Mutex::new((String::new(), String::new(), 0usize, None));
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let resolver: Option<RemoteResolver> =
+            Some(Arc::new(|_pid, _rid| Err(PlaybackBlock::vip("需黑胶 VIP"))));
+        let target = TargetFormat { sample_rate: 48000, channels: 2 };
+
+        let opened = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target);
+        assert!(opened.is_none());
+        assert!(!state.playing.load(Ordering::Relaxed), "整张歌单均为 VIP 时应停止播放");
     }
 }

@@ -104,3 +104,58 @@ pub async fn qr_check_state(
     state.providers.kugou_community_auth().check_qr_code(&info).await
         .map_err(|e| e.to_app_error())
 }
+
+// ===== 网易云音乐（仅二维码扫码登录，原生直连） =====
+
+#[tauri::command]
+pub fn netease_get_community_login_enabled(state: State<'_, AppState>) -> bool {
+    state.providers.netease_auth().is_enabled()
+}
+
+#[tauri::command]
+pub fn netease_set_community_login_enabled(state: State<'_, AppState>, enabled: bool) {
+    state.providers.netease_auth().set_enabled(enabled);
+}
+
+#[tauri::command]
+pub fn netease_get_login_session(state: State<'_, AppState>) -> Option<LoginSession> {
+    state.providers.netease_auth().session_info().map(|(id, name)| LoginSession {
+        user_id: id,
+        user_name: name,
+    })
+}
+
+#[tauri::command]
+pub async fn netease_get_login_session_status(
+    state: State<'_, AppState>,
+) -> Result<SessionStatus, AppError> {
+    Ok(state.providers.netease_auth().session_status().await)
+}
+
+#[tauri::command]
+pub fn netease_logout(state: State<'_, AppState>) {
+    state.providers.netease_auth().logout();
+}
+
+#[tauri::command]
+pub async fn netease_qr_get_code(state: State<'_, AppState>) -> Result<QrCodeInfo, AppError> {
+    state
+        .providers
+        .netease_auth()
+        .get_qr_code()
+        .await
+        .map_err(|e| e.to_app_error())
+}
+
+#[tauri::command]
+pub async fn netease_qr_check_state(
+    state: State<'_, AppState>,
+    info: QrCodeInfo,
+) -> Result<QrCheckResult, AppError> {
+    state
+        .providers
+        .netease_auth()
+        .check_qr_code(&info)
+        .await
+        .map_err(|e| e.to_app_error())
+}

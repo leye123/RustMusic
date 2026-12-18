@@ -246,18 +246,7 @@ pub struct SyncData {
     pub favorite_track_ids: Vec<String>,
 }
 
-/// 酷狗云同步：读取「我喜欢」+ 用户歌单，写入本地 remote_* 表。
-///
-/// 网络请求在拿数据库锁之前完成，避免长时间持锁阻塞界面；
-/// 写入阶段复用 sync_snapshot（去重 / 失效标记 / 同步历史）。
-pub async fn sync_kugou_cloud(
-    db: &crate::database::Db,
-    auth: &crate::providers::kugou::community_auth::CommunityAuth,
-    provider_id: &str,
-    on_progress: impl FnMut(&str, usize, usize),
-) -> Result<SyncReport> {
-    let snapshot = auth.fetch_cloud_snapshot(on_progress).await?;
-
+fn snapshot_to_sync_data(snapshot: crate::providers::kugou::cloud::CloudSnapshot) -> SyncData {
     let favorite_track_ids: Vec<String> = snapshot
         .favorites
         .iter()
@@ -286,16 +275,44 @@ pub async fn sync_kugou_cloud(
     let mut seen = std::collections::HashSet::new();
     tracks.retain(|t| seen.insert(t.remote_id.clone()));
 
-    let data = SyncData {
+    SyncData {
         tracks,
         playlists,
         playlist_tracks,
         favorite_track_ids,
-    };
+    }
+}
+
+/// 酷狗云同步：读取「我喜欢」+ 用户歌单，写入本地 remote_* 表。
+///
+/// 网络请求在拿数据库锁之前完成，避免长时间持锁阻塞界面；
+/// 写入阶段复用 sync_snapshot（去重 / 失效标记 / 同步历史）。
+pub async fn sync_kugou_cloud(
+    db: &crate::database::Db,
+    auth: &crate::providers::kugou::community_auth::CommunityAuth,
+    provider_id: &str,
+    on_progress: impl FnMut(&str, usize, usize),
+) -> Result<SyncReport> {
+    let snapshot = auth.fetch_cloud_snapshot(on_progress).await?;
+    let data = snapshot_to_sync_data(snapshot);
 
     let conn = db.conn.lock().map_err(|e| ProviderError::Sync(e.to_string()))?;
     let cancel = Arc::new(AtomicBool::new(false));
     sync_snapshot(&conn, provider_id, &cancel, |_| {}, || Ok(data))
+}
+
+/// 网易云音乐云同步：读取「我喜欢的音乐」+ 全部自建/收藏歌单，写入本地 remote_* 表。
+pub async fn sync_netease_cloud(
+    db: &crate::database::Db,
+    auth: &crate::providers::netease::auth::NeteaseAuth,
+    on_progress: impl FnMut(&str, usize, usize),
+) -> Result<SyncReport> {
+    let snapshot = auth.fetch_cloud_snapshot(on_progress).await?;
+    let data = snapshot_to_sync_data(snapshot);
+
+    let conn = db.conn.lock().map_err(|e| ProviderError::Sync(e.to_string()))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    sync_snapshot(&conn, "netease", &cancel, |_| {}, || Ok(data))
 }
 
 #[cfg(test)]

@@ -81,3 +81,28 @@ export const authApi = {
     return invoke('qr_check_state', { info });
   },
 };
+
+/** 网易云音乐原生直连认证 API（仅二维码扫码登录） */
+export const neteaseAuthApi = {
+  async isCommunityLoginEnabled(): Promise<boolean> {
+    return invoke('netease_get_community_login_enabled');
+  },
+  async setCommunityLoginEnabled(enabled: boolean): Promise<void> {
+    return invoke('netease_set_community_login_enabled', { enabled });
+  },
+  async getSession(): Promise<LoginSession | null> {
+    return invoke('netease_get_login_session');
+  },
+  async getSessionStatus(): Promise<SessionStatus> {
+    return invoke('netease_get_login_session_status');
+  },
+  async logout(): Promise<void> {
+    return invoke('netease_logout');
+  },
+  async qrGetCode(): Promise<QrCodeInfo> {
+    return invoke('netease_qr_get_code');
+  },
+  async qrCheckState(info: QrCodeInfo): Promise<QrCheckResult> {
+    return invoke('netease_qr_check_state', { info });
+  },
+};

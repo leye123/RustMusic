@@ -18,8 +18,10 @@ pub async fn get_provider_status(
     state: State<'_, AppState>,
     provider_id: String,
 ) -> Result<AuthorizationStatus, AppError> {
-    // 酷狗的"已连接"状态由社区登录会话决定（官方授权仍未开放）
     if provider_id == "kugou" && state.providers.kugou_community_auth().has_session() {
+        return Ok(AuthorizationStatus::Connected);
+    }
+    if provider_id == "netease" && state.providers.netease_auth().has_session() {
         return Ok(AuthorizationStatus::Connected);
     }
     let p = state.providers.get(&provider_id)
@@ -42,6 +44,8 @@ pub async fn provider_logout(
 ) -> Result<(), AppError> {
     if provider_id == "kugou" {
         state.providers.kugou_community_auth().logout();
+    } else if provider_id == "netease" {
+        state.providers.netease_auth().logout();
     }
     state.providers.logout(&provider_id).await.map_err(|e| e.to_app_error())
 }
@@ -74,6 +78,28 @@ pub async fn provider_sync(
                     );
                 },
             )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_app_error());
+        }
+    }
+    if provider_id == "netease" {
+        let auth = state.providers.netease_auth();
+        if auth.has_session() {
+            let handle = app.clone();
+            return crate::services::sync::sync_netease_cloud(&state.db, auth, move |name, done, total| {
+                let _ = tauri::Emitter::emit(
+                    &handle,
+                    "sync-progress",
+                    serde_json::json!({
+                        "providerId": "netease",
+                        "stage": "playlists",
+                        "name": name,
+                        "done": done,
+                        "total": total,
+                    }),
+                );
+            })
             .await
             .map(|_| ())
             .map_err(|e| e.to_app_error());

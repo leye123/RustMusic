@@ -82,21 +82,25 @@ impl BlockReason {
                 if detail.is_empty() { String::new() } else { format!("（{}）", detail) }
             ),
             BlockReason::VipRequired => format!(
-                "「{}」需要酷狗会员或付费权益，当前账号暂未识别到有效权益{}",
+                "「{}」需要平台 VIP 会员或付费权益，当前账号暂未识别到有效权益{}",
                 title,
                 if detail.is_empty() { String::new() } else { format!("（{}）", detail) }
             ),
             BlockReason::RateLimited => format!(
-                "酷狗接口请求过于频繁（触发风控），已暂停播放，请稍后再试{}",
+                "平台接口请求过于频繁（触发风控），已暂停播放，请稍后再试{}",
                 if detail.is_empty() { String::new() } else { format!("（{}）", detail) }
             ),
-            BlockReason::AuthRequired => "酷狗登录态已失效，请重新登录后再播放".to_string(),
+            BlockReason::AuthRequired => "云端登录态已失效，请重新扫码登录后再播放".to_string(),
             BlockReason::UnsupportedFormat => format!(
                 "「{}」仅提供加密格式（.mgg），本地播放器暂不支持{}",
                 title,
                 if detail.is_empty() { String::new() } else { format!("（{}）", detail) }
             ),
-            BlockReason::Network => format!("网络异常，暂时无法获取「{}」的播放地址", title),
+            BlockReason::Network => format!(
+                "网络异常，暂时无法获取「{}」的播放地址{}",
+                title,
+                if detail.is_empty() { String::new() } else { format!("（{}）", detail) }
+            ),
             BlockReason::Unknown => format!(
                 "「{}」无法播放{}",
                 title,
@@ -192,10 +196,10 @@ mod tests {
         let copyright = PlaybackBlock::copyright("status=0").user_message("某歌");
         assert!(copyright.contains("版权"), "{}", copyright);
         assert!(copyright.contains("与你的会员身份无关"), "{}", copyright);
-        assert!(!copyright.contains("需要酷狗会员"), "{}", copyright);
+        assert!(!copyright.contains("需要平台 VIP 会员"), "{}", copyright);
 
         let vip = PlaybackBlock::vip("仅返回试听片段").user_message("某歌");
-        assert!(vip.contains("需要酷狗会员"), "{}", vip);
+        assert!(vip.contains("需要平台 VIP 会员"), "{}", vip);
         assert!(!vip.contains("与你的会员身份无关"), "{}", vip);
     }
 

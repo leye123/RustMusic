@@ -22,8 +22,13 @@ export const mediaApi = {
   async remoteCoverPaths(
     remoteIds: string[],
     prefetch = false,
+    providerId?: string | null,
   ): Promise<Record<string, string>> {
-    return invoke('remote_cover_paths', { remoteIds, prefetch });
+    return invoke('remote_cover_paths', {
+      remoteIds,
+      prefetch,
+      providerId: providerId ?? null,
+    });
   },
   /** 歌词时间轴偏移（毫秒）：用户手动微调，按歌曲持久化 */
   async getLyricOffset(songId: number): Promise<number> {
@@ -34,7 +39,7 @@ export const mediaApi = {
     return invoke('set_lyric_offset', { songId, offsetMs });
   },
   /** 把云端封面预下载到本地缓存，返回新缓存数量 */
-  async prefetchRemoteCovers(limit = 120): Promise<number> {
-    return invoke('prefetch_remote_covers', { limit });
+  async prefetchRemoteCovers(limit = 120, providerId?: string | null): Promise<number> {
+    return invoke('prefetch_remote_covers', { limit, providerId: providerId ?? null });
   },
 };

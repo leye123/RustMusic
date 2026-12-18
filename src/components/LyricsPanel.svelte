@@ -6,6 +6,7 @@
   } from '@lucide/svelte';
   import AlbumBackdrop from './AlbumBackdrop.svelte';
   import { visualStore, QUALITY_LABEL } from '../stores/visual.svelte';
+  import { themeStore } from '../stores/theme.svelte';
   import { mediaApi } from '../services/media';
 
   import AudioVisualizer from './visualizer/AudioVisualizer.svelte';
@@ -336,7 +337,11 @@
 
 <svelte:window onkeydown={(e) => { if (e.key === 'Escape') onclose(); }} />
 
-<div class="stage" style={ambience ? `--halo:${ambience.primary};--halo-2:${ambience.accent}` : ''}>
+<div
+  class="stage"
+  class:is-light={themeStore.resolved === 'light'}
+  style={ambience ? `--halo:${ambience.primary};--halo-2:${ambience.accent}` : ''}
+>
   <AlbumBackdrop />
 
   <!-- 全幅沉浸布局：无黑框囚笼，画布与氛围融为一体 -->
@@ -391,10 +396,11 @@
     <div class="stage-body" class:is-lyrics={mode === 'lyrics'}>
       {#if mode === 'art'}
         <div class="art-slot">
+          <!-- 外层仅负责 3D 鼠标倾斜与稳定阴影，内层仅负责黑胶旋转，避免 transform 相互覆盖导致悬停回弹 -->
           <div
-            class="artwork"
+            class="art-tilt"
             class:vinyl={visualStore.vinyl}
-            class:playing={ps.playing}
+            class:tilting={artTilt && (tiltX !== 0 || tiltY !== 0)}
             role="img"
             aria-label={ps.currentSongTitle ? `${ps.currentSongTitle} 的专辑封面` : '专辑封面'}
             onmousemove={artTilt ? onArtMove : null}
@@ -403,11 +409,17 @@
               ? `transform: perspective(900px) rotateX(${tiltX}deg) rotateY(${tiltY}deg)`
               : ''}
           >
-            {#if cover}
-              <img src={cover} alt="专辑封面" />
-            {:else}
-              <Music2 size={64} strokeWidth={1.2} />
-            {/if}
+            <div
+              class="artwork"
+              class:vinyl={visualStore.vinyl}
+              class:playing={ps.playing}
+            >
+              {#if cover}
+                <img src={cover} alt="专辑封面" />
+              {:else}
+                <Music2 size={64} strokeWidth={1.2} />
+              {/if}
+            </div>
           </div>
         </div>
 
@@ -447,7 +459,7 @@
       {:else}
         <!-- 歌词模式：宽屏左侧展示迷你封面与曲目锚点，右侧全高同步歌词 -->
         <aside class="lyrics-side">
-          <div class="side-art" class:vinyl={visualStore.vinyl}>
+          <div class="side-art" class:vinyl={visualStore.vinyl} class:playing={ps.playing}>
             {#if cover}
               <img src={cover} alt="专辑封面" />
             {:else}
@@ -464,7 +476,7 @@
               <div class="lyrics-empty">
                 <Disc3 size={34} strokeWidth={1.3} />
                 <p class="empty-title">暂无同步歌词</p>
-                <p class="empty-desc">本地歌曲会自动读取同名 .lrc；酷狗歌曲播放时自动在线获取并缓存。</p>
+                <p class="empty-desc">本地歌曲会自动读取同名 .lrc；云端歌曲（酷狗 / 网易云）播放时自动在线获取并缓存。</p>
               </div>
             {:else}
               <div class="lyric-tools">
@@ -560,10 +572,48 @@
 
 <style>
   .stage {
+    --imm-text: #ffffff;
+    --imm-text-sub: rgba(255, 255, 255, 0.72);
+    --imm-text-muted: rgba(255, 255, 255, 0.56);
+    --imm-surface: rgba(255, 255, 255, 0.08);
+    --imm-surface-hover: rgba(255, 255, 255, 0.16);
+    --imm-surface-soft: rgba(255, 255, 255, 0.06);
+    --imm-dock: rgba(var(--rgb-panel), 0.56);
+    --imm-border: rgba(255, 255, 255, 0.14);
+    --imm-border-soft: rgba(255, 255, 255, 0.1);
+    --imm-track: rgba(255, 255, 255, 0.18);
+    --imm-art-shadow:
+      0 20px 42px -12px rgba(0, 0, 0, 0.62),
+      0 0 38px -8px color-mix(in srgb, var(--accent) 46%, var(--halo, var(--accent)));
+    --imm-side-shadow: 0 16px 34px -10px rgba(0, 0, 0, 0.55);
+    --imm-knob-ring: rgba(255, 255, 255, 0.9);
+    --imm-lyric-color: rgba(255, 255, 255, 0.84);
+    --imm-lyric-glow: 0 0 24px color-mix(in srgb, var(--accent) 36%, transparent);
+
     position: relative;
     height: 100%;
     overflow: hidden;
-    color: #ffffff;
+    color: var(--imm-text);
+    transition: color var(--t-base) var(--ease);
+  }
+  .stage.is-light {
+    --imm-text: var(--text);
+    --imm-text-sub: var(--text-secondary);
+    --imm-text-muted: var(--text-muted);
+    --imm-surface: rgba(var(--rgb-panel), 0.74);
+    --imm-surface-hover: rgba(var(--rgb-panel), 0.96);
+    --imm-surface-soft: rgba(var(--rgb-panel), 0.6);
+    --imm-dock: rgba(var(--rgb-panel), 0.74);
+    --imm-border: var(--border);
+    --imm-border-soft: var(--border-soft);
+    --imm-track: rgba(15, 23, 42, 0.14);
+    --imm-art-shadow:
+      0 22px 44px -14px rgba(15, 23, 42, 0.24),
+      0 0 36px -8px color-mix(in srgb, var(--accent) 34%, transparent);
+    --imm-side-shadow: 0 16px 32px -12px rgba(15, 23, 42, 0.22);
+    --imm-knob-ring: #ffffff;
+    --imm-lyric-color: var(--text-secondary);
+    --imm-lyric-glow: none;
   }
 
   .immersive {
@@ -599,22 +649,22 @@
     height: 26px;
     padding: 0 11px;
     border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--imm-surface);
+    border: 1px solid var(--imm-border);
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.12em;
-    color: rgba(255, 255, 255, 0.72);
+    color: var(--imm-text-sub);
   }
   .live-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: rgba(255, 255, 255, 0.45);
+    background: var(--imm-text-muted);
   }
   .live-pill.playing .live-dot {
-    background: #34d399;
-    box-shadow: 0 0 10px #34d399;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent-glow);
   }
   .spec-pill {
     display: inline-flex;
@@ -622,11 +672,11 @@
     height: 24px;
     padding: 0 9px;
     border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--imm-surface-soft);
+    border: 1px solid var(--imm-border-soft);
     font-size: 10.5px;
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.65);
+    color: var(--imm-text-sub);
   }
 
   .modes {
@@ -634,8 +684,8 @@
     gap: 3px;
     padding: 3px;
     border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--imm-surface);
+    border: 1px solid var(--imm-border-soft);
   }
   .modes button {
     height: 28px;
@@ -643,18 +693,20 @@
     border: none;
     border-radius: var(--r-full);
     background: transparent;
-    color: rgba(255, 255, 255, 0.62);
+    color: var(--imm-text-muted);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      box-shadow var(--t-fast) var(--ease);
   }
   .modes button:hover:not(.active) {
-    color: #ffffff;
+    color: var(--imm-text);
   }
   .modes button.active {
-    background: rgba(255, 255, 255, 0.2);
-    color: #ffffff;
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+    color: var(--accent-contrast);
+    box-shadow: 0 4px 14px -4px var(--accent-glow);
   }
 
   .head-right {
@@ -670,22 +722,22 @@
     width: 34px;
     height: 34px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.08);
-    color: rgba(255, 255, 255, 0.78);
+    border: 1px solid var(--imm-border);
+    background: var(--imm-surface);
+    color: var(--imm-text-sub);
     cursor: pointer;
     transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
       border-color var(--t-fast) var(--ease);
   }
   .vinyl-btn:hover,
   .close-btn:hover {
-    background: rgba(255, 255, 255, 0.18);
-    color: #ffffff;
+    background: var(--imm-surface-hover);
+    color: var(--imm-text);
   }
   .vinyl-btn.active {
-    background: rgba(255, 255, 255, 0.22);
-    border-color: rgba(255, 255, 255, 0.35);
-    color: #ffffff;
+    background: var(--accent-soft-2);
+    border-color: var(--accent-border);
+    color: var(--accent);
   }
 
   /* 主体：艺术封面模式 */
@@ -708,43 +760,69 @@
     place-items: center;
     container-type: size;
   }
-  .artwork {
+  .art-tilt {
     width: min(100%, 400px, 100cqh);
     aspect-ratio: 1;
     min-width: 0;
     min-height: 0;
+    border-radius: 22px;
+    box-shadow: var(--imm-art-shadow);
+    transition:
+      transform 280ms var(--ease),
+      border-radius var(--t-base) var(--ease),
+      box-shadow var(--t-base) var(--ease);
+  }
+  .art-tilt.tilting {
+    transition:
+      transform 75ms linear,
+      border-radius var(--t-base) var(--ease),
+      box-shadow var(--t-base) var(--ease);
+  }
+  .art-tilt.vinyl {
+    border-radius: 50%;
+  }
+  .artwork {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
     display: grid;
     place-items: center;
-    border-radius: 22px;
+    border-radius: inherit;
     overflow: hidden;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: rgba(255, 255, 255, 0.45);
-    box-shadow:
-      0 18px 38px -10px rgba(0, 0, 0, 0.58),
-      0 0 32px -10px color-mix(in srgb, var(--halo, #7c75ff) 42%, transparent);
-    transition: transform 220ms var(--ease);
+    background: var(--imm-surface-soft);
+    border: 1px solid var(--imm-border);
+    color: var(--imm-text-muted);
   }
   .artwork img {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
+    user-select: none;
+    pointer-events: none;
   }
   .artwork.vinyl {
     border-radius: 50%;
     animation: vinyl-spin 22s linear infinite;
   }
+  .artwork.vinyl img {
+    object-fit: cover;
+  }
   .artwork.vinyl:not(.playing) {
     animation-play-state: paused;
   }
   @keyframes vinyl-spin {
+    from {
+      transform: rotate(0deg);
+    }
     to {
       transform: rotate(360deg);
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .artwork.vinyl {
+    .artwork.vinyl,
+    .side-art.vinyl {
       animation: none;
     }
   }
@@ -761,14 +839,14 @@
     font-weight: 750;
     letter-spacing: -0.03em;
     line-height: 1.12;
-    color: #ffffff;
+    color: var(--imm-text);
     overflow-wrap: anywhere;
   }
   .song-artist {
     margin: 0;
     font-size: 16.5px;
     font-weight: 500;
-    color: rgba(255, 255, 255, 0.72);
+    color: var(--imm-text-sub);
   }
   .badges {
     display: flex;
@@ -781,16 +859,16 @@
     gap: 5px;
     padding: 4px 12px;
     border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--imm-surface);
+    border: 1px solid var(--imm-border-soft);
     font-size: 11.5px;
     font-weight: 550;
-    color: rgba(255, 255, 255, 0.78);
+    color: var(--imm-text-sub);
   }
   .glass-chip.fav {
-    background: rgba(251, 113, 133, 0.18);
-    border-color: rgba(251, 113, 133, 0.35);
-    color: #fda4af;
+    background: var(--danger-soft);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
   }
 
   /* 频谱仪表台 */
@@ -798,8 +876,8 @@
     margin-top: 8px;
     padding: 12px 14px 10px;
     border-radius: 16px;
-    background: rgba(10, 12, 18, 0.42);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--imm-dock);
+    border: 1px solid var(--imm-border-soft);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -817,7 +895,7 @@
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.12em;
-    color: rgba(255, 255, 255, 0.5);
+    color: var(--imm-text-muted);
   }
   .viz-modes {
     margin-left: auto;
@@ -825,37 +903,41 @@
     gap: 2px;
     padding: 2px;
     border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--imm-surface-soft);
+    border: 1px solid var(--imm-border-soft);
   }
   .viz-modes button {
     padding: 3px 10px;
     border: none;
     border-radius: var(--r-full);
     background: transparent;
-    color: rgba(255, 255, 255, 0.55);
+    color: var(--imm-text-muted);
     font-size: 10.5px;
     font-weight: 600;
     cursor: pointer;
     transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
   }
+  .viz-modes button:hover:not(.active) {
+    color: var(--imm-text);
+  }
   .viz-modes button.active {
-    background: rgba(255, 255, 255, 0.18);
-    color: #ffffff;
+    background: var(--accent);
+    color: var(--accent-contrast);
   }
   .quality {
     padding: 3px 10px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--imm-border);
     border-radius: var(--r-full);
     background: transparent;
-    color: rgba(255, 255, 255, 0.6);
+    color: var(--imm-text-muted);
     font-size: 10.5px;
     font-weight: 600;
     cursor: pointer;
     transition: border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
   }
   .quality:hover {
-    border-color: rgba(255, 255, 255, 0.32);
-    color: #ffffff;
+    border-color: var(--accent-border);
+    color: var(--imm-text);
   }
 
   /* 歌词模式：双栏电影级排版 */
@@ -879,13 +961,17 @@
     overflow: hidden;
     display: grid;
     place-items: center;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: rgba(255, 255, 255, 0.45);
-    box-shadow: 0 16px 34px -10px rgba(0, 0, 0, 0.55);
+    background: var(--imm-surface-soft);
+    border: 1px solid var(--imm-border);
+    color: var(--imm-text-muted);
+    box-shadow: var(--imm-side-shadow);
   }
   .side-art.vinyl {
     border-radius: 50%;
+    animation: vinyl-spin 22s linear infinite;
+  }
+  .side-art.vinyl:not(.playing) {
+    animation-play-state: paused;
   }
   .side-art img {
     width: 100%;
@@ -899,13 +985,13 @@
     font-weight: 700;
     letter-spacing: -0.02em;
     line-height: 1.25;
-    color: #ffffff;
+    color: var(--imm-text);
     overflow-wrap: anywhere;
   }
   .side-artist {
     margin: 0;
     font-size: 13.5px;
-    color: rgba(255, 255, 255, 0.66);
+    color: var(--imm-text-sub);
   }
 
   .lyrics-col {
@@ -936,7 +1022,7 @@
     font-size: 21px;
     font-weight: 600;
     line-height: 1.5;
-    color: rgba(255, 255, 255, 0.84);
+    color: var(--imm-lyric-color);
     cursor: pointer;
     border-radius: var(--r-sm);
     padding: 3px 10px;
@@ -948,17 +1034,21 @@
     /* 固定 font-size，改用合成器 scale 高亮：零重排、避免 Skia 字形图集双尺寸膨胀 */
   }
   .lyric-line:hover {
-    color: #ffffff;
+    color: var(--imm-text);
     opacity: 0.84;
   }
   .lyric-line.past {
     opacity: 0.24;
   }
   .lyric-line.active {
-    color: #ffffff;
+    color: var(--imm-text);
+    text-shadow: var(--imm-lyric-glow);
     letter-spacing: -0.015em;
     opacity: 1;
     transform: scale(1.1);
+  }
+  .stage.is-light .lyric-line.active {
+    color: var(--accent);
   }
 
   .lyrics-empty {
@@ -968,14 +1058,14 @@
     justify-content: center;
     gap: 10px;
     height: 100%;
-    color: rgba(255, 255, 255, 0.52);
+    color: var(--imm-text-muted);
     text-align: center;
   }
   .empty-title {
     margin: 0;
     font-size: 16px;
     font-weight: 650;
-    color: rgba(255, 255, 255, 0.85);
+    color: var(--imm-text);
   }
   .empty-desc {
     margin: 0;
@@ -994,23 +1084,23 @@
     margin-bottom: 12px;
     padding: 4px 10px;
     border-radius: var(--r-full);
-    background: rgba(12, 14, 20, 0.64);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--imm-dock);
+    border: 1px solid var(--imm-border);
     font-size: 11px;
-    color: rgba(255, 255, 255, 0.65);
+    color: var(--imm-text-sub);
   }
   .lyric-tools button {
     padding: 2px 9px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--imm-border);
     border-radius: var(--r-full);
     background: transparent;
-    color: rgba(255, 255, 255, 0.78);
+    color: var(--imm-text-sub);
     font-size: 10.5px;
     cursor: pointer;
   }
   .lyric-tools button:hover {
-    border-color: rgba(255, 255, 255, 0.35);
-    color: #ffffff;
+    border-color: var(--accent-border);
+    color: var(--imm-text);
   }
   .lyric-offset-value {
     min-width: 64px;
@@ -1018,7 +1108,7 @@
     font-variant-numeric: tabular-nums;
   }
   .lyric-offset-value.adjusted {
-    color: #ffffff;
+    color: var(--accent);
     font-weight: 600;
   }
 
@@ -1038,7 +1128,7 @@
   .time {
     min-width: 38px;
     font-size: 11px;
-    color: rgba(255, 255, 255, 0.56);
+    color: var(--imm-text-muted);
   }
   .time:last-child {
     text-align: right;
@@ -1056,7 +1146,7 @@
     width: 100%;
     height: 4px;
     border-radius: var(--r-full);
-    background: rgba(255, 255, 255, 0.18);
+    background: var(--imm-track);
     transition: height var(--t-fast) var(--ease);
   }
   .bar:hover .bar-track,
@@ -1067,7 +1157,7 @@
     position: absolute;
     inset: 0 auto 0 0;
     border-radius: var(--r-full);
-    background: #ffffff;
+    background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
   }
   .bar-knob {
     position: absolute;
@@ -1075,8 +1165,8 @@
     width: 0;
     height: 0;
     border-radius: 50%;
-    background: #ffffff;
-    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+    background: var(--accent);
+    box-shadow: 0 0 0 2px var(--imm-knob-ring), 0 2px 10px var(--accent-glow);
     transform: translate(-50%, -50%);
     transition: width var(--t-fast) var(--ease), height var(--t-fast) var(--ease);
   }
@@ -1098,16 +1188,16 @@
     width: 40px;
     height: 40px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.06);
-    color: rgba(255, 255, 255, 0.78);
+    border: 1px solid var(--imm-border);
+    background: var(--imm-surface-soft);
+    color: var(--imm-text-sub);
     cursor: pointer;
     transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
       transform var(--t-fast) var(--ease);
   }
   .ctl-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.16);
-    color: #ffffff;
+    background: var(--imm-surface-hover);
+    color: var(--imm-text);
   }
   .ctl-btn:active:not(:disabled) {
     transform: scale(0.92);
@@ -1117,9 +1207,9 @@
     cursor: default;
   }
   .ctl-btn.is-active {
-    background: rgba(251, 113, 133, 0.2);
-    border-color: rgba(251, 113, 133, 0.45);
-    color: #fda4af;
+    background: var(--danger-soft);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
   }
   .play-btn {
     position: relative;
@@ -1129,15 +1219,17 @@
     height: 56px;
     border: none;
     border-radius: 50%;
-    background: #ffffff;
-    color: #10131b;
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+    color: var(--accent-contrast);
     cursor: pointer;
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
-    transition: transform 150ms var(--ease-spring), box-shadow var(--t-base) var(--ease);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 12px 30px -6px var(--accent-glow);
+    transition: transform 150ms var(--ease-spring), box-shadow var(--t-base) var(--ease),
+      filter var(--t-fast) var(--ease);
   }
   .play-btn:hover {
     transform: scale(1.07);
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    filter: brightness(1.06);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 14px 36px -4px var(--accent-glow);
   }
   .play-btn:active {
     transform: scale(0.93);
@@ -1183,7 +1275,7 @@
       height: clamp(140px, 26vh, 260px);
       container-type: size;
     }
-    .artwork {
+    .art-tilt {
       width: min(100%, 100cqh);
     }
     .meta {

@@ -87,6 +87,18 @@ fn gather(base: &Path, data_dir: &Path) -> StorageInfo {
         });
     }
 
+    let ne_session = data_dir.join("netease_session.json");
+    if ne_session.exists() {
+        let bytes = bytes_of_file(&ne_session);
+        items.push(StorageItem {
+            key: "netease_session".into(),
+            name: "网易云登录会话".into(),
+            path: ne_session.to_string_lossy().into_owned(),
+            bytes,
+            kind: "session".into(),
+        });
+    }
+
     StorageInfo {
         base_dir: base.to_string_lossy().into_owned(),
         data_dir: data_dir.to_string_lossy().into_owned(),

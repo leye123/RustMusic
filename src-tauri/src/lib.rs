@@ -139,9 +139,10 @@ pub fn run() {
                 // 避免"播放整个队列"时把尚未听过的歌瞬间写进最近播放。
                 let recorded_id: Arc<std::sync::Mutex<Option<i64>>> =
                     Arc::new(std::sync::Mutex::new(None));
-                // 云端预取：切歌时把队列里紧随其后的云端曲目提前解析+缓存
+                // 云端预取：切歌时把队列里紧随其后的云端曲目提前解析+缓存（支持酷狗与网易云）
                 let prefetch_db = state.db.clone();
-                let prefetch_auth = state.providers.kugou_community_auth().clone();
+                let prefetch_kugou = state.providers.kugou_community_auth().clone();
+                let prefetch_netease = state.providers.netease_auth().clone();
                 let prefetch_dir =
                     crate::providers::kugou::playback::audio_cache_dir(&state.data_dir);
                 let prefetch_seen: Arc<std::sync::Mutex<Option<i64>>> =
@@ -229,29 +230,45 @@ pub fn run() {
                                     })
                                     .cloned()
                             });
-                            if let Some(remote_id) = next.and_then(|s| s.remote_id) {
-                                let auth = prefetch_auth.clone();
-                                let db = prefetch_db.clone();
-                                let dir = prefetch_dir.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    let started = std::time::Instant::now();
-                                    match tokio::time::timeout(
-                                        std::time::Duration::from_secs(25),
-                                        crate::providers::kugou::playback::ensure_cached_audio_async(
-                                            &auth, &db, &dir, &remote_id,
-                                        ),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(_)) => eprintln!(
-                                            "[prefetch] 下一首已就绪（{:.1}s）：{}",
-                                            started.elapsed().as_secs_f32(),
-                                            remote_id
-                                        ),
-                                        Ok(Err(e)) => eprintln!("[prefetch] 跳过：{}", e),
-                                        Err(_) => eprintln!("[prefetch] 超时，放弃"),
-                                    }
-                                });
+                            if let Some(song) = next {
+                                if let Some(remote_id) = song.remote_id {
+                                    let pid = song.provider_id.unwrap_or_else(|| "kugou".to_string());
+                                    let kugou = prefetch_kugou.clone();
+                                    let netease = prefetch_netease.clone();
+                                    let db = prefetch_db.clone();
+                                    let dir = prefetch_dir.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let started = std::time::Instant::now();
+                                        let fut = async {
+                                            if pid == "netease" {
+                                                crate::providers::netease::playback::ensure_cached_audio_async(
+                                                    &netease, &db, &dir, &remote_id,
+                                                )
+                                                .await
+                                            } else {
+                                                crate::providers::kugou::playback::ensure_cached_audio_async(
+                                                    &kugou, &db, &dir, &remote_id,
+                                                )
+                                                .await
+                                            }
+                                        };
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_secs(25),
+                                            fut,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(_)) => eprintln!(
+                                                "[prefetch] 下一首已就绪（{:.1}s）：{}:{}",
+                                                started.elapsed().as_secs_f32(),
+                                                pid,
+                                                remote_id
+                                            ),
+                                            Ok(Err(e)) => eprintln!("[prefetch] 跳过：{}", e),
+                                            Err(_) => eprintln!("[prefetch] 超时，放弃"),
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -304,8 +321,9 @@ pub fn run() {
                 }));
             }
 
-            // 恢复酷狗社区登录会话（token 存用户数据目录，不写入 SQLite）
+            // 恢复酷狗与网易云社区登录会话（凭据均 DPAPI 加密存用户数据目录，不写入 SQLite）
             state.providers.kugou_community_auth().init_data_dir(data_dir.clone());
+            state.providers.netease_auth().init_data_dir(data_dir.clone());
 
             app.manage(state);
             app.manage(crate::system::updater::UpdaterState::default());
@@ -496,6 +514,8 @@ pub fn run() {
             sync_commands::sync_provider_with_report,
             sync_commands::sync_kugou,
             sync_commands::search_kugou_songs,
+            sync_commands::sync_netease,
+            sync_commands::search_netease_songs,
             system_commands::get_app_settings,
             system_commands::set_theme,
             system_commands::set_exit_behavior,
@@ -512,6 +532,7 @@ pub fn run() {
             system_commands::get_output_device,
             system_commands::set_replaygain_mode,
             system_commands::set_audio_quality,
+            system_commands::set_netease_audio_quality,
             system_commands::set_output_device,
             system_commands::get_eq_meta,
             system_commands::get_eq_settings,
@@ -533,6 +554,13 @@ pub fn run() {
             auth_commands::community_logout,
             auth_commands::qr_get_code,
             auth_commands::qr_check_state,
+            auth_commands::netease_get_community_login_enabled,
+            auth_commands::netease_set_community_login_enabled,
+            auth_commands::netease_get_login_session,
+            auth_commands::netease_get_login_session_status,
+            auth_commands::netease_logout,
+            auth_commands::netease_qr_get_code,
+            auth_commands::netease_qr_check_state,
         ])
         .build(tauri::generate_context!())
         .expect("error while building RustMusic")

@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Component } from 'svelte';
   import {
-    House, Library, History, Clock3, Heart, ListMusic, Cloud, Settings as SettingsIcon,
+    House, Library, History, Clock3, Heart, ListMusic, Cloud, Disc3, Settings as SettingsIcon,
     PanelLeftClose, PanelLeftOpen,
   } from '@lucide/svelte';
 
@@ -48,7 +48,13 @@
         { id: 'playlists', label: '我的歌单', icon: ListMusic },
       ],
     },
-    { title: '在线平台', items: [{ id: 'kugou', label: '酷狗音乐', icon: Cloud }] },
+    {
+      title: '在线平台',
+      items: [
+        { id: 'kugou', label: '酷狗音乐', icon: Cloud },
+        { id: 'netease', label: '网易云音乐', icon: Disc3 },
+      ],
+    },
     { title: '偏好', items: [{ id: 'settings', label: '设置', icon: SettingsIcon }] },
   ];
 

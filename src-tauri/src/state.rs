@@ -36,7 +36,8 @@ impl AppState {
 
         // Provider 管理器要先建好：音频引擎需要借助它解析云端歌曲直链
         let providers = ProviderManager::new();
-        let audio_auth = providers.kugou_community_auth().clone();
+        let kugou_auth = providers.kugou_community_auth().clone();
+        let netease_auth = providers.netease_auth().clone();
         let audio_db = db.clone();
         let audio_cache_root = app_data_dir.join("remote_audio");
         // 解析失败缓存：按原因区分缓存时长。
@@ -48,14 +49,14 @@ impl AppState {
         let resolver: crate::audio::RemoteResolver = Arc::new(move |provider_id, remote_id| {
             use crate::domain::{BlockReason, PlaybackBlock};
 
-            if provider_id != "kugou" {
+            if provider_id != "kugou" && provider_id != "netease" {
                 return Err(PlaybackBlock::new(
                     BlockReason::UnsupportedFormat,
                     format!("暂不支持该平台: {}", provider_id),
                 ));
             }
 
-            let key = remote_id.to_string();
+            let key = format!("{}:{}", provider_id, remote_id);
             if let Ok(cache) = failed_cache.lock() {
                 if let Some((block, at)) = cache.get(&key) {
                     let ttl = block.reason.cache_ttl_secs();
@@ -68,29 +69,48 @@ impl AppState {
             // 解析/下载整体限时，避免网络异常时长期阻塞解码线程
             let mut result: std::result::Result<std::path::PathBuf, PlaybackBlock> =
                 tauri::async_runtime::block_on(async {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(8),
-                        crate::providers::kugou::playback::ensure_cached_audio_async(
-                            &audio_auth,
-                            &audio_db,
-                            &audio_cache_root,
-                            remote_id,
-                        ),
-                    )
-                    .await
-                    {
+                    let fut = async {
+                        match provider_id {
+                            "netease" => {
+                                crate::providers::netease::playback::ensure_cached_audio_async(
+                                    &netease_auth,
+                                    &audio_db,
+                                    &audio_cache_root,
+                                    remote_id,
+                                )
+                                .await
+                            }
+                            _ => {
+                                crate::providers::kugou::playback::ensure_cached_audio_async(
+                                    &kugou_auth,
+                                    &audio_db,
+                                    &audio_cache_root,
+                                    remote_id,
+                                )
+                                .await
+                            }
+                        }
+                    };
+                    // 结合底层 8–10s 连接超时与 15s 读超时防假死，整体上限放宽到 45s，
+                    // 避免 320k / FLAC / Hi-Res 大文件（15–60 MB）在健康下载中途被 10s 硬截断。
+                    match tokio::time::timeout(std::time::Duration::from_secs(45), fut).await {
                         Ok(Ok(path)) => Ok(path),
                         Ok(Err(e)) => Err(block_from_provider_error(e)),
-                        Err(_) => Err(PlaybackBlock::network("解析播放地址超时（网络较慢）")),
+                        Err(_) => Err(PlaybackBlock::network("音频缓冲超时（网络较慢或文件较大）")),
                     }
                 });
 
             // 会员限制时补一句账号状态，方便区分"没充会员"和"根本没版权"
             if let Err(block) = &mut result {
                 if block.reason == BlockReason::VipRequired {
-                    let note = match audio_auth.vip_type() {
+                    let vip = if provider_id == "netease" {
+                        netease_auth.vip_type().filter(|t| *t > 0)
+                    } else {
+                        kugou_auth.vip_type().filter(|t| *t > 0)
+                    };
+                    let note = match vip {
                         Some(t) => format!("账号会员类型 {}", t),
-                        None => "当前账号未识别到会员信息".to_string(),
+                        None => "当前账号未开通 VIP".to_string(),
                     };
                     block.detail = if block.detail.trim().is_empty() {
                         note

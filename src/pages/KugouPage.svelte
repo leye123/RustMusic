@@ -101,7 +101,12 @@
 
   async function playResult(t: RemoteTrack) {
     try {
-      await playerApi.playRemote(t.remoteId);
+      const ids = searchSongs.map((s) => s.remoteId).filter((id): id is string => !!id);
+      if (ids.length > 1) {
+        await playerApi.playRemoteIds(ids, t.remoteId, 'kugou');
+      } else {
+        await playerApi.playRemote(t.remoteId, 'kugou');
+      }
     } catch (e) {
       searchError = extractError(e);
     }
@@ -110,7 +115,7 @@
   async function queueResults() {
     if (searchResults.length === 0) return;
     try {
-      await playerApi.queueAddRemote(searchResults.map((t) => t.remoteId));
+      await playerApi.queueAddRemote(searchResults.map((t) => t.remoteId), 'kugou');
       searchError = null;
     } catch (e) {
       searchError = extractError(e);
@@ -194,8 +199,9 @@
       if (!disposed) void load();
     };
     window.addEventListener('kugou-session-changed', refresh);
-    listen<{ done: number; total: number; name: string }>('sync-progress', (e) => {
+    listen<{ providerId?: string; done: number; total: number; name: string }>('sync-progress', (e) => {
       if (disposed) return;
+      if (e.payload.providerId && e.payload.providerId !== 'kugou') return;
       syncProgress = {
         done: e.payload.done ?? 0,
         total: e.payload.total ?? 0,
@@ -275,7 +281,7 @@
         <Info size={16} />
         <span>
           酷狗官方开放平台未开放第三方桌面应用账号授权；
-          本应用通过下方「社区接口登录」读取真实账号数据（二维码 / 验证码 / 密码）。
+          本应用通过下方「二维码扫码登录」读取真实账号数据并支持在线播放。
         </span>
       </div>
       <p class="muted detail">
@@ -335,14 +341,13 @@
     {/if}
   </section>
 
-  <!-- 社区接口登录（opt-in，非官方授权）：真实登录请求/响应/状态维护/失败提示 -->
+  <!-- 社区接口登录（仅二维码扫码登录） -->
   <section class="card">
-    <div class="cap-head"><PlugZap size={17} /><h3>账号登录（社区接口 · 需显式启用）</h3></div>
+    <div class="cap-head"><PlugZap size={17} /><h3>账号登录（二维码扫码）</h3></div>
     <p class="muted" style="margin-bottom:14px">
-      下方登录对接第三方社区接口，与上面的官方授权状态相互独立。可用二维码 / 验证码 / 密码登录，
-      登录成功后会自动同步「我喜欢」与云歌单；后端会真实发起请求、维护会话并提示错误。
+      使用酷狗手机 App 扫描下方二维码确认即可登录，登录成功后自动同步「我喜欢」与云歌单。
     </p>
-    <LoginPanel />
+    <LoginPanel provider="kugou" />
   </section>
 
   <section class="card cap-card">

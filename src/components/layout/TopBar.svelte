@@ -55,8 +55,8 @@
           bind:this={inputEl}
           bind:value={query}
           type="search"
-          placeholder="搜索本地与酷狗歌曲、歌手、专辑…"
-          aria-label="搜索本地音乐与酷狗歌曲"
+          placeholder="搜索本地、酷狗与网易云歌曲、歌手、专辑…"
+          aria-label="搜索本地音乐、酷狗与网易云歌曲"
         />
         {#if query}
           <button type="button" class="clear" onclick={clear} title="清空搜索" aria-label="清空搜索">

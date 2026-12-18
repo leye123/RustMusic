@@ -35,9 +35,9 @@ export const playerApi = {
     return invoke('play_song', { songId });
   },
 
-  /** 播放云端歌曲：后端解析酷狗直链并缓存为本地文件后开始播放 */
-  async playRemote(remoteId: string): Promise<PlayerState> {
-    return invoke('play_remote_song', { remoteId });
+  /** 播放云端歌曲：后端按平台解析直链并缓存为本地文件后开始播放 */
+  async playRemote(remoteId: string, providerId?: string | null): Promise<PlayerState> {
+    return invoke('play_remote_song', { remoteId, providerId: providerId ?? null });
   },
 
   /** 播放整个本地歌单（可指定从哪首开始） */
@@ -50,9 +50,17 @@ export const playerApi = {
     return invoke('play_local_ids', { songIds });
   },
 
-  /** 播放一批云端歌曲：整队列入队，逐首解析缓存 */
-  async playRemoteIds(remoteIds: string[], startRemoteId?: string): Promise<PlayerState> {
-    return invoke('play_remote_ids', { remoteIds, startRemoteId: startRemoteId ?? null });
+  /** 播放一批云端歌曲：整队列入队，逐首解析缓存（遇到 VIP 歌曲自动顺延跳过） */
+  async playRemoteIds(
+    remoteIds: string[],
+    startRemoteId?: string,
+    providerId?: string | null,
+  ): Promise<PlayerState> {
+    return invoke('play_remote_ids', {
+      remoteIds,
+      startRemoteId: startRemoteId ?? null,
+      providerId: providerId ?? null,
+    });
   },
 
   /** 播放队列中的第 index 首 */
@@ -69,8 +77,8 @@ export const playerApi = {
   async queueAddLocal(songIds: number[]): Promise<PlayerState> {
     return invoke('queue_add_local', { songIds });
   },
-  async queueAddRemote(remoteIds: string[]): Promise<PlayerState> {
-    return invoke('queue_add_remote', { remoteIds });
+  async queueAddRemote(remoteIds: string[], providerId?: string | null): Promise<PlayerState> {
+    return invoke('queue_add_remote', { remoteIds, providerId: providerId ?? null });
   },
   async queueRemove(index: number): Promise<PlayerState> {
     return invoke('queue_remove', { index });

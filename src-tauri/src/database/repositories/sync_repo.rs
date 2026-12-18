@@ -470,6 +470,64 @@ pub fn recently_played_remote(
     Ok(out)
 }
 
+/// 跨全部云端平台的最近播放记录（合并酷狗、网易云等），按时间倒序
+pub fn recently_played_remote_all(
+    conn: &Connection,
+    limit: i64,
+) -> rusqlite::Result<Vec<(RemoteTrack, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.provider_id, p.remote_id, p.title, p.artist, p.album, p.duration, p.cover_url, p.played_at,
+                COALESCE(t.id, 0) AS track_row_id,
+                t.album_audio_id,
+                t.fee_type
+         FROM remote_recent_plays p
+         LEFT JOIN remote_tracks t
+                ON t.provider_id = p.provider_id AND t.remote_id = p.remote_id
+         ORDER BY p.played_at DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit], |r| {
+        Ok((
+            RemoteTrack {
+                id: r.get::<_, i64>(8)?,
+                provider_id: r.get(0)?,
+                remote_id: r.get(1)?,
+                album_audio_id: r.get(9)?,
+                title: r.get(2)?,
+                artist: r.get(3)?,
+                album: r.get(4)?,
+                duration: r.get::<_, i64>(5)? as u32,
+                cover_url: r.get(6)?,
+                external_url: None,
+                fee_type: r.get(10)?,
+                added_at: None,
+                synced_at: now_secs(),
+            },
+            r.get::<_, i64>(7)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// 不指定平台时按 remote_id 兜底查找远程曲目（优先 kugou，其次其他平台）
+pub fn find_remote_track_any(
+    conn: &Connection,
+    remote_id: &str,
+) -> rusqlite::Result<Option<RemoteTrack>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider_id, remote_id, album_audio_id, title, artist, album, duration,
+                cover_url, external_url, fee_type, added_at, synced_at
+         FROM remote_tracks
+         WHERE remote_id=?1 AND is_deleted=0
+         ORDER BY CASE WHEN provider_id='kugou' THEN 0 ELSE 1 END, id DESC
+         LIMIT 1",
+    )?;
+    stmt.query_row(params![remote_id], row_to_remote_track).optional()
+}
+
 // ===== sync_history =====
 
 pub fn start_sync(conn: &Connection, provider_id: &str) -> rusqlite::Result<i64> {

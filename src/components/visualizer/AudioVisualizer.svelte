@@ -4,6 +4,7 @@
   import { listen } from '@tauri-apps/api/event';
   import type { SpectrumFrame, SpectrumMode } from '../../types/visualizer';
   import { visualStore, QUALITY_FRAME_MS } from '../../stores/visual.svelte';
+  import { themeStore } from '../../stores/theme.svelte';
 
   interface Props {
     mode?: SpectrumMode;
@@ -14,21 +15,97 @@
   let { mode = 'bars', enabled = true, height = 56 }: Props = $props();
 
   const BANDS = 48;
-  // 预计算 48 频段色表，避免 60fps 绘制循环中每帧重复做字符串拼接
-  const PALETTE_RGB: [number, number, number][] = Array.from({ length: BANDS }, (_, i) => {
-    const t = i / (BANDS - 1);
-    return [
-      Math.round(139 + (96 - 139) * t),
-      Math.round(136 + (120 - 136) * t),
-      Math.round(245 + (255 - 245) * t),
+
+  type Rgb = [number, number, number];
+  const FALLBACK_C1: Rgb = [139, 136, 245];
+  const FALLBACK_C2: Rgb = [96, 160, 255];
+
+  function parseCssColor(raw: string, fallback: Rgb): Rgb {
+    const s = raw.trim();
+    if (s.startsWith('#')) {
+      const hex = s.slice(1);
+      if (hex.length === 3) {
+        return [
+          parseInt(hex[0] + hex[0], 16),
+          parseInt(hex[1] + hex[1], 16),
+          parseInt(hex[2] + hex[2], 16),
+        ];
+      }
+      if (hex.length >= 6) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
+      }
+    }
+    const m = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+    return fallback;
+  }
+
+  function buildPalette(c1: Rgb, c2: Rgb) {
+    const prefixes: string[] = Array.from({ length: BANDS }, (_, i) => {
+      const t = i / (BANDS - 1);
+      const r = Math.round(c1[0] + (c2[0] - c1[0]) * t);
+      const g = Math.round(c1[1] + (c2[1] - c1[1]) * t);
+      const b = Math.round(c1[2] + (c2[2] - c1[2]) * t);
+      return `rgba(${r},${g},${b},`;
+    });
+    const mid: Rgb = [
+      Math.round((c1[0] + c2[0]) / 2),
+      Math.round((c1[1] + c2[1]) / 2),
+      Math.round((c1[2] + c2[2]) / 2),
     ];
-  });
-  const PALETTE_PREFIX = PALETTE_RGB.map(([r, g, b]) => `rgba(${r},${g},${b},`);
-  const BAND_GROUPS = [
-    { from: 0, to: 12, color: 'rgba(139,136,245,' },
-    { from: 12, to: 36, color: 'rgba(120,132,250,' },
-    { from: 36, to: 48, color: 'rgba(96,160,255,' },
-  ] as const;
+    return {
+      c1,
+      c2,
+      prefixes,
+      groups: [
+        { from: 0, to: 12, color: `rgba(${c1[0]},${c1[1]},${c1[2]},` },
+        { from: 12, to: 36, color: `rgba(${mid[0]},${mid[1]},${mid[2]},` },
+        { from: 36, to: 48, color: `rgba(${c2[0]},${c2[1]},${c2[2]},` },
+      ] as const,
+    };
+  }
+
+  // 随主题与皮肤更新的 48 频段色表，仅在切换主题/尺寸时重建，绘制循环零分配
+  let palette = buildPalette(FALLBACK_C1, FALLBACK_C2);
+
+  function readThemeColors(): [Rgb, Rgb] {
+    if (typeof document === 'undefined') return [FALLBACK_C1, FALLBACK_C2];
+    const styles = getComputedStyle(document.documentElement);
+    const c1 = parseCssColor(styles.getPropertyValue('--accent'), FALLBACK_C1);
+    const c2 = parseCssColor(styles.getPropertyValue('--accent-2'), FALLBACK_C2);
+    return [c1, c2];
+  }
+
+  function rebuildGradients() {
+    if (!ctx || !cachedW || !cachedH) return;
+    const w = cachedW;
+    const h = cachedH;
+    barGradients = palette.prefixes.map((prefix) => {
+      const g = ctx!.createLinearGradient(0, 0, 0, h);
+      g.addColorStop(0, prefix + '0.95)');
+      g.addColorStop(1, prefix + '0.32)');
+      return g;
+    });
+    const [r1, g1, b1] = palette.c1;
+    const [r2, g2, b2] = palette.c2;
+    fluidStrokeGrad = ctx.createLinearGradient(0, 0, w, 0);
+    fluidStrokeGrad.addColorStop(0, `rgba(${r1},${g1},${b1},0.95)`);
+    fluidStrokeGrad.addColorStop(1, `rgba(${r2},${g2},${b2},0.95)`);
+
+    fluidFillGrad = ctx.createLinearGradient(0, 0, 0, h);
+    fluidFillGrad.addColorStop(0, `rgba(${r1},${g1},${b1},0.28)`);
+    fluidFillGrad.addColorStop(1, `rgba(${r1},${g1},${b1},0.02)`);
+  }
+
+  function refreshThemePalette() {
+    const [c1, c2] = readThemeColors();
+    palette = buildPalette(c1, c2);
+    rebuildGradients();
+    if (latest) draw();
+  }
 
   let canvas: HTMLCanvasElement | null = $state(null);
   let ctx: CanvasRenderingContext2D | null = null;
@@ -78,20 +155,15 @@
     c.height = Math.round(h * dpr);
 
     // 尺寸变更时才重建渐变对象，绘制阶段零分配
-    barGradients = PALETTE_PREFIX.map((prefix) => {
-      const g = ctx!.createLinearGradient(0, 0, 0, h);
-      g.addColorStop(0, prefix + '0.95)');
-      g.addColorStop(1, prefix + '0.32)');
-      return g;
-    });
-    fluidStrokeGrad = ctx.createLinearGradient(0, 0, w, 0);
-    fluidStrokeGrad.addColorStop(0, 'rgba(139,136,245,0.95)');
-    fluidStrokeGrad.addColorStop(1, 'rgba(96,160,255,0.95)');
-
-    fluidFillGrad = ctx.createLinearGradient(0, 0, 0, h);
-    fluidFillGrad.addColorStop(0, 'rgba(139,136,245,0.28)');
-    fluidFillGrad.addColorStop(1, 'rgba(139,136,245,0.02)');
+    rebuildGradients();
   }
+
+  // 切换明暗模式或视觉皮肤时即时同步频谱配色
+  $effect(() => {
+    void themeStore.resolved;
+    void themeStore.style;
+    refreshThemePalette();
+  });
 
   function onFrame(e: { payload: SpectrumFrame }) {
     latest = e.payload;
@@ -189,7 +261,7 @@
       const gap = 3;
       const bw = Math.max(2, (w - gap * (BANDS - 1)) / BANDS);
       const radius = Math.min(bw / 2, 3);
-      for (const g of BAND_GROUPS) {
+      for (const g of palette.groups) {
         for (let i = g.from; i < g.to; i++) {
           const v = Math.min(1, Math.max(0, displayed[i]));
           const bh = Math.max(3, v * h);
@@ -229,7 +301,7 @@
         const a = (i / BANDS) * Math.PI * 2 - Math.PI / 2;
         const r1 = r0 + v * (rMax - r0);
         ctx.beginPath();
-        ctx.strokeStyle = PALETTE_PREFIX[i] + (0.35 + v * 0.6).toFixed(2) + ')';
+        ctx.strokeStyle = palette.prefixes[i] + (0.35 + v * 0.6).toFixed(2) + ')';
         ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
         ctx.lineTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
         ctx.stroke();
@@ -239,6 +311,8 @@
 
   onMount(() => {
     let disposed = false;
+    const [c1, c2] = readThemeColors();
+    palette = buildPalette(c1, c2);
     syncCanvasSize();
 
     let ro: ResizeObserver | null = null;

@@ -115,3 +115,52 @@ pub async fn search_kugou_songs(
         .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
     Ok(tracks)
 }
+
+/// 同步网易云音乐云端数据（「我喜欢的音乐」+ 全部自建/收藏歌单）到本地。
+#[tauri::command]
+pub async fn sync_netease(app: AppHandle, state: State<'_, AppState>) -> Result<SyncReport, AppError> {
+    let auth = state.providers.netease_auth();
+    if !auth.has_session() {
+        return Err(AppError::new("AUTH_REQUIRED", "请先扫码登录网易云账号后再同步"));
+    }
+    let handle = app.clone();
+    crate::services::sync::sync_netease_cloud(&state.db, auth, move |name, done, total| {
+        let _ = handle.emit(
+            "sync-progress",
+            serde_json::json!({
+                "providerId": "netease",
+                "stage": "playlists",
+                "name": name,
+                "done": done,
+                "total": total,
+            }),
+        );
+    })
+    .await
+    .map_err(|e| e.to_app_error())
+}
+
+/// 搜索网易云单曲（结果写入 remote_tracks，便于统一播放/入队/加入本地歌单）。
+#[tauri::command]
+pub async fn search_netease_songs(
+    state: State<'_, AppState>,
+    keyword: String,
+    limit: Option<u32>,
+) -> Result<Vec<RemoteTrack>, AppError> {
+    let auth = state.providers.netease_auth();
+    let tracks = auth
+        .search_songs(&keyword, limit.unwrap_or(30))
+        .await
+        .map_err(|e| e.to_app_error())?;
+    if tracks.is_empty() {
+        return Ok(tracks);
+    }
+    let conn = state
+        .db
+        .conn
+        .lock()
+        .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+    sync_repo::upsert_search_results(&conn, &tracks)
+        .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    Ok(tracks)
+}

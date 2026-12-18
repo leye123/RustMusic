@@ -110,7 +110,7 @@
 
   async function playOne(song: Song) {
     try {
-      if (isRemote(song)) await playerApi.playRemote(song.remoteId!);
+      if (isRemote(song)) await playerApi.playRemote(song.remoteId!, song.providerId);
       else await playerApi.playSong(song.id);
     } catch (e) {
       noticeStore.show(String(e));
@@ -119,7 +119,7 @@
 
   async function queueOne(song: Song) {
     try {
-      if (isRemote(song)) await playerApi.queueAddRemote([song.remoteId!]);
+      if (isRemote(song)) await playerApi.queueAddRemote([song.remoteId!], song.providerId);
       else await playerApi.queueAddLocal([song.id]);
     } catch (e) {
       noticeStore.show(String(e));
@@ -130,8 +130,11 @@
     const first = songs.find((s) => !isRemote(s)) ?? songs[0];
     if (!first) return;
     if (isRemote(first)) {
-      const ids = songs.filter(isRemote).map((s) => s.remoteId!);
-      await playerApi.playRemoteIds(ids, first.remoteId ?? undefined);
+      const pid = first.providerId || 'kugou';
+      const ids = songs
+        .filter((s) => isRemote(s) && (s.providerId || 'kugou') === pid)
+        .map((s) => s.remoteId!);
+      await playerApi.playRemoteIds(ids, first.remoteId ?? undefined, pid);
     } else {
       await playerApi.playLocalIds(songs.filter((s) => !isRemote(s)).map((s) => s.id));
     }

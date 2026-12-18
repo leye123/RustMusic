@@ -14,8 +14,10 @@ export interface AppSettings {
   outputDevice: string;
   /** ReplayGain 模式：off / track / album */
   replaygainMode: string;
-  /** 云端播放音质：128 / 320 / flac / high */
+  /** 酷狗云端播放音质：128 / 320 / flac / high */
   audioQuality: string;
+  /** 网易云端播放音质：128 / 320 / flac / high */
+  neteaseAudioQuality: string;
 }
 
 export interface OutputDevice {
@@ -75,9 +77,13 @@ export const systemApi = {
   async setReplaygainMode(mode: string): Promise<string> {
     return invoke('set_replaygain_mode', { mode });
   },
-  /** 设置云端播放音质（128 / 320 / flac / high），返回规整后的值 */
+  /** 设置酷狗云端播放音质（128 / 320 / flac / high），返回规整后的值 */
   async setAudioQuality(quality: string): Promise<string> {
     return invoke('set_audio_quality', { quality });
+  },
+  /** 设置网易云端播放音质（128 / 320 / flac / high），返回规整后的值 */
+  async setNeteaseAudioQuality(quality: string): Promise<string> {
+    return invoke('set_netease_audio_quality', { quality });
   },
   /** 当前实际生效的输出设备 */
   async getOutputDevice(): Promise<OutputDevice> {

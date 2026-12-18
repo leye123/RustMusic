@@ -33,17 +33,22 @@ const MIN_AUDIO_BYTES: u64 = 1024;
 /// 单首曲目下载上限：防止异常地址（或被劫持的响应）把内存与磁盘撑爆
 const MAX_AUDIO_BYTES: u64 = 200 * 1024 * 1024;
 /// 音频缓存总容量上限：超出后按修改时间从旧到新淘汰
-const MAX_AUDIO_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_AUDIO_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// `.part` 残留超过这个时间就视为死文件（正在下载的 `.part` 不会被误删）
 const STALE_PART_SECS: u64 = 24 * 60 * 60;
 
 /// 下载用的共享 HTTP 客户端：连接池与 TLS 会话可以复用。
 ///
-/// 旧实现每次下载都新建 `reqwest::Client`，连接与 TLS 握手全部重做。
+/// 配置短连接超时 + 单块读取超时（防止死连接假死）+ 短空闲连接回收（避免 CDN 陈旧连接重置），
+/// 同时保留足够的总下载窗口以完整下载 320k / FLAC / Hi-Res 大文件。
 fn download_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(15))
             .timeout(Duration::from_secs(180))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -89,7 +94,7 @@ fn audio_file_is_valid(path: &Path) -> bool {
 /// 浅校验（体积 + 开头）挡不住半截下载、以空白开头的错误页、以及当前解码器不支持的编码。
 /// 这类文件如果留在缓存里，这首歌会**永久**「损坏」：每次开曲都失败、每次都被自动跳过，
 /// 而且不会触发重新下载。命中缓存后真解一次，几十毫秒的成本换来自愈。
-fn cached_audio_is_decodable(path: &Path) -> bool {
+pub(crate) fn cached_audio_is_decodable(path: &Path) -> bool {
     crate::audio::decoder::StreamDecoder::open(path).is_ok()
 }
 
@@ -102,7 +107,7 @@ fn looks_like_error_page(head: &[u8]) -> bool {
 ///
 /// 返回 `None` 表示没有可用缓存，需要重新下载。扩展名由接口决定
 /// （mp3 / flac / m4a…），所以按文件名主干匹配而不是拼死扩展名。
-fn take_valid_cached_audio(cache_root: &Path, stem: &str) -> Option<PathBuf> {
+pub(crate) fn take_valid_cached_audio(cache_root: &Path, stem: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(cache_root).ok()?;
     let mut hit: Option<PathBuf> = None;
     for entry in entries.flatten() {
@@ -137,7 +142,7 @@ fn take_valid_cached_audio(cache_root: &Path, stem: &str) -> Option<PathBuf> {
 ///
 /// `keep` 是刚下载的文件，永远不删。Windows 上正在播放的文件句柄被占用，
 /// `remove_file` 会失败并被跳过，因此不需要额外判断"是否正在使用"。
-fn enforce_audio_cache_limit(cache_root: &Path, keep: &Path, max_bytes: u64) {
+pub(crate) fn enforce_audio_cache_limit(cache_root: &Path, keep: &Path, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(cache_root) else {
         return;
     };
@@ -1131,11 +1136,32 @@ pub fn audio_cache_dir(app_data_dir: &Path) -> PathBuf {
     dir
 }
 
-/// 下载音频到本地缓存（先写 .part 再原子改名，避免半截文件被播放）
+/// 下载音频到本地缓存（唯一 `.part` 临时文件 + 原子改名 + 瞬时网络异常自动重试一次）。
 ///
-/// 流式写入磁盘：旧实现 `resp.bytes()` 会把整首歌读进内存，异常地址可以轻松把内存撑爆；
-/// 这里按块写文件，并强制单文件体积上限（响应头声明超限就直接拒绝，不必先下载再发现）。
+/// 流式写入磁盘，强制单文件体积上限；使用唯一临时文件名彻底避免并发预取与播放
+/// 同时下载同一曲目时在 Windows 上触发文件占用冲突。
 pub async fn download_audio(url: &str, dest: &Path) -> Result<()> {
+    let mut last_err: Option<ProviderError> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        match download_audio_once(url, dest).await {
+            Ok(()) => return Ok(()),
+            Err(ProviderError::Network(msg)) => {
+                eprintln!("[audio-dl] 第 {} 次下载网络异常: {}", attempt + 1, msg);
+                last_err = Some(ProviderError::Network(msg));
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| ProviderError::Network("下载音频失败".into())))
+}
+
+async fn download_audio_once(url: &str, dest: &Path) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1164,17 +1190,25 @@ pub async fn download_audio(url: &str, dest: &Path) -> Result<()> {
         }
     }
 
-    let tmp = dest.with_extension("part");
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio");
+    let tmp = dest.with_file_name(format!("{}.{}.part", stem, seq));
     let mut file = tokio::fs::File::create(&tmp)
         .await
         .map_err(|e| ProviderError::Other(format!("写入音频缓存失败: {}", e)))?;
     let mut total: u64 = 0;
     let mut head: Vec<u8> = Vec::with_capacity(512);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| ProviderError::Network(format!("读取音频数据失败: {}", e)))?
-    {
+    while let Some(chunk) = match resp.chunk().await {
+        Ok(c) => c,
+        Err(e) => {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ProviderError::Network(format!("读取音频数据失败: {}", e)));
+        }
+    } {
         total += chunk.len() as u64;
         if total > MAX_AUDIO_BYTES {
             drop(file);
@@ -1188,9 +1222,11 @@ pub async fn download_audio(url: &str, dest: &Path) -> Result<()> {
             let take = (512 - head.len()).min(chunk.len());
             head.extend_from_slice(&chunk[..take]);
         }
-        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
-            .await
-            .map_err(|e| ProviderError::Other(format!("写入音频缓存失败: {}", e)))?;
+        if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ProviderError::Other(format!("写入音频缓存失败: {}", e)));
+        }
     }
     tokio::io::AsyncWriteExt::flush(&mut file)
         .await
@@ -1207,9 +1243,15 @@ pub async fn download_audio(url: &str, dest: &Path) -> Result<()> {
         return Err(ProviderError::Other("下载到的内容不是音频（可能是版权提示页）".into()));
     }
 
-    tokio::fs::rename(&tmp, dest)
-        .await
-        .map_err(|e| ProviderError::Other(format!("保存音频缓存失败: {}", e)))?;
+    if let Err(e) = tokio::fs::rename(&tmp, dest).await {
+        // 若另一条并发任务已经成功写入有效缓存文件，直接复用并清理自己的临时文件
+        if audio_file_is_valid(dest) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Ok(());
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ProviderError::Other(format!("保存音频缓存失败: {}", e)));
+    }
     Ok(())
 }
 

@@ -14,11 +14,13 @@
   import Home from './pages/Home.svelte';
 
   import { playerApi } from './services/player';
+  import { systemApi } from './services/system';
   import { playerStore } from './stores/player.svelte';
   import { noticeStore } from './stores/notice.svelte';
   import { visualStore } from './stores/visual.svelte';
   import { updaterStore } from './stores/updater.svelte';
   import { backgroundStore } from './stores/background.svelte';
+  import { themeStore } from './stores/theme.svelte';
 
   type NavId =
     | 'home'
@@ -28,9 +30,9 @@
     | 'favorites'
     | 'playlists'
     | 'kugou'
+    | 'netease'
     | 'settings'
     | 'search';
-  type Theme = 'light' | 'dark';
 
   interface AppInfo {
     name: string;
@@ -43,11 +45,12 @@
     local: { title: '本地音乐', desc: '目录、扫描与本地歌曲库' },
     recent: { title: '最近播放', desc: '按时间倒序的真实播放记录' },
     new: { title: '最近添加', desc: '最近扫描入库的歌曲' },
-    favorites: { title: '我的收藏', desc: '本地收藏与酷狗云端收藏' },
+    favorites: { title: '我的收藏', desc: '本地收藏与酷狗 / 网易云端收藏' },
     playlists: { title: '我的歌单', desc: '自建歌单与曲目管理' },
-    kugou: { title: '酷狗音乐', desc: '账号、同步与在线搜索' },
+    kugou: { title: '酷狗音乐', desc: '二维码登录、同步与在线搜索' },
+    netease: { title: '网易云音乐', desc: '原生直连、二维码登录与云端歌单' },
     settings: { title: '设置', desc: '外观、播放、存储与快捷键' },
-    search: { title: '搜索', desc: '同时搜索本地音乐库与酷狗曲库' },
+    search: { title: '搜索', desc: '同时搜索本地音乐库、酷狗与网易云曲库' },
   };
 
   // 非首屏页面与全屏播放页按需加载：减小启动包体积，首次加载后缓存模块引用
@@ -60,6 +63,7 @@
     favorites: () => import('./pages/Favorites.svelte'),
     playlists: () => import('./pages/Playlists.svelte'),
     kugou: () => import('./pages/KugouPage.svelte'),
+    netease: () => import('./pages/NeteasePage.svelte'),
     settings: () => import('./pages/SettingsPage.svelte'),
     search: () => import('./pages/SearchPage.svelte'),
     lyrics: () => import('./components/LyricsPanel.svelte'),
@@ -87,7 +91,7 @@
   let globalQuery = $state('');
   let searchQuery = $state('');
   let showNowPlaying = $state(false);
-  let theme = $state<Theme>('dark');
+  const theme = $derived(themeStore.resolved);
   let sidebarCollapsed = $state(true);
   let showSideQueue = $state(true);
   let appInfo = $state<AppInfo | null>(null);
@@ -113,9 +117,8 @@
   }
 
   function toggleTheme() {
-    theme = theme === 'dark' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('rustmusic-theme', theme);
+    const next = themeStore.toggleLightDark();
+    void systemApi.setTheme(next).catch(() => {});
   }
 
   function toggleSidebar() {
@@ -159,17 +162,17 @@
     const stopUpdater = updaterStore.init();
     void backgroundStore.init();
 
-    const saved = localStorage.getItem('rustmusic-theme');
-    if (saved === 'light' || saved === 'dark') {
-      theme = saved;
-    } else if (saved === 'system') {
-      theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    }
-    document.documentElement.dataset.theme = theme;
-    const savedStyle = localStorage.getItem('rustmusic-style') || 'obsidian';
-    document.documentElement.dataset.style = savedStyle;
     sidebarCollapsed = localStorage.getItem('rustmusic-sidebar-collapsed') === '1';
     showSideQueue = localStorage.getItem('rustmusic-side-queue') !== '0';
+
+    systemApi
+      .getSettings()
+      .then((s) => {
+        if (!disposed && s.theme) {
+          themeStore.setMode(s.theme);
+        }
+      })
+      .catch(() => {});
 
     invoke<AppInfo>('get_app_info')
       .then((info) => {
@@ -317,6 +320,13 @@
           {:else}
             <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
           {/if}
+        {:else if currentPage === 'netease'}
+          {#if loadedViews.netease}
+            {@const NeteaseView = loadedViews.netease}
+            <NeteaseView />
+          {:else}
+            <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
+          {/if}
         {:else if currentPage === 'settings'}
           {#if loadedViews.settings}
             {@const SettingsView = loadedViews.settings}
@@ -393,7 +403,7 @@
     box-shadow: var(--rim), var(--shell-shadow);
   }
   .main.is-immersive {
-    background: #0a0c12;
+    background: var(--bg);
   }
   /*
    * 专辑驱动的顶部氛围光幕：仅用径向渐变平滑过渡，不加 filter: blur()，保持零 GPU 负担。

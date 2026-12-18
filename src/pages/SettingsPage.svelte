@@ -7,6 +7,7 @@
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
   import { libraryApi } from '../services/library';
   import { visualStore, QUALITY_LABEL, type VisualQuality } from '../stores/visual.svelte';
+  import { themeStore } from '../stores/theme.svelte';
   import { updaterStore } from '../stores/updater.svelte';
   import type { UpdateRouteMode } from '../services/updater';
   import CustomBackgroundCard from '../components/settings/CustomBackgroundCard.svelte';
@@ -95,12 +96,31 @@
     { value: 'high', label: 'Hi-Res', desc: '高解析度优先' },
   ];
 
+  const neteaseAudioQualityOptions = [
+    { value: '128', label: '标准 128k', desc: 'standard 标准音质，体积小加载快' },
+    { value: '320', label: '极高 320k', desc: 'exhigh 极高音质，高频细节更完整' },
+    { value: 'flac', label: '无损 FLAC', desc: 'lossless SQ 无损音质（需账号支持）' },
+    { value: 'high', label: 'Hi-Res', desc: 'hires 高解析度无损优先，不支持自动降级' },
+  ];
+
   async function changeAudioQuality(quality: string) {
     if (!settings) return;
     deviceError = null;
     try {
       const actual = await systemApi.setAudioQuality(quality);
       settings.audioQuality = actual;
+      flashSaved();
+    } catch (e) {
+      deviceError = String(e);
+    }
+  }
+
+  async function changeNeteaseAudioQuality(quality: string) {
+    if (!settings) return;
+    deviceError = null;
+    try {
+      const actual = await systemApi.setNeteaseAudioQuality(quality);
+      settings.neteaseAudioQuality = actual;
       flashSaved();
     } catch (e) {
       deviceError = String(e);
@@ -116,12 +136,10 @@
     { id: 'rose', name: '玫瑰鎏金', desc: '丝绒暗红与绯红流光', bg: '#150d11', accent: 'linear-gradient(135deg,#fb7185,#f43f5e)' },
     { id: 'minimal', name: '极简纯黑', desc: 'OLED 零干扰黑白灰', bg: '#09090b', accent: 'linear-gradient(135deg,#f4f4f5,#a1a1aa)' },
   ];
-  let currentStyle = $state('obsidian');
+  const currentStyle = $derived(themeStore.style);
 
   function chooseStyle(id: string) {
-    currentStyle = id;
-    document.documentElement.dataset.style = id;
-    localStorage.setItem('rustmusic-style', id);
+    themeStore.setStyle(id);
     flashSaved();
   }
 
@@ -381,15 +399,12 @@
   });
 
   function applyThemeLocal(theme: string) {
-    const dark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    localStorage.setItem('rustmusic-theme', theme);
+    themeStore.setMode(theme);
   }
 
   async function chooseTheme(theme: string) {
-    if (!settings) return;
-    settings.theme = theme;
     applyThemeLocal(theme);
+    if (settings) settings.theme = theme;
     try { await systemApi.setTheme(theme); flashSaved(); } catch (e) { error = String(e); }
   }
 
@@ -430,7 +445,6 @@
   }
 
   onMount(() => {
-    currentStyle = localStorage.getItem('rustmusic-style') || 'obsidian';
     mirrorInput = updaterStore.settings.customMirror;
     invoke<{ version: string }>('get_app_info')
       .then((info) => { appVersion = info.version; })
@@ -467,7 +481,7 @@
       </div>
       <div class="options inline">
         {#each themeOptions as opt (opt.value)}
-          <button class="option" class:active={settings?.theme === opt.value} onclick={() => chooseTheme(opt.value)}>
+          <button class="option" class:active={themeStore.mode === opt.value} onclick={() => chooseTheme(opt.value)}>
             {opt.label}
           </button>
         {/each}
@@ -858,7 +872,7 @@
       <div>
         <p class="row-title">云端播放音质（酷狗曲库）</p>
         <p class="muted">
-          选择在线试听与缓存的首选音质；若当前歌曲或账号权益不支持所选高音质，会自动平滑降级以确保可播。
+          选择酷狗在线试听与缓存的首选音质；若当前歌曲或账号权益不支持所选高音质，会自动平滑降级以确保可播。
         </p>
       </div>
       <div class="options inline">
@@ -867,6 +881,24 @@
             class="option"
             class:active={(settings?.audioQuality ?? '128') === q.value}
             onclick={() => changeAudioQuality(q.value)}
+            title={q.desc}
+          >{q.label}</button>
+        {/each}
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">云端播放音质（网易云曲库）</p>
+        <p class="muted">
+          选择网易云在线试听与缓存的首选音质（标准 / 极高 320k / 无损 FLAC / Hi-Res）；权益不足时自动逐级回退，不同音质独立缓存。
+        </p>
+      </div>
+      <div class="options inline">
+        {#each neteaseAudioQualityOptions as q (q.value)}
+          <button
+            class="option"
+            class:active={(settings?.neteaseAudioQuality ?? '128') === q.value}
+            onclick={() => changeNeteaseAudioQuality(q.value)}
             title={q.desc}
           >{q.label}</button>
         {/each}

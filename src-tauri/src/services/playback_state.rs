@@ -25,6 +25,9 @@ struct QueueEntry {
     id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rid: Option<String>,
+    /// 云端平台标识（kugou / netease；历史快照缺省时回退 kugou）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +43,7 @@ fn entry_of(song: &Song) -> Option<QueueEntry> {
             k: "r".into(),
             id: None,
             rid: Some(rid.clone()),
+            pid: song.provider_id.clone(),
         }),
         crate::domain::song::SourceType::Local => {
             if song.id > 0 {
@@ -47,6 +51,7 @@ fn entry_of(song: &Song) -> Option<QueueEntry> {
                     k: "l".into(),
                     id: Some(song.id),
                     rid: None,
+                    pid: None,
                 })
             } else {
                 None
@@ -75,38 +80,48 @@ pub fn load_queue(conn: &Connection) -> Option<(Vec<Song>, usize)> {
         return None;
     }
 
-    // 批量取回：本地 id 一次查询、云端 remote_id 一次查询。
-    // 改之前是每个条目各查一次，3000 条队列就是 3000 次单行查询，且每次启动都要跑一遍。
+    // 批量取回：本地 id 一次查询、云端按 provider_id 分组一次查询（兼容酷狗与网易云）。
     let local_ids: Vec<i64> = snapshot
         .items
         .iter()
         .filter(|e| e.k == "l")
         .filter_map(|e| e.id)
         .collect();
-    let remote_ids: Vec<String> = snapshot
-        .items
-        .iter()
-        .filter(|e| e.k == "r")
-        .filter_map(|e| e.rid.clone())
-        .collect();
+    let mut remote_by_provider: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::new();
+    for entry in snapshot.items.iter().filter(|e| e.k == "r") {
+        if let Some(rid) = &entry.rid {
+            let pid = entry.pid.as_deref().unwrap_or("kugou");
+            remote_by_provider.entry(pid).or_default().push(rid.clone());
+        }
+    }
 
     let local_map: std::collections::HashMap<i64, Song> = song_repo::get_by_ids(conn, &local_ids)
         .ok()?
         .into_iter()
         .map(|s| (s.id, s))
         .collect();
-    let remote_map = sync_repo::find_remote_tracks(conn, "kugou", &remote_ids).ok()?;
+    let mut remote_map: std::collections::HashMap<(String, String), crate::domain::RemoteTrack> =
+        std::collections::HashMap::new();
+    for (pid, rids) in remote_by_provider {
+        if let Ok(found) = sync_repo::find_remote_tracks(conn, pid, &rids) {
+            for (rid, track) in found {
+                remote_map.insert((pid.to_string(), rid), track);
+            }
+        }
+    }
 
     let mut songs: Vec<Song> = Vec::new();
     let mut index = 0usize;
     for (i, entry) in snapshot.items.iter().enumerate() {
         let song = match entry.k.as_str() {
             "l" => entry.id.and_then(|id| local_map.get(&id).cloned()),
-            "r" => entry
-                .rid
-                .as_ref()
-                .and_then(|rid| remote_map.get(rid))
-                .map(crate::commands::player::remote_track_to_song),
+            "r" => entry.rid.as_ref().and_then(|rid| {
+                let pid = entry.pid.as_deref().unwrap_or("kugou");
+                remote_map
+                    .get(&(pid.to_string(), rid.clone()))
+                    .map(crate::commands::player::remote_track_to_song)
+            }),
             _ => None,
         };
         if let Some(song) = song {
@@ -285,11 +300,11 @@ mod tests {
         // 库里不存在的条目、未知类型都被跳过，其余保持顺序
         let snapshot = QueueSnapshot {
             items: vec![
-                QueueEntry { k: "l".into(), id: Some(local_ids[0]), rid: None },
-                QueueEntry { k: "l".into(), id: Some(987_654_321), rid: None },
-                QueueEntry { k: "r".into(), id: None, rid: Some("r2".into()) },
-                QueueEntry { k: "x".into(), id: None, rid: None },
-                QueueEntry { k: "r".into(), id: None, rid: Some("不存在的云端歌曲".into()) },
+                QueueEntry { k: "l".into(), id: Some(local_ids[0]), rid: None, pid: None },
+                QueueEntry { k: "l".into(), id: Some(987_654_321), rid: None, pid: None },
+                QueueEntry { k: "r".into(), id: None, rid: Some("r2".into()), pid: None },
+                QueueEntry { k: "x".into(), id: None, rid: None, pid: None },
+                QueueEntry { k: "r".into(), id: None, rid: Some("不存在的云端歌曲".into()), pid: None },
             ],
             index: 2,
         };
@@ -308,5 +323,53 @@ mod tests {
         let conn = db.conn.lock().unwrap();
         settings_repo::set(&conn, KEY_QUEUE, "{not json").unwrap();
         assert!(load_queue(&conn).is_none());
+    }
+
+    #[test]
+    fn queue_roundtrip_restores_netease_and_kugou_providers() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let kg = crate::domain::RemoteTrack {
+            id: 0,
+            provider_id: "kugou".into(),
+            remote_id: "kg-hash".into(),
+            album_audio_id: None,
+            title: "酷狗曲目".into(),
+            artist: "歌手".into(),
+            album: "".into(),
+            duration: 180,
+            cover_url: None,
+            external_url: None,
+            fee_type: Some("free".into()),
+            added_at: None,
+            synced_at: crate::domain::song::now_secs(),
+        };
+        let ne = crate::domain::RemoteTrack {
+            id: 0,
+            provider_id: "netease".into(),
+            remote_id: "405079779".into(),
+            album_audio_id: None,
+            title: "secret base".into(),
+            artist: "SILENT SIREN".into(),
+            album: "".into(),
+            duration: 342,
+            cover_url: None,
+            external_url: None,
+            fee_type: Some("free".into()),
+            added_at: None,
+            synced_at: crate::domain::song::now_secs(),
+        };
+        sync_repo::upsert_remote_tracks(&conn, &[kg.clone(), ne.clone()]).unwrap();
+        let queue = vec![
+            crate::commands::player::remote_track_to_song(&kg),
+            crate::commands::player::remote_track_to_song(&ne),
+        ];
+        save_queue(&conn, &queue, 1).unwrap();
+        let (loaded, index) = load_queue(&conn).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(index, 1);
+        assert_eq!(loaded[0].provider_id.as_deref(), Some("kugou"));
+        assert_eq!(loaded[1].provider_id.as_deref(), Some("netease"));
+        assert_eq!(loaded[1].remote_id.as_deref(), Some("405079779"));
     }
 }

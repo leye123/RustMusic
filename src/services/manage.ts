@@ -62,13 +62,19 @@ export const manageApi = {
   async addFavoritesBatch(songIds: number[]): Promise<{ added: number; skipped: number }> {
     return invoke('add_favorites_batch', { songIds });
   },
-  /** 统一收藏入口：自动区分本地/云端歌曲，返回新增与重复跳过数量 */
+  /** 统一收藏入口：自动区分本地/多平台云端歌曲，返回新增与重复跳过数量 */
   async favoriteSongs(songs: Song[]): Promise<{ added: number; skipped: number; missing: number }> {
     const localIds: number[] = [];
-    const remoteIds: string[] = [];
+    const remoteByProvider = new Map<string, string[]>();
     for (const s of songs) {
-      if (s.sourceType === 'remote' && s.remoteId) remoteIds.push(s.remoteId);
-      else if (s.id > 0) localIds.push(s.id);
+      if (s.sourceType === 'remote' && s.remoteId) {
+        const pid = s.providerId || 'kugou';
+        const bucket = remoteByProvider.get(pid) ?? [];
+        bucket.push(s.remoteId);
+        remoteByProvider.set(pid, bucket);
+      } else if (s.id > 0) {
+        localIds.push(s.id);
+      }
     }
     let added = 0;
     let skipped = 0;
@@ -78,8 +84,8 @@ export const manageApi = {
       added += r.added;
       skipped += r.skipped;
     }
-    if (remoteIds.length > 0) {
-      const r = await manageApi.favoriteRemoteSongs(remoteIds);
+    for (const [pid, ids] of remoteByProvider) {
+      const r = await manageApi.favoriteRemoteSongs(ids, pid);
       added += r.added;
       skipped += r.skipped;
       missing += r.missing;
