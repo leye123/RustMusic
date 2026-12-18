@@ -3,8 +3,8 @@
 本文档记录 RustMusic 从初版到当前版本的功能演进、关键实现决策与已知限制。
 接口细节、UI 规范、依赖清单等零散文档已合并到此，项目只维护这一份更新记录。
 
-- 当前版本：**0.6.4**
-- 技术栈：Rust（Tauri 2）+ Svelte 5（runes）+ TypeScript + Vite + Tailwind + CPAL/Symphonia
+- 当前版本：**0.7.3**
+- 技术栈：Rust（Tauri 2）+ Svelte 5（runes）+ TypeScript + Vite 8 + Tailwind CSS v4 + CPAL/Symphonia
 - 支持平台：Windows 10 / 11（x64）
 
 ---
@@ -26,6 +26,51 @@
 | 0.6.2 | 云歌单分组 | 云平台收藏按云端歌单分组展示，处理同名/空歌单/重复歌曲/映射缺失 |
 | 0.6.3 | 歌单操作免展开 | 云端歌单的播放/入队/存到歌单按需加载曲目，无需先展开 |
 | 0.6.4 | 视觉与窗口 | 发丝线与层级替代全站实色描边；自绘标题栏（去原生装饰 + 窗口 ACL 修复）；圆角窗口 |
+| 0.6.9 | 现代重构与体验升级 | 现代界面重塑、6 套皮肤、均衡器对齐修复、酷狗权益精细区分与 4 档音质、歌单多选、托盘迷你播放器升级（去黑边）、歌词页低内存优化 |
+| 0.7.0 | 在线自动更新 | `tauri-plugin-updater` + Ed25519（Minisign）验签、多国内代理与 GitHub 直连并发测速择优、自定义镜像、`scripts/release.ps1` 一键签名发布 |
+| 0.7.1 | 自定义背景 | 精选渐变、本地图片上传（Rust 预渲染模糊图）、自定义纯色/渐变、自适应明暗遮罩、表面通透度与歌词页联动 |
+| 0.7.3 | 网易云直连与沉浸打磨 | 网易云音乐纯 Rust 原生直连（扫码登录、歌单同步、搜索、歌词、独立 4 档音质）、统一扫码登录、非 VIP 顺延跳歌、连接池与队列加固、沉浸封面主题同步与悬停不回弹 |
+
+---
+
+## 近期版本记录（0.6.9 – 0.7.3）
+
+### 0.7.3：网易云音乐原生直连、独立音质与沉浸体验完善
+
+1. **网易云音乐纯 Rust 原生接入（零 Node.js 依赖）**
+   - 新增 `src-tauri/src/providers/netease/`（`crypto.rs` / `auth.rs` / `cloud.rs` / `playback.rs` / `mod.rs`），基于 AES-128-ECB + MD5 的标准 HTTPS `eapi` 协议实现，引入轻量零传递依赖 `qrcode`（SVG 渲染）。
+   - 支持手机 App 二维码扫码登录（DPAPI 加密存至 `netease_session.json`）、同步「我喜欢的音乐」与全部云歌单、云端单曲搜索、在线同步歌词与封面缓存。
+   - `/api/song/enhance/player/url/v1` 支持 `hires → lossless → exhigh → standard` 4 档平滑回退；严格拦截非 VIP 账号返回的 30 秒试听片段（`freeTrialInfo != null && payed == 0`），绝不将试听片段落盘为完整歌曲缓存。
+2. **统一扫码登录与非 VIP 顺延跳过策略**
+   - 酷狗与网易云登录面板统一收敛为仅支持二维码扫码登录。
+   - `AudioEngine::open_with_skip` 解除对连续 `BlockReason::VipRequired` 曲目的 8 首硬上限，非 VIP 账号在歌单中遇到连续 VIP/试听曲目时可一路顺延至下一首可播歌曲，若全歌单无免费曲目则在歌单末尾优雅停播并复位播放态。
+3. **云端连接稳定性与多平台队列修复**
+   - 收紧 `NeteaseAuth` 与音频下载客户端的 `pool_idle_timeout`（20s）与 `tcp_keepalive`（15s），对陈旧 keep-alive 重置与 5xx 响应自动重试 1 次；下载超时放宽至 45s，使用唯一 `.part` 临时文件避免并发覆盖。
+   - 修复 `queue_health::retain_existing` 硬编码仅查 `kugou` 导致右侧队列点击网易云歌曲被误移除的问题；队列持久化新增 `pid` 字段（兼容旧队列默认 `kugou`），确保多平台混排队列重启后完整恢复。
+4. **网易云独立云端音质选项**
+   - 后端新增 `netease_audio_quality` 配置项与 `set_netease_audio_quality` 命令（未单独设置时自动继承通用 `audio_quality`）；前端在「设置 → 音频输出」及「网易云音乐」页同步提供 **标准 128k / 极高 320k / 无损 FLAC / Hi-Res** 切换。
+5. **沉浸封面主题联动与悬停防回弹**
+   - 新增全局响应式外观状态 `src/stores/theme.svelte.ts`，驱动 `AlbumBackdrop`、`LyricsPanel` 与 `AudioVisualizer` 实时跟随明暗模式及 6 套皮肤配色（频谱梯度仅在切换主题/尺寸时重建，绘制阶段仍零分配）。
+   - 将沉浸封面的外层 `.art-tilt`（3D 悬停倾斜与稳定阴影）与内层 `.artwork`（黑胶旋转动画，显式声明 `from 0deg → to 360deg`）解耦，根治高清档位下鼠标悬停导致矩阵分解回弹至 0° 的问题。
+   - 验证：`pnpm run check` 0 error / 0 warning；`cargo test --lib` 284 passed / 0 failed；本地签名构建 `v0.7.3` 并发布至 GitHub Releases。
+
+### 0.7.1：自定义背景系统
+
+- 新增后端模块 `src-tauri/src/visual/background.rs` 与命令组（`get/set_custom_background`、`import/clear_custom_background_image`），上传本地图片时在 Rust 侧缩放并预渲染模糊版本至 `backgrounds/`，前端通过普通 `<img>` 渲染，避免实时全屏 `backdrop-filter` 引起 WebView2 显存暴涨。
+- 新增前端 `CustomBackdrop.svelte`、`CustomBackgroundCard.svelte` 与 `backgroundStore`，支持精选渐变、本地图片、自定义纯色/双色渐变、遮罩浓度、界面通透度、填充模式及同步应用到沉浸歌词页。
+
+### 0.7.0：无服务器在线自动更新
+
+- 接入官方 `tauri-plugin-updater`（`createUpdaterArtifacts: true`），配置 Ed25519（Minisign）公钥强制验签。
+- 新增 `src-tauri/src/system/updater.rs` 与前端 `updaterStore` / `UpdateModal.svelte`：并发对多国内代理节点、GitHub 官方直连及可选自定义 HTTPS 镜像执行双轮测速，综合延迟与抖动计算稳定性自动择优，失败按序回退。
+- 新增 `scripts/release.ps1`：自动执行前后端检查、NSIS 签名构建、生成无 BOM UTF-8 `latest.json`，并可选通过 `gh` 发布至 GitHub Releases。
+
+### 0.6.9：现代界面重构、多皮肤、迷你播放器与低内存歌词
+
+- 全面重构 UI 设计系统（Obsidian Studio & Luminous Silk），新增 6 套皮肤（曜石霓虹 / 午夜极光 / 黑胶暖棕 / 翠玉松林 / 玫瑰鎏金 / 极简纯黑）。
+- 修复 10 段均衡器滑块轨道与手柄错位；修正酷狗 VIP / 免费权益判定规则并新增 4 档云端播放音质设置；歌单页支持多选批量播放与入歌单。
+- 重构托盘悬浮迷你播放器并修复无边框透明窗四周黑边问题。
+- 优化沉浸歌词页内存占用：移除全屏实时 `filter: blur()`，改用预模糊封面 + 单层多重渐变、长歌词 `content-visibility: auto` 与合成器 `scale` 高亮，并在卸载频谱时归零 Canvas 释放 GPU 纹理。
 
 ---
 
