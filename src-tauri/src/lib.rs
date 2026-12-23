@@ -353,6 +353,9 @@ pub fn run() {
                 }
             }
 
+            // 先注册生命周期全局句柄，确保窗口子类回调从首帧即可安全触发恢复刷新
+            crate::system::lifecycle::init_app(app.handle());
+
             // 恢复窗口状态
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(s) = app.try_state::<AppState>() {

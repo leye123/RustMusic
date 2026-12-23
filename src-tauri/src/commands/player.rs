@@ -93,7 +93,6 @@ pub fn play_song(
     let target = songs.get(start).cloned();
     state.set_queue(songs.clone());
     state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
-    state.send_audio_sync(PlayerCommand::Play)?;
     if let Some(song) = &target {
         restore_position(&state, song);
     }
@@ -104,6 +103,17 @@ pub fn play_song(
 
 #[tauri::command]
 pub fn play(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+    if !state.player_state().playing {
+        if let Some(cur_id) = state.player_state().current_song_id {
+            if let Some(song) = state.queue().into_iter().find(|s| s.id == cur_id) {
+                if let (Some(pid), Some(rid)) =
+                    (song.provider_id.as_deref(), song.remote_id.as_deref())
+                {
+                    state.clear_failed_for(pid, rid);
+                }
+            }
+        }
+    }
     state.send_audio_sync(PlayerCommand::Play)?;
     let ps = state.player_state();
     emit_state(&app, &state);
@@ -268,6 +278,7 @@ pub async fn play_remote_song(
     }
     .ok_or_else(|| "未找到该云端歌曲，请先在对应平台页同步或重新搜索".to_string())?;
 
+    state.clear_failed_for(&track.provider_id, &track.remote_id);
     let cache_dir = playback::audio_cache_dir(&state.data_dir);
     let file = if track.provider_id == "netease" {
         let auth = state.providers.netease_auth();
@@ -312,8 +323,7 @@ pub async fn play_remote_song(
         st.send_audio_sync(PlayerCommand::PlayQueue {
             songs: vec![song],
             start_index: 0,
-        })?;
-        st.send_audio_sync(PlayerCommand::Play)
+        })
     })
     .await
     .map_err(|e| format!("下发播放命令失败：{}", e))??;
@@ -407,7 +417,6 @@ pub fn play_playlist(
     let target = songs.get(start).cloned();
     state.set_queue(songs.clone());
     state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
-    state.send_audio_sync(PlayerCommand::Play)?;
     if let Some(song) = &target {
         restore_position(&state, song);
     }
@@ -433,7 +442,6 @@ pub fn play_local_ids(
     let target = songs.first().cloned();
     state.set_queue(songs.clone());
     state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: 0 })?;
-    state.send_audio_sync(PlayerCommand::Play)?;
     if let Some(song) = &target {
         restore_position(&state, song);
     }
@@ -469,8 +477,12 @@ pub async fn play_remote_ids(
     let start = start_remote_id
         .and_then(|rid| songs.iter().position(|s| s.remote_id.as_deref() == Some(rid.as_str())))
         .unwrap_or(0);
-    // PlayQueue 会在引擎控制线程异步解析并缓存（且自动跳过 VIP 曲目），
-    // 不再在此处做 6 秒即掐断的重复预缓存，避免中途丢弃已下字节并触发二次重下。
+    // 用户明确点播的目标歌曲清掉旧失败缓存，确保立刻重新尝试
+    if let Some(target_rid) = songs.get(start).and_then(|s| s.remote_id.as_deref()) {
+        state.clear_failed_for(&provider, target_rid);
+    }
+    // PlayQueue 会在引擎控制线程异步解析并缓存（且自动跳过 VIP 曲目并置 playing=true），
+    // 不再追加多余的 Play 命令（避免 PlayQueue 连续失败暂停后又被 Play 二次触发）。
     let app_for_audio = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_for_audio.state::<AppState>();
@@ -479,16 +491,14 @@ pub async fn play_remote_ids(
     })
     .await
     .map_err(|e| format!("下发播放命令失败：{}", e))??;
-    // 云端歌曲可能还在解析/缓存：Play 用非阻塞发送，避免调用方等待超时
-    state.send_audio(PlayerCommand::Play)?;
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)
 }
 
-/// 播放队列中的第 index 首（队列面板点击使用）
+/// 播放队列中的第 index 首（队列面板点击使用；异步下发避免云端歌曲阻塞主线程）
 #[tauri::command]
-pub fn play_index(
+pub async fn play_index(
     app: AppHandle,
     state: State<'_, AppState>,
     index: usize,
@@ -508,8 +518,10 @@ pub fn play_index(
         state.prune_queue();
         return Err("该曲目已不在音乐库中，已从队列移除".to_string());
     }
-    state.send_audio_sync(PlayerCommand::PlayIndex(index))?;
-    state.send_audio_sync(PlayerCommand::Play)?;
+    if let (Some(pid), Some(rid)) = (target.provider_id.as_deref(), target.remote_id.as_deref()) {
+        state.clear_failed_for(pid, rid);
+    }
+    send_change_track(app.clone(), PlayerCommand::PlayIndex(index), "切歌").await?;
     restore_position(&state, &target);
     let ps = state.player_state();
     emit_state(&app, &state);

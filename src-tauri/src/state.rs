@@ -1,12 +1,15 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use crate::audio::{AudioEngine, PlayerCommand, PlayerState, PlayMode};
+use crate::audio::{AudioEngine, PlayMode, PlaybackCancel, PlayerCommand, PlayerState};
 use crate::cache::CoverCache;
 use crate::database::Db;
 use crate::domain::Song;
 use crate::library::scanner::Scanner;
 use crate::providers::ProviderManager;
+
+type FailedCache =
+    Arc<Mutex<std::collections::HashMap<String, (crate::domain::PlaybackBlock, std::time::Instant)>>>;
 
 /// 全局应用状态，通过 Tauri State 注入到所有命令。
 pub struct AppState {
@@ -24,6 +27,8 @@ pub struct AppState {
     /// 当前播放队列完整快照（供"播放队列"面板展示）
     /// 用 Arc 包装：状态回调线程也要读它来做播放状态持久化
     pub queue_songs: std::sync::Arc<Mutex<Vec<Song>>>,
+    /// 云端曲目短时解析失败缓存（登录、切音质或用户主动重播单曲时可立即失效）
+    failed_cache: FailedCache,
     /// 应用数据目录（云端音频缓存等落盘位置）
     pub data_dir: std::path::PathBuf,
 }
@@ -42,13 +47,16 @@ impl AppState {
         let audio_cache_root = app_data_dir.join("remote_audio");
         // 解析失败缓存：按原因区分缓存时长。
         // 版权/会员问题缓存久一点；频控只缓存 20 秒，避免用户"稍后再试"仍被挡住；
-        // 登录失效不缓存，重新登录后立即生效。
-        let failed_cache: Arc<
-            Mutex<std::collections::HashMap<String, (crate::domain::PlaybackBlock, std::time::Instant)>>,
-        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        // 登录失效与被抢占取消不缓存。
+        let failed_cache: FailedCache = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let failed_cache_for_resolver = failed_cache.clone();
+        // 与 AudioEngine 共享的抢占取消令牌：新点歌/暂停/停止可在毫秒内中止正在进行的网络解析与下载
+        let playback_cancel = Arc::new(PlaybackCancel::new());
+        let cancel_for_resolver = playback_cancel.clone();
         let resolver: crate::audio::RemoteResolver = Arc::new(move |provider_id, remote_id| {
             use crate::domain::{BlockReason, PlaybackBlock};
 
+            let my_gen = cancel_for_resolver.current();
             if provider_id != "kugou" && provider_id != "netease" {
                 return Err(PlaybackBlock::new(
                     BlockReason::UnsupportedFormat,
@@ -57,7 +65,7 @@ impl AppState {
             }
 
             let key = format!("{}:{}", provider_id, remote_id);
-            if let Ok(cache) = failed_cache.lock() {
+            if let Ok(cache) = failed_cache_for_resolver.lock() {
                 if let Some((block, at)) = cache.get(&key) {
                     let ttl = block.reason.cache_ttl_secs();
                     if ttl > 0 && at.elapsed() < std::time::Duration::from_secs(ttl) {
@@ -66,7 +74,11 @@ impl AppState {
                 }
             }
 
-            // 解析/下载整体限时，避免网络异常时长期阻塞解码线程
+            if cancel_for_resolver.is_cancelled(my_gen) {
+                return Err(PlaybackBlock::cancelled());
+            }
+
+            // 解析/下载整体限时并监听抢占取消，避免网络异常或旧歌单阻塞解码线程
             let mut result: std::result::Result<std::path::PathBuf, PlaybackBlock> =
                 tauri::async_runtime::block_on(async {
                     let fut = async {
@@ -91,14 +103,27 @@ impl AppState {
                             }
                         }
                     };
-                    // 结合底层 8–10s 连接超时与 15s 读超时防假死，整体上限放宽到 45s，
-                    // 避免 320k / FLAC / Hi-Res 大文件（15–60 MB）在健康下载中途被 10s 硬截断。
-                    match tokio::time::timeout(std::time::Duration::from_secs(45), fut).await {
-                        Ok(Ok(path)) => Ok(path),
-                        Ok(Err(e)) => Err(block_from_provider_error(e)),
-                        Err(_) => Err(PlaybackBlock::network("音频缓冲超时（网络较慢或文件较大）")),
+                    let mut cancel_rx = cancel_for_resolver.subscribe();
+                    // 结合底层 8–10s 连接超时与 15s 读超时防假死，整体上限 45s；
+                    // 一旦用户点击新歌曲/暂停/停止，watch 通道在毫秒内唤醒并丢弃旧请求。
+                    tokio::select! {
+                        biased;
+                        _ = cancel_for_resolver.wait_cancelled(&mut cancel_rx, my_gen) => {
+                            Err(PlaybackBlock::cancelled())
+                        }
+                        timed = tokio::time::timeout(std::time::Duration::from_secs(45), fut) => {
+                            match timed {
+                                Ok(Ok(path)) => Ok(path),
+                                Ok(Err(e)) => Err(block_from_provider_error(e)),
+                                Err(_) => Err(PlaybackBlock::network("音频缓冲超时（网络较慢或文件较大）")),
+                            }
+                        }
                     }
                 });
+
+            if matches!(&result, Err(b) if b.reason == BlockReason::Cancelled) {
+                return result;
+            }
 
             // 会员限制时补一句账号状态，方便区分"没充会员"和"根本没版权"
             if let Err(block) = &mut result {
@@ -120,7 +145,7 @@ impl AppState {
                 }
             }
 
-            if let Ok(mut cache) = failed_cache.lock() {
+            if let Ok(mut cache) = failed_cache_for_resolver.lock() {
                 match &result {
                     Ok(_) => {
                         cache.remove(&key);
@@ -146,7 +171,11 @@ impl AppState {
                 })
                 .filter(|s| !s.is_empty())
         };
-        let audio = match AudioEngine::with_resolver_and_device(Some(resolver), saved_device) {
+        let audio = match AudioEngine::with_resolver_device_and_cancel(
+            Some(resolver),
+            saved_device,
+            playback_cancel,
+        ) {
             Ok(engine) => {
                 // 启动即套用上次的音量：不依赖随后 restore 的命令能否及时被控制线程处理
                 if let Ok(conn) = db.conn.lock() {
@@ -171,7 +200,22 @@ impl AppState {
             providers,
             queue_ids: Mutex::new(Vec::new()),
             queue_songs: std::sync::Arc::new(Mutex::new(Vec::new())),
+            failed_cache,
             data_dir: app_data_dir.to_path_buf(),
+        }
+    }
+
+    /// 清空全部云端解析失败缓存（重新登录或切换音质后调用，避免旧失败记录继续拦路）
+    pub fn clear_failed_cache(&self) {
+        if let Ok(mut cache) = self.failed_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    /// 清除单首云端曲目的解析失败缓存（用户主动点播该曲目时确保重新联网尝试）
+    pub fn clear_failed_for(&self, provider_id: &str, remote_id: &str) {
+        if let Ok(mut cache) = self.failed_cache.lock() {
+            cache.remove(&format!("{}:{}", provider_id, remote_id));
         }
     }
 

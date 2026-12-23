@@ -3,7 +3,7 @@
 本文档记录 RustMusic 从初版到当前版本的功能演进、关键实现决策与已知限制。
 接口细节、UI 规范、依赖清单等零散文档已合并到此，项目只维护这一份更新记录。
 
-- 当前版本：**0.7.3**
+- 当前版本：**0.7.4**
 - 技术栈：Rust（Tauri 2）+ Svelte 5（runes）+ TypeScript + Vite 8 + Tailwind CSS v4 + CPAL/Symphonia
 - 支持平台：Windows 10 / 11（x64）
 
@@ -30,10 +30,22 @@
 | 0.7.0 | 在线自动更新 | `tauri-plugin-updater` + Ed25519（Minisign）验签、多国内代理与 GitHub 直连并发测速择优、自定义镜像、`scripts/release.ps1` 一键签名发布 |
 | 0.7.1 | 自定义背景 | 精选渐变、本地图片上传（Rust 预渲染模糊图）、自定义纯色/渐变、自适应明暗遮罩、表面通透度与歌词页联动 |
 | 0.7.3 | 网易云直连与沉浸打磨 | 网易云音乐纯 Rust 原生直连（扫码登录、歌单同步、搜索、歌词、独立 4 档音质）、统一扫码登录、非 VIP 顺延跳歌、连接池与队列加固、沉浸封面主题同步与悬停不回弹 |
+| 0.7.4 | 播放稳定性与 Win11 恢复修复 | 音频引擎代际抢占取消与命令合并、CPAL 输出流异常自愈、失效缓存与失败缓存自清理、网易云错误码细化、Win11 长时间最小化恢复黑框修复（`WM_NCCALCSIZE` + `SetWindowSubclass` + WebView2 表面重建） |
 
 ---
 
-## 近期版本记录（0.6.9 – 0.7.3）
+## 近期版本记录（0.6.9 – 0.7.4）
+
+### 0.7.4：播放链路防卡死加固与 Windows 11 最小化黑框修复
+
+1. **连续不可播后切歌锁死彻底修复**
+   - 在 `src-tauri/src/audio/engine.rs` 引入 `PlaybackCancel` 代际取消令牌，新播放/切歌/暂停/停止命令入队前立即递增代际并通过 `tokio::select!` 毫秒级中止正在进行的远端解析与下载；`control_loop` 先排空并合并队列中的旧命令，避免 FIFO 积压与 10 秒超时连环卡死。
+   - 移除 `commands/player.rs` 与 `commands/system.rs` 在 `PlayQueue`/`PlayIndex` 之后多余的 `PlayerCommand::Play` 二次触发；将 `play_index` 改为异步并通过 `spawn_blocking` 执行，消除点击云端歌曲时的主线程卡顿。
+   - 新增 CPAL/WASAPI 音频输出流致命错误自动重建（`ensure_output_stream`，优先恢复所选设备并回退默认设备 + 重发 EQ）；远端歌曲内存缓存路径丢失或损坏时自动清空 `local_path` 并重新解析；登录、切换音质及单曲点击重试时自动清理对应 `failed_cache`；修正网易云 `301`（鉴权）、`-460/-462/405/509`（限流）和 `-110`（VIP）错误分类，新增 `BlockReason::Cancelled` 且不写入失败缓存。
+2. **Windows 11 长时间最小化后恢复出现黑框占位修复**
+   - 重构 `src-tauri/src/system/window_shape.rs`：改用官方可组合的 `SetWindowSubclass`（与 `wry` / `taskbar` 安全共存）；修复 `WM_NCCALCSIZE` 错误调用 `GetWindowRect` 将最小化离屏坐标 `(-32000, -32000)` 覆写入客户区的问题，常规态直接保留系统建议目标矩形、最大化态按目标矩形所在显示器对齐工作区并留出自动隐藏任务栏热区、最小化态直接透传；同步修复 Win11 高 DPI 下 `SCALE_MILLI` 未更新及退出时最小化坐标覆盖窗口配置的问题。
+   - 升级 `src-tauri/src/system/lifecycle.rs`：结合 Win32 `IsIconic` 将任务栏最小化纳入不可见判定；监听 `WM_SIZE`、`WM_SHOWWINDOW`、`WM_ACTIVATE`、`WM_POWERBROADCAST` 与 `WM_DISPLAYCHANGE`，恢复时立即校正宿主子窗口与 WebView2 边界，并在 150ms（还原动画结束后）对长时间最小化/休眠唤醒场景执行 `SetIsVisible(false -> true)` + 1px 内边界轻推以强制重建 DirectComposition 表面（同时保留前台焦点并向前端同步最新播放状态）。
+   - 验证：`pnpm run check` 0 error / 0 warning；`cargo test --lib` 291 passed / 0 failed（0 编译警告）。
 
 ### 0.7.3：网易云音乐原生直连、独立音质与沉浸体验完善
 

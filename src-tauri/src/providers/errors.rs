@@ -66,6 +66,7 @@ impl ProviderError {
                 crate::domain::BlockReason::AuthRequired => "PLAYBACK_AUTH_REQUIRED",
                 crate::domain::BlockReason::UnsupportedFormat => "PLAYBACK_UNSUPPORTED_FORMAT",
                 crate::domain::BlockReason::Network => "PLAYBACK_NETWORK",
+                crate::domain::BlockReason::Cancelled => "PLAYBACK_CANCELLED",
                 crate::domain::BlockReason::Unknown => "PLAYBACK_UNKNOWN",
             },
             ProviderError::Other(_) => "PROVIDER_ERROR",

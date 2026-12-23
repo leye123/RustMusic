@@ -70,7 +70,8 @@ pub(crate) fn classify_url_item(item: &Value) -> UrlResolveOutcome {
         };
     }
 
-    if (fee == 1 || fee == 4) && payed == 0 {
+    let code = item.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+    if ((fee == 1 || fee == 4) || code == -110) && payed == 0 {
         let msg = if fee == 4 {
             "该曲目属于网易云付费数字专辑，需购买后播放"
         } else {
@@ -81,7 +82,6 @@ pub(crate) fn classify_url_item(item: &Value) -> UrlResolveOutcome {
         };
     }
 
-    let code = item.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
     UrlResolveOutcome::Unavailable {
         detail: format!("网易云未返回可播直链（code={}，fee={}）", code, fee),
     }
@@ -114,7 +114,12 @@ impl NeteaseAuth {
                 .eapi_post("/api/song/enhance/player/url/v1", data)
                 .await?;
             let top_code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-            if top_code == -460 || top_code == 405 {
+            if top_code == 301 {
+                return Err(ProviderError::AuthRequired(
+                    "网易云登录态已失效，请重新扫码登录".into(),
+                ));
+            }
+            if matches!(top_code, -460 | -462 | 405 | 509) {
                 return Err(ProviderError::Playback(PlaybackBlock::rate_limited(
                     format!("网易云触发频控（code={}）", top_code),
                 )));
@@ -257,6 +262,12 @@ mod tests {
         let vip_missing = json!({ "id": 1, "url": null, "fee": 1, "payed": 0, "code": 404 });
         assert!(matches!(
             classify_url_item(&vip_missing),
+            UrlResolveOutcome::VipTrialOrRequired { .. }
+        ));
+
+        let vip_code_110 = json!({ "id": 3, "url": null, "fee": 8, "payed": 0, "code": -110 });
+        assert!(matches!(
+            classify_url_item(&vip_code_110),
             UrlResolveOutcome::VipTrialOrRequired { .. }
         ));
 

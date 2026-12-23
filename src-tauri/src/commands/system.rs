@@ -196,13 +196,16 @@ pub fn set_audio_quality(
     quality: String,
 ) -> Result<String, AppError> {
     let normalized = crate::providers::kugou::playback::normalize_audio_quality(&quality);
-    let conn = state
-        .db
-        .conn
-        .lock()
-        .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
-    settings_repo::set(&conn, "audio_quality", normalized)
-        .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    {
+        let conn = state
+            .db
+            .conn
+            .lock()
+            .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+        settings_repo::set(&conn, "audio_quality", normalized)
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    }
+    state.clear_failed_cache();
     Ok(normalized.to_string())
 }
 
@@ -213,13 +216,16 @@ pub fn set_netease_audio_quality(
     quality: String,
 ) -> Result<String, AppError> {
     let normalized = crate::providers::kugou::playback::normalize_audio_quality(&quality);
-    let conn = state
-        .db
-        .conn
-        .lock()
-        .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
-    settings_repo::set(&conn, "netease_audio_quality", normalized)
-        .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    {
+        let conn = state
+            .db
+            .conn
+            .lock()
+            .map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+        settings_repo::set(&conn, "netease_audio_quality", normalized)
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    }
+    state.clear_failed_cache();
     Ok(normalized.to_string())
 }
 
@@ -275,7 +281,6 @@ pub fn set_output_device(
                 songs,
                 start_index: idx,
             });
-            let _ = state.send_audio_sync(crate::audio::PlayerCommand::Play);
             if snapshot.position_ms > 0 {
                 let _ = state.send_audio_sync(crate::audio::PlayerCommand::Seek(
                     snapshot.position_ms as f64 / 1000.0,

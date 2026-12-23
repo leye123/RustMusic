@@ -23,7 +23,7 @@
 //!   Failed 表示最近一次挂起/恢复明确失败，下一次可见性变化会重新尝试
 //! ```
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,40 @@ const MINI_GRACE: Duration = Duration::from_millis(2500);
 const POLL: Duration = Duration::from_millis(400);
 /// 轮询间隔超过这个值就认为系统睡过一觉或发生了长时间卡顿
 const WAKE_GAP: Duration = Duration::from_secs(30);
+/// 最小化/隐藏超过该时长后，恢复时主动触发 WebView2 可见性翻转（false -> true）
+/// 以重建可能已被 Win11 DWM / Chromium 回收的 DirectComposition 表面。
+const LONG_HIDE_BOUNCE_THRESHOLD: Duration = Duration::from_secs(3);
+/// 恢复后二次表面刷新延迟：避开 Win11 最小化还原动画期间的短暂遮挡态。
+const POST_RESTORE_REFRESH_DELAY: Duration = Duration::from_millis(150);
+
+/// 全局 AppHandle，供 Win32 子类回调在不传裸指针的前提下触发恢复刷新。
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+/// 主窗口恢复追踪状态：记录最小化/隐藏起始时间，以及系统休眠/显示器变更强制刷新标志。
+#[derive(Debug, Default)]
+struct MainRestoreTracker {
+    hidden_since: Option<Instant>,
+    force_bounce: bool,
+}
+
+static MAIN_RESTORE: Mutex<MainRestoreTracker> = Mutex::new(MainRestoreTracker {
+    hidden_since: None,
+    force_bounce: false,
+});
+
+/// 恢复刷新代际号：快速反复最小化/还原时，旧的延迟任务自动失效，绝不堆积。
+static RESTORE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 判断恢复时是否需要对 WebView2 控制器做可见性翻转（false -> true）。
+/// 短暂切换不做翻转避免闪动；长时间最小化/隐藏、休眠唤醒或显示变更后必须翻转以重建 GPU 合成表面。
+pub(crate) fn should_bounce_visibility(hidden_for: Duration, force_bounce: bool) -> bool {
+    force_bounce || hidden_for >= LONG_HIDE_BOUNCE_THRESHOLD
+}
+
+/// 注册全局 AppHandle（幂等，启动时调用一次）。
+pub fn init_app(app: &AppHandle) {
+    let _ = APP_HANDLE.set(app.clone());
+}
 
 pub struct WebviewLifecycle {
     label: &'static str,
@@ -185,6 +219,9 @@ impl WebviewLifecycle {
             // 关键兜底：挂起尝试失败时我们已经在 do_suspend 里把控制器标成不可见，
             // 如果不还原，窗口显示出来了页面仍然是空白/假死状态。
             self.restore_visible_if_needed(app);
+            if self.label == MINI {
+                refresh_surface(app, self.label, false);
+            }
             self.sync_player_state(app);
             return;
         }
@@ -201,6 +238,7 @@ impl WebviewLifecycle {
             if self.low_level.load(Ordering::Relaxed) {
                 self.set_level(app, false);
             }
+            refresh_surface(app, self.label, true);
             // 恢复后立刻推一帧播放状态：挂起期间的事件可能被丢弃，
             // 不补这一帧的话界面会停在旧进度上。
             self.sync_player_state(app);
@@ -214,6 +252,7 @@ impl WebviewLifecycle {
             self.set_state(State::Active);
             self.set_level(app, false);
             self.restore_visible_if_needed(app);
+            refresh_surface(app, self.label, true);
             self.sync_player_state(app);
             eprintln!(
                 "[lifecycle] {} 恢复调用返回错误，按已恢复处理（累计 {} 次）",
@@ -330,14 +369,125 @@ pub fn show_main_window(app: &AppHandle) {
 fn do_show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN) {
         let _ = window.show();
-        let _ = window.unminimize();
+        // 仅在真正处于最小化态时调用 unminimize：
+        // Windows 上对已最大化窗口调 SW_RESTORE 会错误地取消最大化。
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
         let _ = window.set_focus();
+        on_main_restored_native();
     }
+}
+
+/// 由 Win32 子类（`WM_SIZE(SIZE_MINIMIZED)` / `WM_SHOWWINDOW(FALSE)`）或观察线程调用：
+/// 记录主窗口进入最小化/隐藏的起始时间，并取消尚未执行的延迟恢复任务。
+pub fn on_main_hidden_native() {
+    MAIN_VISIBLE.store(false, Ordering::Relaxed);
+    RESTORE_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut guard) = MAIN_RESTORE.lock() {
+        guard.hidden_since.get_or_insert_with(Instant::now);
+    }
+    of(MAIN).on_hidden();
+}
+
+/// 由 Win32 子类（`WM_SIZE(SIZE_RESTORED/MAXIMIZED)` / `WM_SHOWWINDOW(TRUE)`）或 `do_show_main` 调用：
+/// 仅当主窗口确实刚从最小化/隐藏恢复、或曾经历休眠/显示器变更时才触发 WebView2 表面刷新，
+/// 常规拖拽缩放与正常点击零开销。
+pub fn on_main_restored_native() {
+    let (was_hidden_since, force_bounce) = {
+        let mut guard = MAIN_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+        let since = guard.hidden_since.take();
+        let force = std::mem::take(&mut guard.force_bounce);
+        (since, force)
+    };
+    let was_marked_invisible = !MAIN_VISIBLE.swap(true, Ordering::Relaxed);
+    if was_hidden_since.is_none() && !force_bounce && !was_marked_invisible {
+        return;
+    }
+    let Some(app) = APP_HANDLE.get().cloned() else {
+        return;
+    };
+    let hidden_for = was_hidden_since.map(|t| t.elapsed()).unwrap_or_default();
+    let need_bounce = should_bounce_visibility(hidden_for, force_bounce);
+    schedule_main_restore_refresh(app, need_bounce);
+}
+
+/// 窗口重新获得激活焦点时调用：仅在之前标记了隐藏/最小化或系统休眠/显示变更时补一次恢复，
+/// 普通 Alt+Tab 切窗不会触发任何 COM 调用。
+pub fn on_main_activated_native() {
+    let needs_recovery = {
+        let guard = MAIN_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.hidden_since.is_some() || guard.force_bounce || !MAIN_VISIBLE.load(Ordering::Relaxed)
+    };
+    if needs_recovery {
+        on_main_restored_native();
+    }
+}
+
+/// 系统休眠唤醒、锁屏亮屏或显示器分辨率/缩放变化时调用。
+/// 若主窗口此刻可见则立刻重建 WebView2 合成表面；若此刻正最小化/隐藏，
+/// 则记下强制标志，等下一次打开主窗口时必定执行完整表面恢复。
+pub fn on_system_wake_native(main_visible_now: bool) {
+    {
+        let mut guard = MAIN_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.force_bounce = true;
+    }
+    if main_visible_now {
+        on_main_restored_native();
+    }
+}
+
+/// 编排一次主窗口 WebView2 表面恢复（完全异步，绝不阻塞 Win32 WndProc / UI 线程）：
+/// 1. 立即同步子容器尺寸、确保 `SetIsVisible(true)` 并做 1px 内边界轻推以校正客户区；
+/// 2. 在 150ms（Win11 还原动画结束、DWM 清除遮挡标记）后再补一次完整刷新
+///    （长时间最小化或休眠唤醒后附加 `SetIsVisible(false -> true)` 重建 DirectComposition 表面），
+///    同时推送最新播放状态与 `window-restored` 事件给前端。
+fn schedule_main_restore_refresh(app: AppHandle, need_bounce: bool) {
+    let gen = RESTORE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let lc = of(MAIN);
+
+    // 若用户手动开启了「隐藏时挂起」，先在后台线程 Resume，再做表面刷新
+    if lc.suspended.load(Ordering::Relaxed) || matches!(lc.state(), State::Suspended | State::Resuming) {
+        let app_bg = app.clone();
+        std::thread::Builder::new()
+            .name("rustmusic-restore-wake".into())
+            .spawn(move || {
+                lc.ensure_awake(&app_bg);
+                if RESTORE_GEN.load(Ordering::Acquire) == gen {
+                    refresh_surface(&app_bg, MAIN, true);
+                    let _ = app_bg.emit_to(MAIN, "window-restored", ());
+                }
+            })
+            .ok();
+        return;
+    }
+
+    // 立即校正第一帧（不翻转可见性，避免还原瞬间闪黑）
+    refresh_surface(&app, MAIN, false);
+
+    // 延迟 150ms 二次刷新：避开 Win11 最小化恢复动画期的遮挡竞态
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(POST_RESTORE_REFRESH_DELAY).await;
+        if RESTORE_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
+        let Some(win) = app.get_webview_window(MAIN) else {
+            return;
+        };
+        if !is_effectively_visible(&win) {
+            return;
+        }
+        lc.ensure_awake(&app);
+        refresh_surface(&app, MAIN, need_bounce);
+        lc.sync_player_state(&app);
+        let _ = app.emit_to(MAIN, "window-restored", ());
+    });
 }
 
 /// 按设置项初始化挂起能力（启动时调用一次）。
 /// 默认关闭：只有用户显式在设置里开启，主窗口才会在隐藏后挂起。
 pub fn load_from_settings(app: &AppHandle) {
+    init_app(app);
     let enabled = app
         .try_state::<crate::state::AppState>()
         .and_then(|state| {
@@ -360,6 +510,7 @@ pub fn set_suspend_enabled(label: &str, on: bool) {
 
 /// 可见性观察线程：主窗口与迷你面板共用一条线程，避免两套休眠状态。
 pub fn spawn_watcher(app: AppHandle) {
+    init_app(&app);
     std::thread::Builder::new()
         .name("rustmusic-webview-lifecycle".into())
         .spawn(move || {
@@ -371,8 +522,8 @@ pub fn spawn_watcher(app: AppHandle) {
             loop {
                 std::thread::sleep(POLL);
                 // 系统睡眠 / 极长卡顿会让轮询出现超长间隔。
-                // 醒来后 WebView2 有可能停在「不可见」或「仍挂起」的坏状态，
-                // 这里统一做一次恢复：还原可见性、必要时 Resume、再补一帧播放状态。
+                // 醒来后 WebView2 有可能停在「不可见」、表面被回收或「仍挂起」的坏状态，
+                // 这里统一做一次恢复：还原可见性、标记强制表面刷新、必要时 Resume。
                 let now_wall = std::time::SystemTime::now();
                 if let Ok(gap) = now_wall.duration_since(last_wall) {
                     if gap > WAKE_GAP {
@@ -386,6 +537,11 @@ pub fn spawn_watcher(app: AppHandle) {
                                 lc.restore_visible_if_needed(&app);
                             }
                         }
+                        let main_visible_now = app
+                            .get_webview_window(MAIN)
+                            .map(|w| is_effectively_visible(&w))
+                            .unwrap_or(false);
+                        on_system_wake_native(main_visible_now);
                     }
                 }
                 last_wall = now_wall;
@@ -398,13 +554,24 @@ pub fn spawn_watcher(app: AppHandle) {
                         continue;
                     };
                     let lc = of(label);
-                    // 可见性要两个来源都为真才算可见：
-                    // - Win32 IsWindowVisible 能发现「被系统层面隐藏」，但个别子窗口会误报为可见；
-                    // - Tauri 的 is_visible() 反映框架的 show/hide，但对系统层面的隐藏不敏感。
-                    // 取交集后两种情况都不会误判，隐藏就一定会挂起、显示就一定会唤醒。
-                    let visible_now = win.is_visible().unwrap_or(true) && is_window_visible(&win);
+                    // 有效可见性 = 框架认为可见 && Win32 窗口可见 && 未处于最小化（IsIconic）：
+                    // 此前未排除最小化态，导致最小化到任务栏期间 MAIN_VISIBLE 一直为 true，
+                    // 既浪费后台 IPC/频谱算力，又无法在从任务栏还原时感知隐藏->显示切换。
+                    let visible_now = is_effectively_visible(&win);
                     if label == MAIN {
-                        MAIN_VISIBLE.store(visible_now, Ordering::Relaxed);
+                        if visible_now {
+                            if !MAIN_VISIBLE.load(Ordering::Relaxed) {
+                                on_main_restored_native();
+                            } else {
+                                MAIN_VISIBLE.store(true, Ordering::Relaxed);
+                            }
+                        } else {
+                            if MAIN_VISIBLE.load(Ordering::Relaxed) {
+                                on_main_hidden_native();
+                            } else {
+                                MAIN_VISIBLE.store(false, Ordering::Relaxed);
+                            }
+                        }
                     }
                     if visible_now {
                         *hidden_at = None;
@@ -425,8 +592,7 @@ pub fn spawn_watcher(app: AppHandle) {
                                 } else if label == MINI && lc.state() == State::Inactive {
                                     // 只有迷你面板在关闭挂起时仍降内存级别：
                                     // 它是常驻辅助窗口，LOW 已验证有效。
-                                    // 主窗口在未开启挂起时**完全不动**——不改内存级别、
-                                    // 不碰 COM，把「隐藏后恢复异常」的可能性降到最低。
+                                    // 主窗口在未开启挂起时保持正常内存级别，避免触发不可控的挂起错误。
                                     lc.enter_low(&app);
                                 }
                             }
@@ -436,6 +602,135 @@ pub fn spawn_watcher(app: AppHandle) {
             }
         })
         .ok();
+}
+
+/// 主动刷新 WebView2 合成表面与边界（解决 Win11 长时间最小化/锁屏后出现黑框占位的问题）。
+///
+/// 通过 `with_webview` 异步投递到 UI 线程执行，绝不阻塞调用方：
+/// - 同步 wry 宿主子窗口尺寸至父窗口真实客户区；
+/// - 必要时做一次 `SetIsVisible(false -> true)`，通知 Chromium `RenderWidgetHostView`
+///   重建被 DWM/GPU 回收的 DirectComposition 表面（若主窗口仍在前台则恢复焦点）；
+/// - 仅对 WebView2 内部 `SetBounds` 做 1px 轻推再恢复精确尺寸（不改变外层应用窗口大小，无窗口抖动），
+///   绕过 WebView2「同尺寸忽略」短路逻辑，强制 Viz 提交新帧；
+/// - 调用 `NotifyParentWindowPositionChanged` 与 `RedrawWindow` 促使 DWM 立刻呈现。
+pub fn refresh_surface(app: &AppHandle, label: &str, bounce_visibility: bool) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetForegroundWindow, IsIconic, IsWindowVisible, SetWindowPos,
+            SWP_NOACTIVATE, SWP_NOZORDER,
+        };
+
+        let Some(win) = app.get_webview_window(label) else {
+            return;
+        };
+        let Ok(raw_hwnd) = win.hwnd() else {
+            return;
+        };
+        let parent_raw = raw_hwnd.0 as usize;
+
+        let _ = win.with_webview(move |wv| {
+            let parent_sys = parent_raw as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                // 投递到 UI 线程后再次确认窗口当前确实可见且未最小化
+                if IsWindowVisible(parent_sys) == 0 || IsIconic(parent_sys) != 0 {
+                    return;
+                }
+                let mut client = std::mem::zeroed::<windows_sys::Win32::Foundation::RECT>();
+                if GetClientRect(parent_sys, &mut client) == 0 {
+                    return;
+                }
+                let width = client.right - client.left;
+                let height = client.bottom - client.top;
+                if width <= 0 || height <= 0 {
+                    return;
+                }
+
+                let controller = wv.controller();
+                let was_foreground = GetForegroundWindow() == parent_sys;
+
+                // 1. 同步 wry 容器子 HWND 尺寸至真实客户区
+                let mut child_hwnd = HWND::default();
+                if controller.ParentWindow(&mut child_hwnd).is_ok() && !child_hwnd.0.is_null() {
+                    let _ = SetWindowPos(
+                        child_hwnd.0 as windows_sys::Win32::Foundation::HWND,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+
+                // 2. 长时间最小化 / 休眠唤醒后通过可见性翻转强制重建 DComp 表面
+                if bounce_visibility {
+                    let _ = controller.SetIsVisible(false);
+                }
+                let _ = controller.SetIsVisible(true);
+
+                // 3. 对内部控制器边界做 1px 轻推再复原，绕过 WebView2 同尺寸 no-op 优化
+                let exact = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                if width > 1 && height > 1 {
+                    let nudged = RECT {
+                        left: 0,
+                        top: 0,
+                        right: width - 1,
+                        bottom: height,
+                    };
+                    let _ = controller.SetBounds(nudged);
+                }
+                let _ = controller.SetBounds(exact);
+                let _ = controller.NotifyParentWindowPositionChanged();
+
+                if bounce_visibility && was_foreground {
+                    let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+
+                let _ = RedrawWindow(
+                    parent_sys,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, label, bounce_visibility);
+    }
+}
+
+/// 窗口当前是否真正对用户可见（未隐藏且未最小化）。
+pub fn is_effectively_visible(win: &tauri::WebviewWindow) -> bool {
+    win.is_visible().unwrap_or(true) && is_window_visible(win) && !is_window_minimized(win)
+}
+
+/// 直接查询 Win32 是否处于最小化（`IsIconic`），避免依赖框架缓存的状态。
+#[cfg(windows)]
+pub fn is_window_minimized(win: &tauri::WebviewWindow) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+
+    match win.hwnd() {
+        Ok(hwnd) => unsafe { IsIconic(hwnd.0 as _) != 0 },
+        Err(_) => win.is_minimized().unwrap_or(false),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_minimized(win: &tauri::WebviewWindow) -> bool {
+    win.is_minimized().unwrap_or(false)
 }
 
 /// 把指定 WebView 的内存目标级别设为 LOW / NORMAL。
@@ -520,8 +815,7 @@ pub fn is_window_visible(_win: &tauri::WebviewWindow) -> bool {
 fn do_suspend(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
     #[cfg(windows)]
     {
-        use std::sync::atomic::AtomicBool;
-        use std::sync::Arc;
+        use std::sync::mpsc;
 
         use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
         use webview2_com::TrySuspendCompletedHandler;
@@ -531,21 +825,21 @@ fn do_suspend(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
         let Some(win) = app.get_webview_window(label) else {
             return false;
         };
-        // TrySuspend 是异步的：这里用一次同步的「发起是否成功」判断，
-        // 真正的挂起结果在完成回调里；发起失败就当失败处理。
-        // 闭包要求 Send + 'static，所以状态与标签都用 Arc / String 移进去。
-        let started = Arc::new(AtomicBool::new(false));
-        let started_in = started.clone();
+        // `with_webview` 把闭包投递到 UI 线程异步执行，这里（仅在后台线程调用）
+        // 通过带超时的通道等待发起结果，避免旧实现立即读取 AtomicBool 永远读到 false。
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
         let label_owned = label.to_string();
         let lc_for_handler: &'static WebviewLifecycle = lc;
         let app_for_handler = app.clone();
         let result = win.with_webview(move |wv| {
             let controller = wv.controller();
             let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+                let _ = tx.try_send(false);
                 return;
             };
             let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
                 eprintln!("[lifecycle] {label_owned} 不支持挂起");
+                let _ = tx.try_send(false);
                 return;
             };
             // 必须先标记不可见，否则 TrySuspend 返回 E_ILLEGAL_METHOD_CALL
@@ -570,15 +864,16 @@ fn do_suspend(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
             }));
             if let Err(e) = unsafe { core3.TrySuspend(&handler) } {
                 eprintln!("[lifecycle] {label_owned} 发起挂起失败: {e:?}");
+                let _ = tx.try_send(false);
             } else {
-                started_in.store(true, Ordering::Relaxed);
+                let _ = tx.try_send(true);
             }
         });
-        result.is_ok() && started.load(Ordering::Relaxed)
+        result.is_ok() && rx.recv_timeout(Duration::from_millis(800)).unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, label);
+        let _ = (app, lc);
         false
     }
 }
@@ -587,36 +882,63 @@ fn do_resume(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
     let label = lc.label;
     #[cfg(windows)]
     {
+        use std::sync::mpsc;
+
         use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
         use windows::core::Interface;
 
         let Some(win) = app.get_webview_window(label) else {
             return false;
         };
-        let resumed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let resumed_in = resumed.clone();
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
         let label_owned = label.to_string();
         let result = win.with_webview(move |wv| {
             let controller = wv.controller();
             let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+                let _ = tx.try_send(false);
                 return;
             };
             let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
+                let _ = tx.try_send(false);
                 return;
             };
             match unsafe { core3.Resume() } {
                 Ok(()) => {
                     let _ = unsafe { controller.SetIsVisible(true) };
-                    resumed_in.store(true, Ordering::Relaxed);
+                    let _ = tx.try_send(true);
                 }
-                Err(e) => eprintln!("[lifecycle] {label_owned} 恢复失败: {e:?}"),
+                Err(e) => {
+                    eprintln!("[lifecycle] {label_owned} 恢复失败: {e:?}");
+                    let _ = tx.try_send(false);
+                }
             }
         });
-        result.is_ok() && resumed.load(Ordering::Relaxed)
+        result.is_ok() && rx.recv_timeout(Duration::from_millis(800)).unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
         let _ = (app, label);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_bounce_visibility, LONG_HIDE_BOUNCE_THRESHOLD};
+    use std::time::Duration;
+
+    #[test]
+    fn bounce_visibility_triggers_on_long_hide_or_system_wake() {
+        // 短暂最小化且未休眠：不翻转可见性，避免还原闪动
+        assert!(!should_bounce_visibility(Duration::from_millis(500), false));
+        assert!(!should_bounce_visibility(
+            LONG_HIDE_BOUNCE_THRESHOLD - Duration::from_millis(1),
+            false
+        ));
+        // 长时间最小化/隐藏：强制翻转重建 DirectComposition 表面
+        assert!(should_bounce_visibility(LONG_HIDE_BOUNCE_THRESHOLD, false));
+        assert!(should_bounce_visibility(Duration::from_secs(600), false));
+        // 系统休眠唤醒 / 显示器变化：即使时间很短也要强制重建表面
+        assert!(should_bounce_visibility(Duration::ZERO, true));
     }
 }

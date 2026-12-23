@@ -26,6 +26,8 @@ pub enum BlockReason {
     UnsupportedFormat,
     /// 网络异常 / 服务端错误
     Network,
+    /// 本次解析/缓冲被新的用户操作主动取消（切歌 / 暂停 / 停止），非故障
+    Cancelled,
     /// 其他未归类原因
     Unknown,
 }
@@ -51,11 +53,12 @@ impl BlockReason {
             BlockReason::Copyright => 600,
             BlockReason::VipRequired => 600,
             BlockReason::UnsupportedFormat => 1800,
-            BlockReason::Unknown => 60,
+            // 未知异常（如瞬时解析/解码失败）不宜长缓存，避免用户稍后重播仍被挡住
+            BlockReason::Unknown => 15,
             // 频控退避要短，避免用户"等一会儿再点"仍然被缓存挡住
             BlockReason::RateLimited => 20,
             BlockReason::Network => 10,
-            BlockReason::AuthRequired => 0,
+            BlockReason::AuthRequired | BlockReason::Cancelled => 0,
         }
     }
 
@@ -68,6 +71,7 @@ impl BlockReason {
             BlockReason::AuthRequired => "登录失效",
             BlockReason::UnsupportedFormat => "加密格式不支持",
             BlockReason::Network => "网络异常",
+            BlockReason::Cancelled => "已取消",
             BlockReason::Unknown => "原因未知",
         }
     }
@@ -101,6 +105,7 @@ impl BlockReason {
                 title,
                 if detail.is_empty() { String::new() } else { format!("（{}）", detail) }
             ),
+            BlockReason::Cancelled => String::new(),
             BlockReason::Unknown => format!(
                 "「{}」无法播放{}",
                 title,
@@ -152,6 +157,10 @@ impl PlaybackBlock {
         Self::new(BlockReason::Network, detail)
     }
 
+    pub fn cancelled() -> Self {
+        Self::new(BlockReason::Cancelled, String::new())
+    }
+
     pub fn unknown(detail: impl Into<String>) -> Self {
         Self::new(BlockReason::Unknown, detail)
     }
@@ -171,6 +180,7 @@ impl PlaybackBlock {
                 BlockReason::Copyright => 4,
                 BlockReason::Network => 5,
                 BlockReason::Unknown => 6,
+                BlockReason::Cancelled => 7,
             }
         }
         blocks

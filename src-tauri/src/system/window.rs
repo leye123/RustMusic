@@ -18,10 +18,16 @@ pub struct WindowState {
     pub maximized: bool,
 }
 
-/// 保存当前窗口状态到数据库
+/// 保存当前窗口状态到数据库（最小化态或离屏图标坐标直接跳过，避免覆盖正常几何状态）
 pub fn save_window_state(window: &WebviewWindow, state: &AppState) {
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
     let Ok(pos) = window.outer_position() else { return };
     let Ok(size) = window.outer_size() else { return };
+    if size.width < 400 || size.height < 300 || pos.x <= -30_000 || pos.y <= -30_000 {
+        return;
+    }
     let maximized = window.is_maximized().unwrap_or(false);
     let ws = WindowState {
         x: pos.x, y: pos.y,

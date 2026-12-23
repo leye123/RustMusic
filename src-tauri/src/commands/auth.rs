@@ -56,8 +56,16 @@ pub async fn login_by_captcha(
     phone: String,
     captcha: String,
 ) -> Result<LoginResult, AppError> {
-    state.providers.kugou_community_auth().login_by_captcha(&phone, &captcha).await
-        .map_err(|e| e.to_app_error())
+    let res = state
+        .providers
+        .kugou_community_auth()
+        .login_by_captcha(&phone, &captcha)
+        .await
+        .map_err(|e| e.to_app_error())?;
+    if res.success {
+        state.clear_failed_cache();
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -66,14 +74,30 @@ pub async fn login_by_password(
     username: String,
     password: String,
 ) -> Result<LoginResult, AppError> {
-    state.providers.kugou_community_auth().login_by_password(&username, &password).await
-        .map_err(|e| e.to_app_error())
+    let res = state
+        .providers
+        .kugou_community_auth()
+        .login_by_password(&username, &password)
+        .await
+        .map_err(|e| e.to_app_error())?;
+    if res.success {
+        state.clear_failed_cache();
+    }
+    Ok(res)
 }
 
 #[tauri::command]
 pub async fn refresh_login(state: State<'_, AppState>) -> Result<LoginResult, AppError> {
-    state.providers.kugou_community_auth().refresh_token().await
-        .map_err(|e| e.to_app_error())
+    let res = state
+        .providers
+        .kugou_community_auth()
+        .refresh_token()
+        .await
+        .map_err(|e| e.to_app_error())?;
+    if res.success {
+        state.clear_failed_cache();
+    }
+    Ok(res)
 }
 
 /// 校验当前登录态（服务端确认 token 是否有效），并补全昵称/VIP。
@@ -101,8 +125,16 @@ pub async fn qr_check_state(
     state: State<'_, AppState>,
     info: QrCodeInfo,
 ) -> Result<QrCheckResult, AppError> {
-    state.providers.kugou_community_auth().check_qr_code(&info).await
-        .map_err(|e| e.to_app_error())
+    let res = state
+        .providers
+        .kugou_community_auth()
+        .check_qr_code(&info)
+        .await
+        .map_err(|e| e.to_app_error())?;
+    if res.login_result.as_ref().map(|r| r.success).unwrap_or(false) {
+        state.clear_failed_cache();
+    }
+    Ok(res)
 }
 
 // ===== 网易云音乐（仅二维码扫码登录，原生直连） =====
@@ -152,10 +184,14 @@ pub async fn netease_qr_check_state(
     state: State<'_, AppState>,
     info: QrCodeInfo,
 ) -> Result<QrCheckResult, AppError> {
-    state
+    let res = state
         .providers
         .netease_auth()
         .check_qr_code(&info)
         .await
-        .map_err(|e| e.to_app_error())
+        .map_err(|e| e.to_app_error())?;
+    if res.login_result.as_ref().map(|r| r.success).unwrap_or(false) {
+        state.clear_failed_cache();
+    }
+    Ok(res)
 }

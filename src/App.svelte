@@ -159,6 +159,8 @@
     let unlistenPlayer: (() => void) | null = null;
     let unlistenPlayerError: (() => void) | null = null;
     let unlistenNav: (() => void) | null = null;
+    let unlistenRestored: (() => void) | null = null;
+    let restoreRaf = 0;
     const stopUpdater = updaterStore.init();
     void backgroundStore.init();
 
@@ -220,12 +222,38 @@
       })
       .catch(() => {});
 
+    // 从长时间最小化 / 托盘隐藏 / 休眠恢复后同步最新播放状态并触发一帧合成器重绘
+    listen('window-restored', () => {
+      if (disposed) return;
+      playerApi
+        .getState()
+        .then((s) => {
+          if (!disposed) {
+            playerStore.update(s);
+            void visualStore.load(s.currentSongId ?? null);
+          }
+        })
+        .catch(() => {});
+      cancelAnimationFrame(restoreRaf);
+      restoreRaf = requestAnimationFrame(() => {
+        if (disposed) return;
+        window.dispatchEvent(new Event('resize'));
+      });
+    })
+      .then((un) => {
+        if (disposed) un();
+        else unlistenRestored = un;
+      })
+      .catch(() => {});
+
     return () => {
       disposed = true;
+      cancelAnimationFrame(restoreRaf);
       stopUpdater();
       unlistenPlayer?.();
       unlistenPlayerError?.();
       unlistenNav?.();
+      unlistenRestored?.();
       noticeStore.clear();
     };
   });

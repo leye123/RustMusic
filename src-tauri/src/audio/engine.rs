@@ -82,6 +82,9 @@ struct PlayerStateInner {
     rg_gain: AtomicU32,
     /// ReplayGain 模式（0 关 / 1 单曲 / 2 专辑）
     rg_mode: AtomicU32,
+    /// CPAL 输出流是否曾发生致命错误（设备拔出 / WASAPI 流失效）。
+    /// 下次下发播放命令时自动重建输出流，避免之后点击任何歌曲都无声卡死。
+    stream_broken: AtomicBool,
 }
 
 impl PlayerStateInner {
@@ -131,6 +134,100 @@ pub enum PlayerCommand {
     Shutdown,
 }
 
+impl PlayerCommand {
+    /// 是否应抢占/取消当前正在进行的云端解析与连跳。
+    /// 新点歌、切歌、暂停、停止与清空队列会立刻中止旧的网络等待；
+    /// 调音量/静音/播放模式/定位与恢复播放不会打断刚下发的切歌。
+    fn preempts_open(&self) -> bool {
+        matches!(
+            self,
+            PlayerCommand::PlayQueue { .. }
+                | PlayerCommand::RestoreQueue { .. }
+                | PlayerCommand::ReplaceQueue { keep_current: false, .. }
+                | PlayerCommand::PlayIndex(_)
+                | PlayerCommand::Next
+                | PlayerCommand::Previous
+                | PlayerCommand::Pause
+                | PlayerCommand::Stop
+                | PlayerCommand::Shutdown
+        )
+    }
+
+    /// 是否需要保证音频输出流处于健康可用状态
+    fn needs_output_stream(&self) -> bool {
+        matches!(
+            self,
+            PlayerCommand::Play
+                | PlayerCommand::PlayQueue { .. }
+                | PlayerCommand::PlayIndex(_)
+                | PlayerCommand::Next
+                | PlayerCommand::Previous
+        )
+    }
+}
+
+/// 切歌 / 暂停 / 停止抢占取消令牌：
+/// 新命令入队前立即递增代数并通过 watch 广播，正在阻塞等待网络的云端解析/下载
+/// 会在毫秒内中止，彻底杜绝旧歌单或长 VIP 连跳把解码线程锁死。
+pub struct PlaybackCancel {
+    gen: AtomicU64,
+    tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl PlaybackCancel {
+    pub fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(0u64);
+        Self {
+            gen: AtomicU64::new(0),
+            tx,
+        }
+    }
+
+    pub fn current(&self) -> u64 {
+        self.gen.load(Ordering::Acquire)
+    }
+
+    pub fn bump(&self) -> u64 {
+        let next = self.gen.fetch_add(1, Ordering::AcqRel) + 1;
+        // 必须用 send_replace 而非 send：没有活跃订阅者时 watch::Sender::send 会直接返回
+        // Err 且不更新内部值，导致后续 subscribe() 读到陈旧的 0 而误触发立即取消！
+        self.tx.send_replace(next);
+        next
+    }
+
+    pub fn is_cancelled(&self, expected: u64) -> bool {
+        self.gen.load(Ordering::Acquire) != expected
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    pub async fn wait_cancelled(
+        &self,
+        rx: &mut tokio::sync::watch::Receiver<u64>,
+        expected: u64,
+    ) {
+        loop {
+            // 先标记当前 watched 值为已读，再以原子代数 gen 作为唯一权威判断是否已取消，
+            // 既避免无订阅者/时序差造成的误取消，又不漏掉 borrow 之后到达的新 bump。
+            let _ = rx.borrow_and_update();
+            if self.is_cancelled(expected) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Default for PlaybackCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 带同步确认的命令封装。
 ///
 /// 关键：Tauri 命令在发送后必须等待控制线程"已应用"再读取状态，
@@ -139,6 +236,8 @@ pub enum PlayerCommand {
 struct CommandEnvelope {
     cmd: PlayerCommand,
     ack: Option<Sender<()>>,
+    /// 入队时的抢占代数；若处理时发现代数已被更新，说明已有更新的用户操作，直接跳过耗时打开
+    enqueued_gen: u64,
 }
 
 /// 状态事件回调类型
@@ -169,6 +268,10 @@ pub struct AudioEngine {
     output: std::sync::Mutex<Option<cpal::Stream>>,
     /// 当前实际使用的输出设备（回读给设置页）
     current_device: std::sync::Mutex<OutputDevice>,
+    /// 用户首选输出设备 id（输出流异常自愈时优先重建该设备）
+    preferred_device: std::sync::Mutex<Option<String>>,
+    /// 抢占取消令牌：新切歌/暂停/停止命令入队前立即打断正在进行的云端解析/下载
+    cancel: Arc<PlaybackCancel>,
 }
 
 /// 可选的输出设备。
@@ -220,6 +323,15 @@ impl AudioEngine {
         resolver: Option<RemoteResolver>,
         device: Option<String>,
     ) -> Result<Self, String> {
+        Self::with_resolver_device_and_cancel(resolver, device, Arc::new(PlaybackCancel::new()))
+    }
+
+    /// 完整构造方法：支持外部注入与 `RemoteResolver` 共享的抢占取消令牌
+    pub fn with_resolver_device_and_cancel(
+        resolver: Option<RemoteResolver>,
+        device: Option<String>,
+        cancel: Arc<PlaybackCancel>,
+    ) -> Result<Self, String> {
         const RING_SAMPLES: usize = 192_000; // 约 1 秒 @48kHz 立体声，有界
 
         let ring = Arc::new(PcmRingBuffer::new(RING_SAMPLES));
@@ -239,6 +351,7 @@ impl AudioEngine {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
@@ -249,12 +362,13 @@ impl AudioEngine {
         eq.publish(&EqSettings::default(), state.sample_rate.load(Ordering::Relaxed) as f32);
 
         // 构建 CPAL 输出流（指定设备不存在时自动回退到系统默认）
+        let preferred = device.filter(|s| !s.is_empty());
         let (stream, actual_device) = Self::build_output_stream(
             ring.clone(),
             state.clone(),
             error_cb.clone(),
             eq.clone(),
-            device.as_deref(),
+            preferred.as_deref(),
         )?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<CommandEnvelope>();
@@ -264,10 +378,19 @@ impl AudioEngine {
         let ctrl_state = state.clone();
         let ctrl_meta = meta.clone();
         let ctrl_error = error_cb.clone();
+        let ctrl_cancel = cancel.clone();
         std::thread::Builder::new()
             .name("rustmusic-decoder".into())
             .spawn(move || {
-                control_loop(cmd_rx, ctrl_ring, ctrl_state, ctrl_meta, resolver, ctrl_error);
+                control_loop(
+                    cmd_rx,
+                    ctrl_ring,
+                    ctrl_state,
+                    ctrl_meta,
+                    resolver,
+                    ctrl_error,
+                    ctrl_cancel,
+                );
             })
             .map_err(|e| format!("启动解码线程失败: {}", e))?;
 
@@ -281,6 +404,8 @@ impl AudioEngine {
             error_cb,
             output: std::sync::Mutex::new(Some(stream)),
             current_device: std::sync::Mutex::new(actual_device),
+            preferred_device: std::sync::Mutex::new(preferred),
+            cancel,
         })
     }
 
@@ -314,6 +439,7 @@ impl AudioEngine {
                 return;
             }
             state.playing.store(false, Ordering::Relaxed);
+            state.stream_broken.store(true, Ordering::Release);
             if let Ok(slot) = error_cb.lock() {
                 if let Some(cb) = slot.as_ref() {
                     cb(format!("音频输出设备异常：{}", e));
@@ -434,22 +560,52 @@ impl AudioEngine {
         Ok((stream, actual))
     }
 
+    /// 若输出流曾因设备拔出/WASAPI 失效中断，则在下次播放前自动尝试重建（零开销快路径）
+    fn ensure_output_stream(&self) {
+        if !self.state.stream_broken.load(Ordering::Acquire) {
+            return;
+        }
+        let wanted = self.preferred_device.lock().ok().and_then(|g| g.clone());
+        eprintln!("[audio] 检测到输出流曾异常中断，尝试自动重建音频输出流...");
+        if self.set_output_device(wanted).is_ok() || self.set_output_device(None).is_ok() {
+            self.state.stream_broken.store(false, Ordering::Release);
+            let eq = self.eq_settings();
+            self.set_eq(eq);
+            eprintln!("[audio] 音频输出流已自动恢复");
+        }
+    }
+
     /// 异步发送命令（不等待应用完成）。用于 Drop/Shutdown 等无需回读状态的场景。
     pub fn send(&self, cmd: PlayerCommand) -> Result<(), String> {
+        if cmd.needs_output_stream() {
+            self.ensure_output_stream();
+        }
+        let enqueued_gen = if cmd.preempts_open() {
+            self.cancel.bump()
+        } else {
+            self.cancel.current()
+        };
         self.cmd_tx
-            .send(CommandEnvelope { cmd, ack: None })
+            .send(CommandEnvelope { cmd, ack: None, enqueued_gen })
             .map_err(|e| e.to_string())
     }
 
     /// 同步发送命令并等待控制线程应用完成后返回。
     /// 保证随后 player_state() 读到的是命令生效后的状态（修复播放/暂停状态切换延迟）。
     pub fn send_sync(&self, cmd: PlayerCommand) -> Result<(), String> {
+        if cmd.needs_output_stream() {
+            self.ensure_output_stream();
+        }
+        let enqueued_gen = if cmd.preempts_open() {
+            self.cancel.bump()
+        } else {
+            self.cancel.current()
+        };
         let (ack_tx, ack_rx) = mpsc::channel();
         self.cmd_tx
-            .send(CommandEnvelope { cmd, ack: Some(ack_tx) })
+            .send(CommandEnvelope { cmd, ack: Some(ack_tx), enqueued_gen })
             .map_err(|e| e.to_string())?;
-        // 控制线程通常数毫秒内响应；切歌类命令已在应用前 ack，
-        // 这里给普通命令留 10s 余量（解码线程可能正在解析云端歌曲）。
+        // 抢占取消会让旧的云端解析在毫秒内退出，这里保留 10s 作为兜底上限。
         ack_rx
             .recv_timeout(Duration::from_secs(10))
             .map_err(|e| format!("音频引擎繁忙，请稍后重试（{}）", e))
@@ -629,6 +785,9 @@ impl AudioEngine {
             *slot = None;
         }
         let wanted = id.filter(|s| !s.is_empty());
+        if let Ok(mut slot) = self.preferred_device.lock() {
+            *slot = wanted.clone();
+        }
         let built = Self::build_output_stream(
             self.ring.clone(),
             self.state.clone(),
@@ -644,6 +803,7 @@ impl AudioEngine {
                 if let Ok(mut slot) = self.current_device.lock() {
                     *slot = actual.clone();
                 }
+                self.state.stream_broken.store(false, Ordering::Release);
                 Ok(actual)
             }
             Err(e) => {
@@ -661,6 +821,7 @@ impl AudioEngine {
                     if let Ok(mut slot) = self.current_device.lock() {
                         *slot = actual;
                     }
+                    self.state.stream_broken.store(false, Ordering::Release);
                 }
                 Err(format!("切换输出设备失败：{}", e))
             }
@@ -674,7 +835,12 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(CommandEnvelope { cmd: PlayerCommand::Shutdown, ack: None });
+        let gen = self.cancel.bump();
+        let _ = self.cmd_tx.send(CommandEnvelope {
+            cmd: PlayerCommand::Shutdown,
+            ack: None,
+            enqueued_gen: gen,
+        });
     }
 }
 
@@ -864,6 +1030,7 @@ fn control_loop(
     meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
     resolver: Option<RemoteResolver>,
     error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
+    cancel: Arc<PlaybackCancel>,
 ) {
     let mut queue = PlayQueue::new();
     let mut source: Option<PlaybackSource> = None;
@@ -883,12 +1050,14 @@ fn control_loop(
     let mut decode_failures = 0u32;
 
     loop {
-        // ---- 1. 排空所有待处理命令（保证暂停/切歌命令不被解码阻塞） ----
+        // ---- 1. 先一次性排空全部待处理命令并即时回 ack，再按最新意图执行（跳过被抢占的旧耗时打开） ----
         let mut should_break = false;
+        let mut preempted_this_tick = false;
         let mut ack_after_apply: Vec<Sender<()>> = Vec::new();
+        let mut pending: Vec<CommandEnvelope> = Vec::new();
         while let Ok(mut envelope) = rx.try_recv() {
             // PlayQueue / 切歌类命令可能触发云端歌曲的网络解析与下载。
-            // 先回 ack（命令已被接受），再做耗时工作，避免调用方 5s 超时。
+            // 先回 ack（命令已被接受），再做耗时工作，避免调用方超时。
             let heavy = matches!(
                 &envelope.cmd,
                 PlayerCommand::PlayQueue { .. }
@@ -903,6 +1072,11 @@ fn control_loop(
                     let _ = ack.send(());
                 }
             }
+            pending.push(envelope);
+        }
+
+        for mut envelope in pending {
+            let cmd_gen = envelope.enqueued_gen;
             match envelope.cmd {
                 PlayerCommand::RestoreQueue { songs, start_index } => {
                     let start = start_index.min(songs.len().saturating_sub(1));
@@ -932,28 +1106,69 @@ fn control_loop(
                     decode_failures = 0;
                     queue.set_songs(songs, Some(start_index));
                     // 目标格式必须在打开解码器之前刷新：重采样器要按它构造。
-                    // 旧实现是先调用后刷新，只因为 open_current 忽略该参数才没出问题。
                     target = TargetFormat {
                         sample_rate: state.sample_rate.load(Ordering::Relaxed),
                         channels: state.channels.load(Ordering::Relaxed) as usize,
                     };
-                    source = open_with_skip(
-                        &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
-                    );
                     last_position_ms = 0;
                     state.position_ms.store(0, Ordering::Relaxed);
-                    // "播放全部/指定歌曲"发送 PlayQueue 即应开始播放（play_all 不会再单独发 Play）
-                    if source.is_some() {
-                        state.playing.store(true, Ordering::Relaxed);
+                    if cancel.is_cancelled(cmd_gen) {
+                        // 已有更新的切歌/暂停/停止入队：直接跳过旧的耗时网络解析
+                        source = None;
+                        ring.clear();
+                        preempted_this_tick = true;
+                    } else {
+                        match open_with_skip(
+                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
+                        ) {
+                            OpenWithSkipOutcome::Opened(src) => {
+                                source = Some(src);
+                                state.playing.store(true, Ordering::Relaxed);
+                            }
+                            OpenWithSkipOutcome::Failed => {
+                                source = None;
+                                state.playing.store(false, Ordering::Relaxed);
+                            }
+                            OpenWithSkipOutcome::Cancelled => {
+                                source = None;
+                                preempted_this_tick = true;
+                            }
+                        }
                     }
                 }
                 PlayerCommand::Play => {
                     // 恢复队列后 source 为空：点播放时才真正打开当前曲
                     if source.is_none() && !queue.songs.is_empty() {
-                        source = open_with_skip(
-                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
-                        );
-                        last_position_ms = 0;
+                        let is_remote_uncached = queue
+                            .current_song()
+                            .map(|s| s.local_path.is_none())
+                            .unwrap_or(false);
+                        if is_remote_uncached {
+                            if let Some(ack) = envelope.ack.take() {
+                                let _ = ack.send(());
+                            }
+                        }
+                        if cancel.is_cancelled(cmd_gen) {
+                            preempted_this_tick = true;
+                        } else {
+                            match open_with_skip(
+                                &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
+                            ) {
+                                OpenWithSkipOutcome::Opened(src) => {
+                                    source = Some(src);
+                                    last_position_ms = 0;
+                                }
+                                OpenWithSkipOutcome::Failed => {
+                                    source = None;
+                                    state.playing.store(false, Ordering::Relaxed);
+                                    last_position_ms = 0;
+                                }
+                                OpenWithSkipOutcome::Cancelled => {
+                                    source = None;
+                                    preempted_this_tick = true;
+                                }
+                            }
+                        }
                     }
                     if source.is_some() {
                         state.playing.store(true, Ordering::Relaxed);
@@ -1014,13 +1229,29 @@ fn control_loop(
                     }
                     if reopen && !queue.songs.is_empty() {
                         consecutive_skips = 0;
-                        source = open_with_skip(
-                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
-                        );
-                        if source.is_some() {
-                            state.playing.store(true, Ordering::Relaxed);
-                            state.position_ms.store(0, Ordering::Relaxed);
-                            last_position_ms = 0;
+                        if cancel.is_cancelled(cmd_gen) {
+                            source = None;
+                            ring.clear();
+                            preempted_this_tick = true;
+                        } else {
+                            match open_with_skip(
+                                &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
+                            ) {
+                                OpenWithSkipOutcome::Opened(src) => {
+                                    source = Some(src);
+                                    state.playing.store(true, Ordering::Relaxed);
+                                    state.position_ms.store(0, Ordering::Relaxed);
+                                    last_position_ms = 0;
+                                }
+                                OpenWithSkipOutcome::Failed => {
+                                    source = None;
+                                    state.playing.store(false, Ordering::Relaxed);
+                                }
+                                OpenWithSkipOutcome::Cancelled => {
+                                    source = None;
+                                    preempted_this_tick = true;
+                                }
+                            }
                         }
                     } else if queue.songs.is_empty() {
                         source = None;
@@ -1048,36 +1279,90 @@ fn control_loop(
                         // 用户显式选曲：换解码器，计数从头开始
                         consecutive_skips = 0;
                         decode_failures = 0;
-                        source = open_with_skip(
-                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
-                        );
-                        state.playing.store(source.is_some(), Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
+                        if cancel.is_cancelled(cmd_gen) {
+                            source = None;
+                            ring.clear();
+                            preempted_this_tick = true;
+                        } else {
+                            match open_with_skip(
+                                &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
+                            ) {
+                                OpenWithSkipOutcome::Opened(src) => {
+                                    source = Some(src);
+                                    state.playing.store(true, Ordering::Relaxed);
+                                }
+                                OpenWithSkipOutcome::Failed => {
+                                    source = None;
+                                    state.playing.store(false, Ordering::Relaxed);
+                                }
+                                OpenWithSkipOutcome::Cancelled => {
+                                    source = None;
+                                    preempted_this_tick = true;
+                                }
+                            }
+                        }
                     }
                 }
                 PlayerCommand::Next => {
                     if queue.next().is_some() {
                         consecutive_skips = 0;
                         decode_failures = 0;
-                        source = open_with_skip(
-                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
-                        );
-                        state.playing.store(source.is_some(), Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
+                        if cancel.is_cancelled(cmd_gen) {
+                            source = None;
+                            ring.clear();
+                            preempted_this_tick = true;
+                        } else {
+                            match open_with_skip(
+                                &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
+                            ) {
+                                OpenWithSkipOutcome::Opened(src) => {
+                                    source = Some(src);
+                                    state.playing.store(true, Ordering::Relaxed);
+                                }
+                                OpenWithSkipOutcome::Failed => {
+                                    source = None;
+                                    state.playing.store(false, Ordering::Relaxed);
+                                }
+                                OpenWithSkipOutcome::Cancelled => {
+                                    source = None;
+                                    preempted_this_tick = true;
+                                }
+                            }
+                        }
                     }
                 }
                 PlayerCommand::Previous => {
                     if queue.previous().is_some() {
                         consecutive_skips = 0;
                         decode_failures = 0;
-                        source = open_with_skip(
-                            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
-                        );
-                        state.playing.store(source.is_some(), Ordering::Relaxed);
                         last_position_ms = 0;
                         state.position_ms.store(0, Ordering::Relaxed);
+                        if cancel.is_cancelled(cmd_gen) {
+                            source = None;
+                            ring.clear();
+                            preempted_this_tick = true;
+                        } else {
+                            match open_with_skip(
+                                &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
+                            ) {
+                                OpenWithSkipOutcome::Opened(src) => {
+                                    source = Some(src);
+                                    state.playing.store(true, Ordering::Relaxed);
+                                }
+                                OpenWithSkipOutcome::Failed => {
+                                    source = None;
+                                    state.playing.store(false, Ordering::Relaxed);
+                                }
+                                OpenWithSkipOutcome::Cancelled => {
+                                    source = None;
+                                    preempted_this_tick = true;
+                                }
+                            }
+                        }
                     }
                 }
                 PlayerCommand::Seek(sec) => {
@@ -1170,6 +1455,10 @@ fn control_loop(
         if should_break {
             break;
         }
+        // 本轮有打开过程被新命令抢占取消：不休眠，立刻回到循环顶部消费新命令
+        if preempted_this_tick {
+            continue;
+        }
 
         // ---- 2. 解码推进（仅在播放态） ----
         if state.playing.load(Ordering::Relaxed) {
@@ -1223,15 +1512,26 @@ fn control_loop(
                         }
 
                         // 当前歌曲结束：按模式选择下一首
-                        if let Some(next_idx) = queue.on_track_finished() {
-                            source = open_with_skip(
-                                &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
-                            );
-                            if next_idx < queue.songs.len() {
-                                update_meta(&meta, &queue, &state);
+                        if queue.on_track_finished().is_some() {
+                            let auto_gen = cancel.current();
+                            match open_with_skip(
+                                &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, auto_gen,
+                            ) {
+                                OpenWithSkipOutcome::Opened(src) => {
+                                    source = Some(src);
+                                    last_position_ms = 0;
+                                }
+                                OpenWithSkipOutcome::Failed => {
+                                    source = None;
+                                    state.playing.store(false, Ordering::Relaxed);
+                                    last_position_ms = 0;
+                                }
+                                OpenWithSkipOutcome::Cancelled => {
+                                    source = None;
+                                    last_position_ms = 0;
+                                    continue;
+                                }
                             }
-                            let _ = next_idx;
-                            last_position_ms = 0;
                         } else {
                             // 队列播完（顺序模式到末尾）。必须丢弃播放源：
                             // 否则下次 Play 命中 `source.is_some()` 只把 playing 置 true，
@@ -1279,14 +1579,26 @@ fn control_loop(
                                 decode_failures += 1;
                                 queue.on_track_finished()
                             };
-                            if let Some(next_idx) = next {
-                                source = open_with_skip(
-                                    &mut queue, &ring, &state, &meta, &resolver, &error_cb, target,
-                                );
-                                if next_idx < queue.songs.len() {
-                                    update_meta(&meta, &queue, &state);
+                            if next.is_some() {
+                                let auto_gen = cancel.current();
+                                match open_with_skip(
+                                    &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, auto_gen,
+                                ) {
+                                    OpenWithSkipOutcome::Opened(src) => {
+                                        source = Some(src);
+                                        last_position_ms = 0;
+                                    }
+                                    OpenWithSkipOutcome::Failed => {
+                                        source = None;
+                                        state.playing.store(false, Ordering::Relaxed);
+                                        last_position_ms = 0;
+                                    }
+                                    OpenWithSkipOutcome::Cancelled => {
+                                        source = None;
+                                        last_position_ms = 0;
+                                        continue;
+                                    }
                                 }
-                                last_position_ms = 0;
                             } else {
                                 source = None;
                                 state.playing.store(false, Ordering::Relaxed);
@@ -1320,15 +1632,25 @@ fn control_loop(
     }
 }
 
+/// `open_with_skip` 结果：区分正常打开、确定失败暂停与被新用户操作抢占取消
+enum OpenWithSkipOutcome {
+    Opened(PlaybackSource),
+    Failed,
+    Cancelled,
+}
+
 /// 打开当前歌曲；若该曲无法播放（本地文件丢失 / 云端受版权或 VIP 限制），
 /// 自动跳到下一首并通知 UI。
 ///
 /// 跳过规则：
-/// - 频控 / 登录失效：立即暂停并提示（继续跳过只会加重风控）；
+/// - 若有更新的用户切歌/暂停/停止操作到达（`cancel.is_cancelled(expected_gen)`），立刻静默中止，
+///   确保控制线程始终在毫秒内响应最新点击；
+/// - 频控 / 登录失效 / 网络异常：立即暂停并提示（继续跳过只会加重风控）；
 /// - 非 VIP 账号遇到 VIP 曲目（`BlockReason::VipRequired`）：不受 `MAX_CONSECUTIVE_SKIP`
-///   8 首上限限制，一直自动顺延跳过至下一首可播曲目，直到歌单结束（顺播到末尾或整队列
-///   全遍历一遍后停止，绝不死循环）；
-/// - 其他可跳过故障（损坏文件 / 未知错误等）：连续超过 `MAX_CONSECUTIVE_SKIP` 时暂停保护。
+///   8 首上限限制，一直自动顺延跳过至下一首可播曲目，直到歌单结束；
+/// - 其他可跳过故障（损坏文件 / 版权缺失 / 加密格式等）：连续超过 `MAX_CONSECUTIVE_SKIP` 时暂停保护，
+///   并在提示中附带最近失败原因，同时保持引擎完全可随时点击其他歌曲继续播放。
+#[allow(clippy::too_many_arguments)]
 fn open_with_skip(
     queue: &mut PlayQueue,
     ring: &PcmRingBuffer,
@@ -1337,7 +1659,9 @@ fn open_with_skip(
     resolver: &Option<RemoteResolver>,
     error_cb: &Arc<std::sync::Mutex<Option<ErrorCallback>>>,
     target: TargetFormat,
-) -> Option<PlaybackSource> {
+    cancel: &PlaybackCancel,
+    expected_gen: u64,
+) -> OpenWithSkipOutcome {
     let total = queue.songs.len().max(1);
     // 非 VIP 连续故障上限：避免整张损坏歌单长时间无声空转
     const MAX_CONSECUTIVE_SKIP: usize = 8;
@@ -1345,6 +1669,7 @@ fn open_with_skip(
     let mut non_vip_attempts = 0usize;
     let mut vip_skips = 0usize;
     let mut last_vip_msg: Option<String> = None;
+    let mut last_non_vip_reason: Option<String> = None;
 
     let emit_notice = |msg: String| {
         if let Ok(slot) = error_cb.lock() {
@@ -1355,8 +1680,14 @@ fn open_with_skip(
     };
 
     loop {
+        if cancel.is_cancelled(expected_gen) {
+            return OpenWithSkipOutcome::Cancelled;
+        }
         match open_current(queue, ring, state, meta, resolver, target) {
             OpenOutcome::Opened(dec) => {
+                if cancel.is_cancelled(expected_gen) {
+                    return OpenWithSkipOutcome::Cancelled;
+                }
                 if vip_skips == 1 {
                     if let Some(msg) = last_vip_msg {
                         emit_notice(msg);
@@ -1364,12 +1695,17 @@ fn open_with_skip(
                 } else if vip_skips > 1 {
                     emit_notice(format!("已自动跳过 {} 首 VIP 歌曲，继续播放下一首可播曲目", vip_skips));
                 }
-                return Some(dec);
+                return OpenWithSkipOutcome::Opened(dec);
             }
             OpenOutcome::Failed(block) => {
+                if cancel.is_cancelled(expected_gen)
+                    || matches!(block.as_ref().map(|b| b.reason), Some(BlockReason::Cancelled))
+                {
+                    return OpenWithSkipOutcome::Cancelled;
+                }
                 attempts += 1;
 
-                // 频控 / 登录失效：继续跳只会加重风控，也容易让用户误以为"整片歌单没版权"
+                // 频控 / 登录失效 / 网络异常：继续跳只会加重风控，也容易让用户误以为"整片歌单没版权"
                 if let Some(block) = &block {
                     if !block.reason.should_skip() {
                         let msg = block.user_message(
@@ -1378,7 +1714,7 @@ fn open_with_skip(
                         eprintln!("[audio] {}", msg);
                         state.playing.store(false, Ordering::Relaxed);
                         emit_notice(msg);
-                        return None;
+                        return OpenWithSkipOutcome::Failed;
                     }
                 }
 
@@ -1413,6 +1749,10 @@ fn open_with_skip(
                         last_vip_msg = Some(msg);
                     } else {
                         non_vip_attempts += 1;
+                        last_non_vip_reason = Some(match &block {
+                            Some(b) => b.to_string(),
+                            None => "文件缺失或格式不支持".to_string(),
+                        });
                         emit_notice(msg);
                     }
                 } else if is_vip {
@@ -1423,10 +1763,14 @@ fn open_with_skip(
 
                 if !is_vip && non_vip_attempts >= MAX_CONSECUTIVE_SKIP {
                     state.playing.store(false, Ordering::Relaxed);
-                    emit_notice(
-                        "连续多首歌曲无法播放，已暂停播放（可查看每首的失败原因）".to_string(),
-                    );
-                    return None;
+                    let detail = last_non_vip_reason
+                        .as_deref()
+                        .unwrap_or("上游未返回可用音源");
+                    emit_notice(format!(
+                        "连续 {} 首歌曲无法播放（{}），已暂停播放；可直接点击其他可播歌曲",
+                        non_vip_attempts, detail
+                    ));
+                    return OpenWithSkipOutcome::Failed;
                 }
 
                 // 顺序播放模式下到达歌单最后一首即止，不回绕到开头
@@ -1444,7 +1788,7 @@ fn open_with_skip(
                             vip_skips
                         ));
                     }
-                    return None;
+                    return OpenWithSkipOutcome::Failed;
                 }
             }
         }
@@ -1469,7 +1813,7 @@ fn open_current(
     ring.clear();
     // 切歌时重置 seek 偏移，确保新歌从 0 开始计进度
     state.seek_offset_ms.store(0, Ordering::Relaxed);
-    let (path, title, artist, duration, id) = {
+    let (mut path, title, artist, duration, id, is_remote) = {
         let Some(song) = queue.current_song() else {
             return OpenOutcome::Failed(None);
         };
@@ -1479,93 +1823,131 @@ fn open_current(
             song.artist.clone(),
             song.duration,
             song.id,
+            song.source_type == crate::domain::song::SourceType::Remote,
         )
     };
 
-    // 云端歌曲没有本地文件：现场解析直链并下载到缓存（阻塞解码线程是可接受的，
-    // 因为这一首本来就要等缓存完成才能播；期间 UI 会显示加载中的元数据）。
-    let path = match path {
-        Some(p) => p,
-        None => {
-            let provider = queue.current_song().and_then(|s| s.provider_id.clone());
-            let remote_id = queue.current_song().and_then(|s| s.remote_id.clone());
-            match (resolver, provider, remote_id) {
-                (Some(resolve), Some(pid), Some(rid)) => match resolve(&pid, &rid) {
-                    Ok(p) => {
-                        let p_str = p.to_string_lossy().into_owned();
-                        if let Some(song) = queue.current_song_mut() {
-                            song.local_path = Some(p_str.clone());
-                        }
-                        p_str
+    // 云端曲目若队列里记着的旧缓存路径已被清理或 LRU 淘汰，清掉旧路径后重新联网解析，
+    // 避免反复把失效路径当成「本地文件损坏」而整队连续失败。
+    if is_remote {
+        if let Some(ref p) = path {
+            if !std::path::Path::new(p).exists() {
+                path = None;
+                if let Some(song) = queue.current_song_mut() {
+                    song.local_path = None;
+                }
+            }
+        }
+    }
+
+    let mut resolved_now = false;
+    let resolve_remote = |q: &mut PlayQueue| -> Result<String, OpenOutcome> {
+        let provider = q.current_song().and_then(|s| s.provider_id.clone());
+        let remote_id = q.current_song().and_then(|s| s.remote_id.clone());
+        match (resolver, provider, remote_id) {
+            (Some(resolve), Some(pid), Some(rid)) => match resolve(&pid, &rid) {
+                Ok(p) => {
+                    let p_str = p.to_string_lossy().into_owned();
+                    if let Some(song) = q.current_song_mut() {
+                        song.local_path = Some(p_str.clone());
                     }
-                    Err(block) => {
+                    Ok(p_str)
+                }
+                Err(block) => {
+                    if block.reason != BlockReason::Cancelled {
                         eprintln!(
                             "[audio] 云端歌曲缓存失败 {}（{:?}）: {}",
                             rid, block.reason, block.detail
                         );
-                        return OpenOutcome::Failed(Some(block));
                     }
-                },
-                _ => return OpenOutcome::Failed(None),
-            }
+                    Err(OpenOutcome::Failed(Some(block)))
+                }
+            },
+            _ => Err(OpenOutcome::Failed(None)),
         }
     };
 
-    match StreamDecoder::open(std::path::Path::new(&path)) {
-        Ok(dec) => {
-            // 时长异常（比如被误写成毫秒）时归一化成秒，避免进度条爆表
-            let secs = crate::domain::song::normalize_duration_secs(duration as u64);
-            state.duration_ms.store(secs * 1000, Ordering::Relaxed);
-            // 记录源格式与实际文件路径：前者用于沉浸页的规格标签，
-            // 后者用于波形分析（云端歌曲这里已是下载好的缓存文件）
-            state.src_sample_rate.store(dec.sample_rate, Ordering::Relaxed);
-            state.src_bits.store(dec.bits_per_sample, Ordering::Relaxed);
-            if let Ok(mut g) = state.current_path.lock() {
-                *g = Some(path.clone());
+    // 云端歌曲没有本地文件：现场解析直链并下载到缓存
+    let mut final_path = match path {
+        Some(p) => p,
+        None => match resolve_remote(queue) {
+            Ok(p) => {
+                resolved_now = true;
+                p
             }
-            apply_replaygain(state, std::path::Path::new(&path));
-            if let Ok(mut g) = meta.lock() {
-                g.0 = title;
-                g.1 = artist;
-                g.2 = queue.songs.len();
-                g.3 = Some(id);
+            Err(outcome) => return outcome,
+        },
+    };
+
+    let dec = match StreamDecoder::open(std::path::Path::new(&final_path)) {
+        Ok(dec) => dec,
+        Err(first_err) if is_remote && !resolved_now => {
+            // 内存队列里缓存的旧云端文件已损坏：删掉坏文件并重新拉取一次
+            eprintln!(
+                "[audio] 云端缓存文件损坏，删除后重新解析 {}: {}",
+                final_path, first_err
+            );
+            let _ = std::fs::remove_file(&final_path);
+            if let Some(song) = queue.current_song_mut() {
+                song.local_path = None;
             }
-            // 重采样器与解码器一起构造：目标格式用设备配置，源格式用解码器当前值
-            OpenOutcome::Opened(PlaybackSource {
-                resampler: Resampler::new(
-                    dec.sample_rate,
-                    target.sample_rate,
-                    dec.channels,
-                    target.channels,
-                ),
-                decoder: dec,
-            })
+            match resolve_remote(queue) {
+                Ok(fresh) => {
+                    final_path = fresh;
+                    match StreamDecoder::open(std::path::Path::new(&final_path)) {
+                        Ok(dec) => dec,
+                        Err(e) => {
+                            eprintln!("[audio] 重新缓存后仍无法解码 {}: {}", final_path, e);
+                            return OpenOutcome::Failed(Some(PlaybackBlock::new(
+                                BlockReason::Unknown,
+                                "云端音频缓存损坏或格式不支持",
+                            )));
+                        }
+                    }
+                }
+                Err(outcome) => return outcome,
+            }
         }
         Err(e) => {
-            eprintln!("[audio] 打开解码器失败 {}: {}", path, e);
-            OpenOutcome::Failed(Some(PlaybackBlock::new(
+            eprintln!("[audio] 打开解码器失败 {}: {}", final_path, e);
+            return OpenOutcome::Failed(Some(PlaybackBlock::new(
                 BlockReason::Unknown,
-                "本地文件损坏或格式不支持",
-            )))
+                if is_remote {
+                    "云端音频缓存损坏或格式不支持"
+                } else {
+                    "本地文件损坏或格式不支持"
+                },
+            )));
         }
-    }
-}
+    };
 
-fn update_meta(
-    meta: &std::sync::Mutex<(String, String, usize, Option<i64>)>,
-    queue: &PlayQueue,
-    state: &PlayerStateInner,
-) {
-    if let Some(song) = queue.current_song() {
-        let secs = crate::domain::song::normalize_duration_secs(song.duration as u64);
-        state.duration_ms.store(secs * 1000, Ordering::Relaxed);
-        if let Ok(mut g) = meta.lock() {
-            g.0 = song.title.clone();
-            g.1 = song.artist.clone();
-            g.2 = queue.songs.len();
-            g.3 = Some(song.id);
-        }
+    // 时长异常（比如被误写成毫秒）时归一化成秒，避免进度条爆表
+    let secs = crate::domain::song::normalize_duration_secs(duration as u64);
+    state.duration_ms.store(secs * 1000, Ordering::Relaxed);
+    // 记录源格式与实际文件路径：前者用于沉浸页的规格标签，
+    // 后者用于波形分析（云端歌曲这里已是下载好的缓存文件）
+    state.src_sample_rate.store(dec.sample_rate, Ordering::Relaxed);
+    state.src_bits.store(dec.bits_per_sample, Ordering::Relaxed);
+    if let Ok(mut g) = state.current_path.lock() {
+        *g = Some(final_path.clone());
     }
+    apply_replaygain(state, std::path::Path::new(&final_path));
+    if let Ok(mut g) = meta.lock() {
+        g.0 = title;
+        g.1 = artist;
+        g.2 = queue.songs.len();
+        g.3 = Some(id);
+    }
+    // 重采样器与解码器一起构造：目标格式用设备配置，源格式用解码器当前值
+    OpenOutcome::Opened(PlaybackSource {
+        resampler: Resampler::new(
+            dec.sample_rate,
+            target.sample_rate,
+            dec.channels,
+            target.channels,
+        ),
+        decoder: dec,
+    })
 }
 
 #[cfg(test)]
@@ -1592,6 +1974,7 @@ mod tests {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         });
         ring.push(&[0.5f32; 32]);
         let before = ring.consumed_samples();
@@ -1644,6 +2027,7 @@ mod tests {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         });
         ring.push(&[0.5f32; 32]);
         let mut out = vec![0.0f32; 16];
@@ -1678,6 +2062,7 @@ mod tests {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         });
         ring.push(&[0.5f32; 32]);
         let mut out = vec![0.0f32; 16];
@@ -1709,6 +2094,7 @@ mod tests {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         };
         for m in [PlayMode::Sequential, PlayMode::ListLoop, PlayMode::SingleLoop, PlayMode::Shuffle] {
             s.set_mode(m);
@@ -1835,11 +2221,17 @@ mod tests {
         tx: Sender<CommandEnvelope>,
         state: Arc<PlayerStateInner>,
         meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
+        cancel: Arc<PlaybackCancel>,
     }
 
     impl LoopHarness {
         fn send(&self, cmd: PlayerCommand) {
-            let _ = self.tx.send(CommandEnvelope { cmd, ack: None });
+            let enqueued_gen = if cmd.preempts_open() {
+                self.cancel.bump()
+            } else {
+                self.cancel.current()
+            };
+            let _ = self.tx.send(CommandEnvelope { cmd, ack: None, enqueued_gen });
         }
     }
 
@@ -1864,17 +2256,20 @@ mod tests {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let cancel = Arc::new(PlaybackCancel::new());
         let (tx, rx) = mpsc::channel::<CommandEnvelope>();
         let loop_state = state.clone();
         let loop_meta = meta.clone();
+        let loop_cancel = cancel.clone();
         std::thread::spawn(move || {
-            control_loop(rx, ring, loop_state, loop_meta, None, error_cb);
+            control_loop(rx, ring, loop_state, loop_meta, None, error_cb, loop_cancel);
         });
-        (LoopHarness { tx, state, meta }, keep)
+        (LoopHarness { tx, state, meta, cancel }, keep)
     }
 
     fn spawn_loop() -> LoopHarness {
@@ -1895,17 +2290,20 @@ mod tests {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let cancel = Arc::new(PlaybackCancel::new());
         let (tx, rx) = mpsc::channel::<CommandEnvelope>();
         let loop_state = state.clone();
         let loop_meta = meta.clone();
+        let loop_cancel = cancel.clone();
         std::thread::spawn(move || {
-            control_loop(rx, ring, loop_state, loop_meta, None, error_cb);
+            control_loop(rx, ring, loop_state, loop_meta, None, error_cb, loop_cancel);
         });
-        LoopHarness { tx, state, meta }
+        LoopHarness { tx, state, meta, cancel }
     }
 
     /// 带错误收集的 harness：用于验证"解码失败时必须通知 UI"
@@ -1927,6 +2325,7 @@ mod tests {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         });
         let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
         let errors: Arc<std::sync::Mutex<Vec<String>>> =
@@ -1938,13 +2337,15 @@ mod tests {
                     g.push(msg);
                 }
             }))));
+        let cancel = Arc::new(PlaybackCancel::new());
         let (tx, rx) = mpsc::channel::<CommandEnvelope>();
         let loop_state = state.clone();
         let loop_meta = meta.clone();
+        let loop_cancel = cancel.clone();
         std::thread::spawn(move || {
-            control_loop(rx, ring, loop_state, loop_meta, None, error_cb);
+            control_loop(rx, ring, loop_state, loop_meta, None, error_cb, loop_cancel);
         });
-        (LoopHarness { tx, state, meta }, errors)
+        (LoopHarness { tx, state, meta, cancel }, errors)
     }
 
     #[test]
@@ -2461,6 +2862,7 @@ mod vip_skip_tests {
             current_path: std::sync::Mutex::new(None),
             rg_gain: AtomicU32::new(1.0f32.to_bits()),
             rg_mode: AtomicU32::new(0),
+            stream_broken: AtomicBool::new(false),
         })
     }
 
@@ -2497,9 +2899,12 @@ mod vip_skip_tests {
             }
         }));
         let target = TargetFormat { sample_rate: 48000, channels: 2 };
+        let cancel = PlaybackCancel::new();
 
-        let opened = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target);
-        assert!(opened.is_some(), "跳过 12 首 VIP 后应成功播放第 13 首免费歌曲");
+        let opened = open_with_skip(
+            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, 0,
+        );
+        assert!(matches!(opened, OpenWithSkipOutcome::Opened(_)), "跳过 12 首 VIP 后应成功播放第 13 首免费歌曲");
         assert_eq!(queue.current, Some(12));
         let msgs = notices.lock().unwrap();
         assert_eq!(msgs.len(), 1, "连续跳过多首 VIP 应合并为单条汇总提示，避免弹窗刷屏");
@@ -2525,9 +2930,396 @@ mod vip_skip_tests {
         let resolver: Option<RemoteResolver> =
             Some(Arc::new(|_pid, _rid| Err(PlaybackBlock::vip("需黑胶 VIP"))));
         let target = TargetFormat { sample_rate: 48000, channels: 2 };
+        let cancel = PlaybackCancel::new();
 
-        let opened = open_with_skip(&mut queue, &ring, &state, &meta, &resolver, &error_cb, target);
-        assert!(opened.is_none());
+        let opened = open_with_skip(
+            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, 0,
+        );
+        assert!(matches!(opened, OpenWithSkipOutcome::Failed));
         assert!(!state.playing.load(Ordering::Relaxed), "整张歌单均为 VIP 时应停止播放");
+    }
+
+    #[test]
+    fn new_play_command_preempts_slow_failing_playlist_and_plays_immediately() {
+        // 回归：旧歌单处于大量 VIP/慢解析循环时，用户点击新歌必须立刻抢占取消旧解析，
+        // 不能卡死解码线程导致后续点什么歌都超时无响应。
+        let wav = std::env::temp_dir().join(format!("rm_preempt_ok_{}.wav", std::process::id()));
+        tiny_wav(&wav);
+        let wav_res = wav.clone();
+
+        let cancel = Arc::new(PlaybackCancel::new());
+        let cancel_res = cancel.clone();
+        let entered_slow = Arc::new(AtomicBool::new(false));
+        let entered_flag = entered_slow.clone();
+
+        let resolver: Option<RemoteResolver> = Some(Arc::new(move |_pid, rid| {
+            if rid == "good_track" {
+                return Ok(wav_res.clone());
+            }
+            let my_gen = cancel_res.current();
+            entered_flag.store(true, Ordering::Release);
+            for _ in 0..400 {
+                if cancel_res.is_cancelled(my_gen) {
+                    return Err(PlaybackBlock::cancelled());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(PlaybackBlock::copyright("模拟慢失败"))
+        }));
+
+        let ring = Arc::new(PcmRingBuffer::new(16_384));
+        let state = test_state();
+        state.playing.store(false, Ordering::Relaxed);
+        let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
+        let errors: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err_sink = errors.clone();
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(Some(Box::new(move |m| {
+                err_sink.lock().unwrap().push(m);
+            }))));
+
+        let (tx, rx) = mpsc::channel::<CommandEnvelope>();
+        let l_state = state.clone();
+        let l_meta = meta.clone();
+        let l_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            control_loop(rx, ring, l_state, l_meta, resolver, error_cb, l_cancel);
+        });
+
+        let bad_queue: Vec<Song> = (0..12)
+            .map(|i| remote_song(-1_000_500 - i, &format!("slow_bad_{}", i)))
+            .collect();
+        let g1 = cancel.bump();
+        tx.send(CommandEnvelope {
+            cmd: PlayerCommand::PlayQueue { songs: bad_queue, start_index: 0 },
+            ack: None,
+            enqueued_gen: g1,
+        })
+        .unwrap();
+
+        let start = std::time::Instant::now();
+        while !entered_slow.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered_slow.load(Ordering::Acquire), "应先进入慢解析");
+
+        let t_click = std::time::Instant::now();
+        let g2 = cancel.bump();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(CommandEnvelope {
+            cmd: PlayerCommand::PlayQueue {
+                songs: vec![remote_song(-1_000_888, "good_track")],
+                start_index: 0,
+            },
+            ack: Some(ack_tx),
+            enqueued_gen: g2,
+        })
+        .unwrap();
+
+        ack_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("抢占取消后新点歌命令应在 1 秒内收到 ack");
+
+        while !(state.playing.load(Ordering::Relaxed)
+            && meta.lock().unwrap().3 == Some(-1_000_888))
+            && t_click.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.playing.load(Ordering::Relaxed), "新歌曲应已正常播放");
+        assert_eq!(meta.lock().unwrap().3, Some(-1_000_888));
+        assert!(
+            t_click.elapsed() < Duration::from_secs(2),
+            "抢占切歌耗时过长: {:?}",
+            t_click.elapsed()
+        );
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "被抢占取消的旧请求不应弹错误提示，实际收到: {:?}",
+            errors.lock().unwrap()
+        );
+
+        let g_end = cancel.bump();
+        let _ = tx.send(CommandEnvelope {
+            cmd: PlayerCommand::Shutdown,
+            ack: None,
+            enqueued_gen: g_end,
+        });
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn clicking_playable_song_after_consecutive_failure_pause_recovers_cleanly() {
+        // 回归：连续 8 首非 VIP 曲目失败触发「连续多首无法播放，已暂停」后，
+        // 用户点击任意可播歌曲必须立刻恢复播放。
+        let wav = std::env::temp_dir().join(format!("rm_recover_ok_{}.wav", std::process::id()));
+        tiny_wav(&wav);
+        let wav_res = wav.clone();
+
+        let cancel = Arc::new(PlaybackCancel::new());
+        let resolver: Option<RemoteResolver> = Some(Arc::new(move |_pid, rid| {
+            if rid == "ok_after_pause" {
+                Ok(wav_res.clone())
+            } else {
+                Err(PlaybackBlock::copyright("无版权"))
+            }
+        }));
+
+        let ring = Arc::new(PcmRingBuffer::new(16_384));
+        let state = test_state();
+        state.playing.store(false, Ordering::Relaxed);
+        let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
+        let errors: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err_sink = errors.clone();
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(Some(Box::new(move |m| {
+                err_sink.lock().unwrap().push(m);
+            }))));
+
+        let (tx, rx) = mpsc::channel::<CommandEnvelope>();
+        let l_state = state.clone();
+        let l_meta = meta.clone();
+        let l_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            control_loop(rx, ring, l_state, l_meta, resolver, error_cb, l_cancel);
+        });
+
+        let bad_queue: Vec<Song> = (0..10)
+            .map(|i| remote_song(-1_000_700 - i, &format!("nocopy_{}", i)))
+            .collect();
+        let g1 = cancel.bump();
+        tx.send(CommandEnvelope {
+            cmd: PlayerCommand::PlayQueue { songs: bad_queue, start_index: 0 },
+            ack: None,
+            enqueued_gen: g1,
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !errors.lock().unwrap().iter().any(|m| m.contains("已暂停播放"))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            errors.lock().unwrap().iter().any(|m| m.contains("已暂停播放")),
+            "应先触发连续多首无法播放暂停提示"
+        );
+        assert!(!state.playing.load(Ordering::Relaxed));
+
+        let g2 = cancel.bump();
+        tx.send(CommandEnvelope {
+            cmd: PlayerCommand::PlayQueue {
+                songs: vec![remote_song(-1_000_901, "ok_after_pause")],
+                start_index: 0,
+            },
+            ack: None,
+            enqueued_gen: g2,
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !(state.playing.load(Ordering::Relaxed) && meta.lock().unwrap().3 == Some(-1_000_901))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.playing.load(Ordering::Relaxed), "暂停后点播新歌应正常播放");
+        assert_eq!(meta.lock().unwrap().3, Some(-1_000_901));
+
+        let g_end = cancel.bump();
+        let _ = tx.send(CommandEnvelope {
+            cmd: PlayerCommand::Shutdown,
+            ack: None,
+            enqueued_gen: g_end,
+        });
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn deleted_remote_cache_is_re_resolved_instead_of_failing() {
+        // 回归：云端缓存被清理或 LRU 淘汰后，队列内存里若残留旧 local_path，
+        // open_current 必须清掉旧路径并重新联网拉取，而不是反复报「本地文件损坏」。
+        let wav = std::env::temp_dir().join(format!("rm_recache_ok_{}.wav", std::process::id()));
+        tiny_wav(&wav);
+        let wav_res = wav.clone();
+
+        let mut song = remote_song(-1_000_955, "recache_me");
+        song.local_path = Some(
+            std::env::temp_dir()
+                .join("rm_definitely_deleted_cache_file.mp3")
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        let mut queue = PlayQueue::new();
+        queue.set_songs(vec![song], Some(0));
+
+        let ring = PcmRingBuffer::new(1024);
+        let state = test_state();
+        let meta = std::sync::Mutex::new((String::new(), String::new(), 0usize, None));
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let resolver: Option<RemoteResolver> = Some(Arc::new(move |_pid, _rid| Ok(wav_res.clone())));
+        let target = TargetFormat { sample_rate: 48000, channels: 2 };
+        let cancel = PlaybackCancel::new();
+
+        let opened = open_with_skip(
+            &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, 0,
+        );
+        assert!(matches!(opened, OpenWithSkipOutcome::Opened(_)), "失效的云端缓存路径应自动重新解析并打开");
+        assert_eq!(
+            queue.current_song().and_then(|s| s.local_path.as_deref()),
+            Some(wav.to_string_lossy().as_ref())
+        );
+
+        std::fs::remove_file(&wav).ok();
+    }
+
+    #[test]
+    fn playback_cancel_wait_does_not_false_trigger_after_bump_without_subscribers() {
+        // 回归：PlaybackCancel 在没有活跃订阅者时连续 bump()，之后云端解析才 subscribe()
+        // 并进入 tokio::select! 等待取消——绝对不能因为 watch 陈旧初值 0 而误取消当前歌曲！
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let cancel = Arc::new(PlaybackCancel::new());
+
+        // 无订阅者时多次 bump（模拟启动 RestoreQueue + 点击播放新歌）
+        let _ = cancel.bump();
+        let _ = cancel.bump();
+        let my_gen = cancel.bump();
+
+        rt.block_on(async {
+            // 1. 没有新的 bump：必须正常完成解析，不能误取消
+            let mut rx = cancel.subscribe();
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.wait_cancelled(&mut rx, my_gen) => "cancelled",
+                _ = tokio::time::sleep(Duration::from_millis(60)) => "completed",
+            };
+            assert_eq!(outcome, "completed", "无新切歌命令时不得误触发取消");
+
+            // 2. 解析中途来了一次新的 bump：必须在毫秒内唤醒取消
+            let cancel_bg = cancel.clone();
+            let mut rx2 = cancel.subscribe();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel_bg.bump();
+            });
+            let t0 = std::time::Instant::now();
+            let outcome2 = tokio::select! {
+                biased;
+                _ = cancel.wait_cancelled(&mut rx2, my_gen) => "cancelled",
+                _ = tokio::time::sleep(Duration::from_secs(2)) => "completed",
+            };
+            assert_eq!(outcome2, "cancelled", "新切歌命令必须能立刻取消旧请求");
+            assert!(t0.elapsed() < Duration::from_millis(300));
+
+            // 3. 订阅前代数已过期：必须立刻返回取消
+            let mut rx3 = cancel.subscribe();
+            let outcome3 = tokio::select! {
+                biased;
+                _ = cancel.wait_cancelled(&mut rx3, my_gen) => "cancelled",
+                _ = tokio::time::sleep(Duration::from_millis(60)) => "completed",
+            };
+            assert_eq!(outcome3, "cancelled", "已过期的代数必须立即取消");
+        });
+    }
+
+    #[test]
+    fn control_loop_plays_async_remote_track_with_tokio_select_cancel() {
+        // 端到端回归：模拟真实 AppState::new 中的 tokio::select! + PlaybackCancel 异步解析器，
+        // 确认点击云端歌曲（经由 bump -> subscribe -> select!）能正常解析并进入 playing=true。
+        let wav = std::env::temp_dir().join(format!("rm_async_play_ok_{}.wav", std::process::id()));
+        tiny_wav(&wav);
+        let wav_res = wav.clone();
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_time()
+                .build()
+                .unwrap(),
+        );
+        let rt_res = rt.clone();
+        let cancel = Arc::new(PlaybackCancel::new());
+        let cancel_res = cancel.clone();
+
+        let resolver: Option<RemoteResolver> = Some(Arc::new(move |_pid, _rid| {
+            let my_gen = cancel_res.current();
+            let path = wav_res.clone();
+            let c = cancel_res.clone();
+            rt_res.block_on(async move {
+                let mut rx = c.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = c.wait_cancelled(&mut rx, my_gen) => Err(PlaybackBlock::cancelled()),
+                    res = async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Ok(path)
+                    } => res,
+                }
+            })
+        }));
+
+        let ring = Arc::new(PcmRingBuffer::new(16_384));
+        let state = test_state();
+        state.playing.store(false, Ordering::Relaxed);
+        let meta = Arc::new(std::sync::Mutex::new((String::new(), String::new(), 0usize, None)));
+        let error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let (tx, rx) = mpsc::channel::<CommandEnvelope>();
+        let l_state = state.clone();
+        let l_meta = meta.clone();
+        let l_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            control_loop(rx, ring, l_state, l_meta, resolver, error_cb, l_cancel);
+        });
+
+        // 模拟启动 RestoreQueue（无订阅者时 bump 一次），随后用户点击一首云端歌曲（再次 bump）
+        let g0 = cancel.bump();
+        tx.send(CommandEnvelope {
+            cmd: PlayerCommand::RestoreQueue {
+                songs: vec![remote_song(-1_000_990, "t0")],
+                start_index: 0,
+            },
+            ack: None,
+            enqueued_gen: g0,
+        })
+        .unwrap();
+
+        let g1 = cancel.bump();
+        tx.send(CommandEnvelope {
+            cmd: PlayerCommand::PlayQueue {
+                songs: vec![remote_song(-1_000_991, "t1")],
+                start_index: 0,
+            },
+            ack: None,
+            enqueued_gen: g1,
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !(state.playing.load(Ordering::Relaxed) && meta.lock().unwrap().3 == Some(-1_000_991))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            state.playing.load(Ordering::Relaxed),
+            "经由 tokio::select! 异步解析的云端歌曲必须正常开始播放"
+        );
+        assert_eq!(meta.lock().unwrap().3, Some(-1_000_991));
+
+        let g_end = cancel.bump();
+        let _ = tx.send(CommandEnvelope {
+            cmd: PlayerCommand::Shutdown,
+            ack: None,
+            enqueued_gen: g_end,
+        });
+        std::fs::remove_file(&wav).ok();
     }
 }
