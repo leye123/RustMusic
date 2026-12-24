@@ -42,11 +42,11 @@
 
 1. **后端导出与音质适配（`src-tauri/src/commands/media.rs`）**
    - 新增 `export_song_lyrics`、`export_song_audio`、`export_song_bundle` 与 `reveal_file_in_explorer` 四个命令：支持当前播放曲目、本地库、自建歌单与未播放云端曲目（酷狗 / 网易云）一键导出至系统 `下载/RustMusic` 目录，按安全清理后的 `歌名 - 歌手` 同名配对保存。
-   - 酷狗与网易云缓存链路新增 `ensure_cached_audio_with_quality_async`：优先复用本地缓存，当用户默认音质为无损/Hi-Res 但选择导出 MP3 时自动请求 320k→128k 原生 MP3，并通过文件魔数校验真实容器扩展名，绝不伪造扩展名；歌词导出自动应用用户微调过的 `lyric_offset` 时间轴偏移。
-2. **全场景入口与定位反馈**
-   - 沉浸播放页/同步歌词页新增 `MP3`、`歌词`、`MP3+词` 快捷胶囊及「复制歌词」「导出 LRC」工具按钮；底栏新增一键打包导出按钮；`SongList` 右键菜单与歌单曲目行同步接入导出动作。
-   - 全局 `noticeStore` 扩展可选操作按钮，导出完成后提示条提供 **「打开位置」** 一键通过 `explorer /select,` 高亮定位导出文件。
-   - 验证：`pnpm run check` 0 error / 0 warning；`cargo test --lib` 298 passed / 0 failed（0 编译警告）。
+   - 酷狗与网易云缓存链路新增 `ensure_cached_audio_with_quality_async`：优先复用本地缓存，当用户默认音质为无损/Hi-Res 但选择导出 MP3 时自动请求 320k→128k 原生 MP3，并通过文件魔数校验真实容器扩展名，绝不伪造扩展名；复制导出音频后自动刷新修改时间为当前时间，避免沿用旧缓存时间导致按日期排序沉底；歌词导出自动应用用户微调过的 `lyric_offset` 时间轴偏移。
+2. **全场景入口与 Windows 原生资源管理器高亮定位**
+   - 沉浸播放页/同步歌词页新增 `MP3`、`歌词`、`MP3+词` 快捷胶囊及「复制歌词」「导出 LRC」工具按钮；底栏新增一键打包导出按钮；`SongList` 右键菜单与歌单曲目行同步接入导出动作，由共享模块 `src/services/export.ts` 统一承载交互与提示反馈。
+   - 全局 `noticeStore` 扩展可选操作按钮，导出完成后提示条提供 **「打开位置」** 按钮；Windows 下最初使用 `Command::new("explorer").arg("/select,<路径>")` 会因文件名含空格（如 `歌名 - 歌手.mp3`）被 Rust 自动整体加引号导致 `explorer.exe` 解析失败并误开空目录，已重构为在独立 STA 线程调用原生 Win32 Shell API `SHOpenFolderAndSelectItems`（含 RAII COM/PIDL 释放与 `raw_arg` `/select,"..."` 兜底），打包导出时可同时高亮 `.mp3` 与 `.lrc` 两个文件，完整兼容空格、括号、分号、逗号与中日韩字符。
+   - 验证：`pnpm run check` 0 error / 0 warning；`cargo test --lib` 299 passed / 0 failed（0 编译警告，新增导出文件名清理、魔数识别、LRC 偏移与 Windows Shell 路径/参数回归单测）；已签名打包并发布至 GitHub Releases `v0.7.6`。
 
 ### 0.7.5：跨平台云歌曲随机播放与本地歌单云曲目体验完善
 
@@ -1230,27 +1230,30 @@ songs(source_type='remote', provider_id, remote_id, local_path=NULL)
 
 ```
 src-tauri/src/
-├── audio/            解码、队列、环形缓冲、引擎
+├── audio/            解码、队列、环形缓冲、重采样、EQ、ReplayGain、FFT 频谱、引擎
 ├── cache/            封面缓存
-├── commands/         Tauri 命令（player/media/system/auth/storage…）
+├── commands/         Tauri 命令（player/media/system/auth/storage/visual…）
 ├── database/         SQLite 连接、迁移、仓储
-├── domain/           领域模型（Song 等）
-├── library/          扫描与媒体解析
-├── lyrics/           LRC 解析
-├── providers/kugou/  酷狗接口与加密、云端拉取、播放解析
-├── services/         播放控制器、播放状态持久化、同步服务
+├── domain/           领域模型（Song / RemoteTrack 等）
+├── library/          扫描、监听与媒体元数据解析
+├── lyrics/           LRC 解析与本地歌词查找
+├── providers/
+│   ├── kugou/        酷狗原生协议、扫码登录、云端拉取、播放缓存
+│   └── netease/      网易云原生 eapi 协议、扫码登录、云端拉取、播放缓存
+├── services/         播放控制器、队列健康与持久化、同步服务、跨平台云随机（cloud_shuffle）
 ├── storage/          数据目录解析与迁移
-└── system/           托盘、任务栏、SMTC、状态同步、快捷键、迷你窗口、窗口状态
+├── system/           托盘、任务栏、SMTC、状态同步、快捷键、迷你窗口、窗口圆角/子类化、生命周期、在线更新
+└── visual/           专辑色板提取与自定义背景预模糊
 ```
 
 前端：
 
 ```
 src/
-├── components/       PlayerBar / LyricsPanel / MiniPlayer / layout / music
-├── pages/            Home / LocalMusic / Recent / Favorites / Playlists / Kugou / Settings / Search
-├── services/         player、media、manage、系统与同步 API
-├── stores/           player / ui 状态（Svelte 5 runes）
+├── components/       PlayerBar / LyricsPanel / MiniPlayer / SideQueue / CloudShuffleModal / UpdateModal / layout / music
+├── pages/            Home / LocalMusic / RecentPage / Favorites / Playlists / KugouPage / NeteasePage / SettingsPage / SearchPage
+├── services/         player / media / export / provider / manage / system / updater
+├── stores/           player / theme / visual / background / updater / notice（Svelte 5 runes）
 └── types/            领域类型
 ```
 
