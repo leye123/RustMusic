@@ -75,33 +75,43 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let base_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-            // 用户可以把数据目录迁到别的盘：storage.json 里存着真实位置
-            let mut data_dir = storage::resolve_data_dir(&base_dir);
+            // 支持通过环境变量 RUSTMUSIC_DATA_DIR 覆盖数据目录（调试或受限沙箱环境可用）；
+            // 否则读取默认目录下的 storage.json 指针。
+            let mut data_dir = std::env::var_os("RUSTMUSIC_DATA_DIR")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| storage::resolve_data_dir(&base_dir));
             let mut db = Db::open(database_path(&data_dir));
-            if db.is_err() && data_dir != base_dir {
-                // 自定义目录不可用（外接盘未插、网络盘断开等）：
-                // 回落到默认目录，指针保留，下次仍会尝试自定义位置
-                eprintln!(
-                    "[storage] 自定义数据目录不可用（{}），本次使用默认目录",
-                    data_dir.display()
-                );
-                data_dir = base_dir.clone();
-                db = Db::open(database_path(&data_dir));
+            if let Err(ref first_err) = db {
+                if data_dir != base_dir {
+                    // 自定义目录不可用（外接盘未插、网络盘断开、或安全软件拦截）：
+                    // 记录真实原因后回落到默认目录，指针保留，下次仍会尝试自定义位置
+                    let diag = crate::database::connection::diagnose_open_error(&database_path(&data_dir));
+                    eprintln!(
+                        "[storage] 自定义数据目录不可用（{}）：{}（{}），本次使用默认目录",
+                        data_dir.display(),
+                        first_err,
+                        diag
+                    );
+                    data_dir = base_dir.clone();
+                    db = Db::open(database_path(&data_dir));
+                }
             }
             let db = match db {
                 Ok(db) => db,
                 Err(e) => {
-                    // 数据目录不可写（只读 / 权限不足 / 沙箱）时原先只抛一句
-                    // 「unable to open database file」，用户无从判断该修哪里。
-                    // 这里把目录路径与原因一起给出，终端与 panic 信息都能直接照着处理。
+                    let diag = crate::database::connection::diagnose_open_error(&database_path(&data_dir));
+                    // 数据目录不可写（只读 / 权限不足 / 安全软件拦截）时把真实系统原因一起输出
                     eprintln!(
-                        "[storage] 无法打开音乐库数据库：{}\n  数据目录：{}\n  请确认该目录存在且当前用户有写权限。",
+                        "[storage] 无法打开音乐库数据库：{}（{}）\n  数据目录：{}\n  请确认该目录可写，且安全软件未拦截本程序访问 AppData。",
                         e,
+                        diag,
                         data_dir.display()
                     );
                     return Err(format!(
-                        "无法打开音乐库数据库（{}）。数据目录：{}。请确认该目录可写后重试。",
+                        "无法打开音乐库数据库（{}；{}）。数据目录：{}。",
                         e,
+                        diag,
                         data_dir.display()
                     )
                     .into());
@@ -461,6 +471,9 @@ pub fn run() {
             player_commands::get_current_song,
             player_commands::get_recently_played,
             player_commands::clear_recent_plays,
+            player_commands::get_cloud_shuffle_summary,
+            player_commands::preview_cloud_shuffle,
+            player_commands::play_cloud_tracks_batch,
             manage_commands::create_playlist,
             manage_commands::rename_playlist,
             manage_commands::delete_playlist,

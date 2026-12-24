@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import {
     ListMusic, Plus, Trash2, Pencil, ArrowUp, ArrowDown, Play, X, Check, ListPlus,
-    ListChecks, CheckCheck, FolderPlus, Info,
+    ListChecks, CheckCheck, FolderPlus, Info, Shuffle,
   } from '@lucide/svelte';
   import { manageApi, type Playlist } from '../services/manage';
   import { libraryApi } from '../services/library';
@@ -11,6 +11,11 @@
   import CoverImage from '../components/music/CoverImage.svelte';
   import PlaylistPicker from '../components/music/PlaylistPicker.svelte';
   import { formatDuration, type Song } from '../types/music';
+
+  interface Props {
+    onopenCloudShuffle?: () => void;
+  }
+  let { onopenCloudShuffle }: Props = $props();
 
   const currentSongId = $derived(playerStore.state.currentSongId);
 
@@ -266,9 +271,19 @@
     } catch (e) { errorMsg = String(e); }
   }
 
-  onMount(async () => {
-    await loadPlaylists();
-    if (selectedId !== null) await loadSongs();
+  onMount(() => {
+    void (async () => {
+      await loadPlaylists();
+      if (selectedId !== null) await loadSongs();
+    })();
+    const onChanged = () => {
+      void (async () => {
+        await loadPlaylists();
+        if (selectedId !== null) await loadSongs();
+      })();
+    };
+    window.addEventListener('rustmusic:playlists-changed', onChanged);
+    return () => window.removeEventListener('rustmusic:playlists-changed', onChanged);
   });
 </script>
 
@@ -303,7 +318,19 @@
     <aside class="sidebar">
       <div class="sidebar-head">
         <span><ListMusic size={16} /> 我的歌单</span>
-        <button class="icon-btn" onclick={() => (showCreate = !showCreate)} title="新建歌单" aria-label="新建歌单"><Plus size={16} /></button>
+        <div class="sidebar-head-ops">
+          {#if onopenCloudShuffle}
+            <button
+              class="icon-btn"
+              onclick={() => onopenCloudShuffle?.()}
+              title="跨平台云端随机生成歌单"
+              aria-label="跨平台云端随机生成歌单"
+            >
+              <Shuffle size={15} />
+            </button>
+          {/if}
+          <button class="icon-btn" onclick={() => (showCreate = !showCreate)} title="新建歌单" aria-label="新建歌单"><Plus size={16} /></button>
+        </div>
       </div>
       {#if showCreate}
         <div class="create-row">
@@ -586,6 +613,11 @@
     display: flex;
     align-items: center;
     gap: 7px;
+  }
+  .sidebar-head-ops {
+    display: flex;
+    align-items: center;
+    gap: 4px;
   }
   .create-row {
     display: flex;

@@ -219,9 +219,22 @@ fn resolve_track(app: &AppHandle, song_id: Option<i64>, title: &str, artist: &st
             song_repo::get_by_ids(&conn, &[id])
                 .ok()
                 .and_then(|list| list.into_iter().next())
-                .map(|song| (song.album, song.local_path, song.title, song.artist))
+                .map(|song| {
+                    let remote_cover = if song.local_path.is_none() {
+                        song.remote_id.as_deref().and_then(|rid| {
+                            let pid = song.provider_id.as_deref().unwrap_or("kugou");
+                            sync_repo::find_remote_track(&conn, pid, rid)
+                                .ok()
+                                .flatten()
+                                .and_then(|t| t.cover_url)
+                        })
+                    } else {
+                        None
+                    };
+                    (song.album, song.local_path, song.title, song.artist, remote_cover)
+                })
         };
-        if let Some((album, local_path, local_title, local_artist)) = info {
+        if let Some((album, local_path, local_title, local_artist, remote_cover)) = info {
             track.album = album;
             if track.title.trim().is_empty() {
                 track.title = local_title;
@@ -231,6 +244,12 @@ fn resolve_track(app: &AppHandle, song_id: Option<i64>, title: &str, artist: &st
             }
             if let Some(path) = local_path {
                 track.cover = state.cover_cache.get_or_extract(id, Path::new(&path));
+            } else if let Some(url) = remote_cover.filter(|u| !u.trim().is_empty()) {
+                let dir = state.data_dir.join("remote_covers");
+                let path = crate::providers::kugou::playback::cover_cache_path(&dir, &url);
+                if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+                    track.cover = Some(path);
+                }
             }
         }
     } else {

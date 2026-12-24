@@ -1,6 +1,56 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { PlayerState, PlayMode, Song } from '../types/music';
+import type { RemoteTrack } from './provider';
+
+export type CloudShuffleScope = 'all' | 'favorites';
+export type CloudShuffleStrategy = 'balanced' | 'uniform';
+export type QueuePlayMode = 'replaceAndPlay' | 'appendToQueue';
+
+export interface ProviderPoolStats {
+  providerId: string;
+  displayName: string;
+  loggedIn: boolean;
+  isVip: boolean;
+  totalTracks: number;
+  playableFreeTracks: number;
+  favoriteTracks: number;
+  favoriteFreeTracks: number;
+}
+
+export interface CloudShuffleRequest {
+  count: number;
+  providers: string[];
+  scope?: CloudShuffleScope;
+  strategy?: CloudShuffleStrategy;
+  excludeVip?: boolean;
+  dedupeByTitle?: boolean;
+}
+
+export interface CloudShufflePreview {
+  tracks: RemoteTrack[];
+  providerCounts: Record<string, number>;
+  poolTotal: number;
+}
+
+export interface RemoteTrackRef {
+  providerId: string;
+  remoteId: string;
+}
+
+export interface SaveToPlaylistOption {
+  playlistId?: number | null;
+  newName?: string | null;
+}
+
+export interface CloudShufflePlayResult {
+  playerState: PlayerState;
+  queuedCount: number;
+  providerCounts: Record<string, number>;
+  savedPlaylistId: number | null;
+  savedPlaylistName: string | null;
+  savedCount: number;
+}
 
 export const playerApi = {
   async getState(): Promise<PlayerState> {
@@ -132,6 +182,29 @@ export const playerApi = {
 
   async clearRecentPlays(): Promise<void> {
     return invoke('clear_recent_plays');
+  },
+
+  /** 获取各云平台已同步可随机抽选曲库统计 */
+  async getCloudShuffleSummary(): Promise<ProviderPoolStats[]> {
+    return invoke('get_cloud_shuffle_summary');
+  },
+
+  /** 按条件跨平台随机抽选一批云歌曲（用于实时预览与换一批） */
+  async previewCloudShuffle(request: CloudShuffleRequest): Promise<CloudShufflePreview> {
+    return invoke('preview_cloud_shuffle', { request });
+  },
+
+  /** 批量播放跨平台云歌曲，并可选保存到新建或已有本地歌单 */
+  async playCloudTracksBatch(
+    items: RemoteTrackRef[],
+    mode: QueuePlayMode = 'replaceAndPlay',
+    saveToPlaylist?: SaveToPlaylistOption | null,
+  ): Promise<CloudShufflePlayResult> {
+    return invoke('play_cloud_tracks_batch', {
+      items,
+      mode,
+      saveToPlaylist: saveToPlaylist ?? null,
+    });
   },
 
   onState(callback: (state: PlayerState) => void): Promise<() => void> {

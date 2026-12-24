@@ -31,23 +31,33 @@ fn negative_cache_is_fresh(path: &Path, ttl_secs: u64) -> bool {
 
 /// 根据歌曲 id 加载歌词。
 /// - 本地歌曲：读取同名 .lrc
-/// - 云端歌曲（负数 id）：在线搜索歌词并缓存为 LRC
+/// - 云端歌曲（负数 id 或已物化进 songs 表的云曲目）：在线搜索歌词并缓存为 LRC
 #[tauri::command]
 pub async fn get_lyrics(state: State<'_, AppState>, song_id: i64) -> Result<Lyrics, String> {
-    if song_id >= 0 {
-        let path: Option<String> = {
+    let track = if song_id >= 0 {
+        let song = {
             let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-            let songs = song_repo::get_by_ids(&conn, &[song_id]).map_err(|e| e.to_string())?;
-            songs.into_iter().find_map(|s| s.local_path)
+            song_repo::get_by_ids(&conn, &[song_id])
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .next()
         };
-        return match path {
-            Some(p) => Ok(load_lyrics(Path::new(&p))),
-            None => Ok(Lyrics::empty()),
+        let Some(song) = song else {
+            return Ok(Lyrics::empty());
         };
-    }
-
-    let row_id = -1_000_000 - song_id;
-    let track = {
+        if let Some(p) = song.local_path {
+            return Ok(load_lyrics(Path::new(&p)));
+        }
+        // 已物化进本地歌单的云端曲目：沿 (provider_id, remote_id) 查远端记录以拉取在线歌词
+        match (song.provider_id.as_deref(), song.remote_id.as_deref()) {
+            (Some(pid), Some(rid)) => {
+                let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+                sync_repo::find_remote_track(&conn, pid, rid).map_err(|e| e.to_string())?
+            }
+            _ => return Ok(Lyrics::empty()),
+        }
+    } else {
+        let row_id = -1_000_000 - song_id;
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
         sync_repo::find_remote_track_by_row_id(&conn, row_id).map_err(|e| e.to_string())?
     };
@@ -152,34 +162,43 @@ pub async fn get_cover(state: State<'_, AppState>, song_id: i64) -> Result<Optio
 }
 
 /// 当前播放歌曲的封面（本地从文件提取，云端下载并缓存）。
-/// 云端歌曲在播放状态里用 -1_000_000-row_id 作为 song.id。
+/// 兼容直接云端播放（负数 id）与已物化进本地歌单的云端曲目（正数 id + remote_id）。
 #[tauri::command]
 pub async fn get_current_cover(state: State<'_, AppState>) -> Result<Option<String>, String> {
     let Some(song_id) = state.player_state().current_song_id else {
         return Ok(None);
     };
 
-    if song_id >= 0 {
-        let info: Option<String> = {
+    let track = if song_id >= 0 {
+        let song = {
             let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-            let songs = song_repo::get_by_ids(&conn, &[song_id]).map_err(|e| e.to_string())?;
-            songs.into_iter().find_map(|s| s.local_path)
+            song_repo::get_by_ids(&conn, &[song_id])
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .next()
         };
-        let Some(path) = info else {
+        let Some(song) = song else {
             return Ok(None);
         };
-        let cache = state.cover_cache.clone();
-        return tauri::async_runtime::spawn_blocking(move || {
-            cache
-                .get_or_extract(song_id, Path::new(&path))
-                .map(|p| p.to_string_lossy().to_string())
-        })
-        .await
-        .map_err(|e| format!("提取当前封面失败：{}", e));
-    }
-
-    let row_id = -1_000_000 - song_id;
-    let track = {
+        if let Some(path) = song.local_path {
+            let cache = state.cover_cache.clone();
+            return tauri::async_runtime::spawn_blocking(move || {
+                cache
+                    .get_or_extract(song_id, Path::new(&path))
+                    .map(|p| p.to_string_lossy().to_string())
+            })
+            .await
+            .map_err(|e| format!("提取当前封面失败：{}", e));
+        }
+        match (song.provider_id.as_deref(), song.remote_id.as_deref()) {
+            (Some(pid), Some(rid)) => {
+                let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+                sync_repo::find_remote_track(&conn, pid, rid).map_err(|e| e.to_string())?
+            }
+            _ => return Ok(None),
+        }
+    } else {
+        let row_id = -1_000_000 - song_id;
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
         sync_repo::find_remote_track_by_row_id(&conn, row_id).map_err(|e| e.to_string())?
     };

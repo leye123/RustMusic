@@ -11,6 +11,7 @@
   import PlayerBar from './components/PlayerBar.svelte';
   import SideQueue from './components/SideQueue.svelte';
   import UpdateModal from './components/UpdateModal.svelte';
+  import CloudShuffleModal from './components/CloudShuffleModal.svelte';
   import Home from './pages/Home.svelte';
 
   import { playerApi } from './services/player';
@@ -94,6 +95,7 @@
   const theme = $derived(themeStore.resolved);
   let sidebarCollapsed = $state(true);
   let showSideQueue = $state(true);
+  let showCloudShuffle = $state(false);
   let appInfo = $state<AppInfo | null>(null);
 
   const notice = noticeStore;
@@ -305,7 +307,11 @@
             <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载沉浸播放页…</div>
           {/if}
         {:else if currentPage === 'home'}
-          <Home onnavigate={navigate} onopenNowPlaying={() => (showNowPlaying = true)} />
+          <Home
+            onnavigate={navigate}
+            onopenNowPlaying={() => (showNowPlaying = true)}
+            onopenCloudShuffle={() => (showCloudShuffle = true)}
+          />
         {:else if currentPage === 'local'}
           {#if loadedViews.local}
             {@const LocalView = loadedViews.local}
@@ -337,7 +343,7 @@
         {:else if currentPage === 'playlists'}
           {#if loadedViews.playlists}
             {@const PlaylistsView = loadedViews.playlists}
-            <PlaylistsView />
+            <PlaylistsView onopenCloudShuffle={() => (showCloudShuffle = true)} />
           {:else}
             <div class="loading-state"><Loader2 size={16} class="rm-spin" /> 加载中…</div>
           {/if}
@@ -373,7 +379,11 @@
       </div>
     </main>
 
-    <SideQueue open={showSideQueue} onclose={closeSideQueue} />
+    <SideQueue
+      open={showSideQueue}
+      onclose={closeSideQueue}
+      onopenCloudShuffle={() => (showCloudShuffle = true)}
+    />
   </div>
 
   {#if notice.message}
@@ -395,6 +405,13 @@
   />
 
   <UpdateModal />
+
+  {#if showCloudShuffle}
+    <CloudShuffleModal
+      onclose={() => (showCloudShuffle = false)}
+      onnavigate={navigate}
+    />
+  {/if}
 </div>
 
 <style>

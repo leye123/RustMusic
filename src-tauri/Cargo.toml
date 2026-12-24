@@ -1,6 +1,6 @@
 [package]
 name = "rustmusic"
-version = "0.7.4"
+version = "0.7.5"
 description = "RustMusic - 轻量级桌面音乐播放器"
 authors = ["RustMusic"]
 edition = "2021"

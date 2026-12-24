@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
-    Play, Heart, ListMusic, ArrowRight, Sparkles, Loader2, Disc3, Library, Music2,
+    Play, Heart, ListMusic, ArrowRight, Sparkles, Loader2, Disc3, Library, Music2, Shuffle,
   } from '@lucide/svelte';
   import MediaTile from '../components/music/MediaTile.svelte';
   import CoverImage from '../components/music/CoverImage.svelte';
@@ -16,8 +16,9 @@
   interface Props {
     onnavigate: (id: string) => void;
     onopenNowPlaying?: () => void;
+    onopenCloudShuffle?: () => void;
   }
-  let { onnavigate, onopenNowPlaying }: Props = $props();
+  let { onnavigate, onopenNowPlaying, onopenCloudShuffle }: Props = $props();
 
   const ps = $derived(playerStore.state);
   const currentSongId = $derived(ps.currentSongId);
@@ -133,6 +134,11 @@
         {:else}
           <button class="btn primary" onclick={() => onnavigate('local')}>
             <Library size={14} /> 导入本地音乐
+          </button>
+        {/if}
+        {#if onopenCloudShuffle}
+          <button class="btn shuffle-cta" onclick={() => onopenCloudShuffle?.()}>
+            <Shuffle size={14} /> 云端随机播放
           </button>
         {/if}
         <button class="btn" onclick={() => onnavigate('local')}>
@@ -351,6 +357,15 @@
     gap: 10px;
     margin-top: 18px;
     flex-wrap: wrap;
+  }
+  .shuffle-cta {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .shuffle-cta:hover {
+    background: var(--accent-soft-2);
+    border-color: var(--accent);
   }
 
   /* 右侧 Spotlight 聚焦卡 */

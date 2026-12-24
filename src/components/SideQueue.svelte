@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ListMusic, X, Trash2, Music2, XCircle, Loader2 } from '@lucide/svelte';
+  import { ListMusic, X, Trash2, Music2, XCircle, Loader2, Shuffle } from '@lucide/svelte';
   import { playerApi } from '../services/player';
   import { playerStore } from '../stores/player.svelte';
   import { visualStore } from '../stores/visual.svelte';
@@ -9,8 +9,9 @@
   interface Props {
     open: boolean;
     onclose: () => void;
+    onopenCloudShuffle?: () => void;
   }
-  let { open, onclose }: Props = $props();
+  let { open, onclose, onopenCloudShuffle }: Props = $props();
 
   const ps = $derived(playerStore.state);
   const cover = $derived(playerStore.currentCover);
@@ -107,6 +108,16 @@
     <header class="sq-head">
       <span class="sq-title"><ListMusic size={15} /> 播放队列</span>
       <div class="sq-head-ops">
+        {#if onopenCloudShuffle}
+          <button
+            class="sq-icon"
+            onclick={() => onopenCloudShuffle?.()}
+            title="跨平台云端随机播放"
+            aria-label="跨平台云端随机播放"
+          >
+            <Shuffle size={14} />
+          </button>
+        {/if}
         {#if queue.length > 0}
           <button class="sq-icon" onclick={clear} title="清空队列" aria-label="清空队列">
             <Trash2 size={14} />

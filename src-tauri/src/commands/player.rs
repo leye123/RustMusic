@@ -649,3 +649,238 @@ pub fn clear_recent_plays(state: State<'_, AppState>) -> Result<(), String> {
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
     song_repo::clear_recent_plays(&conn).map_err(|e| e.to_string())
 }
+
+// ===== 跨平台云歌曲随机播放 =====
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTrackRef {
+    pub provider_id: String,
+    pub remote_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueuePlayMode {
+    /// 替换当前播放队列并立即从第 1 首开始播放
+    #[default]
+    ReplaceAndPlay,
+    /// 追加到当前播放队列末尾（保留正在播放的曲目）
+    AppendToQueue,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveToPlaylistOption {
+    /// 目标已有本地歌单 id；为空时根据 new_name 创建新歌单
+    pub playlist_id: Option<i64>,
+    /// 新建本地歌单名称（playlist_id 为空时生效）
+    pub new_name: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudShufflePlayResult {
+    pub player_state: PlayerState,
+    pub queued_count: usize,
+    pub provider_counts: std::collections::HashMap<String, usize>,
+    pub saved_playlist_id: Option<i64>,
+    pub saved_playlist_name: Option<String>,
+    pub saved_count: usize,
+}
+
+/// 查询各已同步云平台的随机抽选候选池统计（酷狗 / 网易云登录态、VIP 与可播曲目数）
+#[tauri::command]
+pub fn get_cloud_shuffle_summary(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::services::cloud_shuffle::ProviderPoolStats>, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(crate::services::cloud_shuffle::SUPPORTED_CLOUD_PROVIDERS.len());
+    for &(pid, name) in crate::services::cloud_shuffle::SUPPORTED_CLOUD_PROVIDERS {
+        let (logged_in, is_vip) = if pid == "netease" {
+            let auth = state.providers.netease_auth();
+            (
+                auth.has_session(),
+                auth.vip_type().map(|t| t > 0).unwrap_or(false),
+            )
+        } else {
+            let auth = state.providers.kugou_community_auth();
+            (
+                auth.has_session(),
+                auth.vip_type().map(|t| t > 0).unwrap_or(false),
+            )
+        };
+        let stats = crate::services::cloud_shuffle::query_provider_pool_stats(
+            &conn, pid, name, logged_in, is_vip,
+        )
+        .map_err(|e| e.to_string())?;
+        out.push(stats);
+    }
+    Ok(out)
+}
+
+/// 按条件跨平台随机抽选一批云曲目作为预览（不立刻修改当前队列，支持反复「换一批」）
+#[tauri::command]
+pub fn preview_cloud_shuffle(
+    state: State<'_, AppState>,
+    request: crate::services::cloud_shuffle::CloudShuffleRequest,
+) -> Result<crate::services::cloud_shuffle::CloudShufflePreview, String> {
+    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    crate::services::cloud_shuffle::draw_preview(&conn, &request).map_err(|e| e.to_string())
+}
+
+/// 跨平台批量播放云歌曲（支持酷狗 + 网易云混排），并可选同步保存到新建或已有本地歌单。
+#[tauri::command]
+pub async fn play_cloud_tracks_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    items: Vec<RemoteTrackRef>,
+    mode: Option<QueuePlayMode>,
+    save_to_playlist: Option<SaveToPlaylistOption>,
+) -> Result<CloudShufflePlayResult, String> {
+    if items.is_empty() {
+        return Err("没有可播放的云端歌曲，请先同步至少一个云平台曲库".to_string());
+    }
+    let play_mode = mode.unwrap_or(QueuePlayMode::ReplaceAndPlay);
+
+    // 按平台分批查出本地同步记录，同时严格保留传入顺序（已洗牌好的跨平台混排顺序）
+    let mut by_provider: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for item in &items {
+        by_provider
+            .entry(item.provider_id.clone())
+            .or_default()
+            .push(item.remote_id.clone());
+    }
+
+    let (ordered_tracks, saved_playlist_id, saved_playlist_name, saved_count, materialized_songs) = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let mut lookup: std::collections::HashMap<(String, String), crate::domain::RemoteTrack> =
+            std::collections::HashMap::new();
+        for (pid, rids) in &by_provider {
+            let found = sync_repo::find_remote_tracks(&conn, pid, rids).map_err(|e| e.to_string())?;
+            for (rid, track) in found {
+                lookup.insert((pid.clone(), rid), track);
+            }
+        }
+        let ordered: Vec<crate::domain::RemoteTrack> = items
+            .iter()
+            .filter_map(|it| lookup.get(&(it.provider_id.clone(), it.remote_id.clone())).cloned())
+            .collect();
+        if ordered.is_empty() {
+            return Err("未在本地曲库中找到所选云端歌曲，请重新同步后再试".to_string());
+        }
+
+        // 若用户选择了「新建歌单并播放」或「加入已有歌单并播放」，原子物化并写入本地歌单
+        if let Some(opt) = save_to_playlist {
+            let (pl_id, pl_name) = if let Some(existing_id) = opt.playlist_id {
+                let existing = crate::database::repositories::playlist_repo::list_playlists(&conn)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|p| p.id == existing_id)
+                    .ok_or_else(|| "所选歌单不存在，请刷新歌单列表后重试".to_string())?;
+                (existing.id, existing.name)
+            } else {
+                let name = opt
+                    .new_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("云端随机歌单")
+                    .to_string();
+                let id = crate::database::repositories::playlist_repo::create_playlist(&conn, &name)
+                    .map_err(|e| e.to_string())?;
+                (id, name)
+            };
+
+            let mut song_ids: Vec<i64> = Vec::with_capacity(ordered.len());
+            for track in &ordered {
+                let sid = song_repo::upsert_remote_song(
+                    &conn,
+                    &track.provider_id,
+                    &track.remote_id,
+                    &track.title,
+                    &track.artist,
+                    &track.album,
+                    normalize_secs(track.duration),
+                )
+                .map_err(|e| e.to_string())?;
+                song_ids.push(sid);
+            }
+            let added = crate::database::repositories::playlist_repo::add_songs(
+                &conn, pl_id, &song_ids,
+            )
+            .map_err(|e| e.to_string())?;
+            let mat = song_repo::get_by_ids(&conn, &song_ids).map_err(|e| e.to_string())?;
+            (ordered, Some(pl_id), Some(pl_name), added, Some(mat))
+        } else {
+            (ordered, None, None, 0, None)
+        }
+    };
+
+    let mut provider_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for track in &ordered_tracks {
+        *provider_counts.entry(track.provider_id.clone()).or_insert(0) += 1;
+    }
+
+    let songs: Vec<Song> = match materialized_songs {
+        Some(mat) if !mat.is_empty() => mat,
+        _ => ordered_tracks.iter().map(remote_track_to_song).collect(),
+    };
+    let queued_count = songs.len();
+
+    // 清除首曲的失败缓存，确保立即联网尝试
+    if let Some(first) = songs.first() {
+        if let (Some(pid), Some(rid)) = (first.provider_id.as_deref(), first.remote_id.as_deref()) {
+            state.clear_failed_for(pid, rid);
+        }
+    }
+
+    let app_for_audio = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_audio.state::<AppState>();
+        match play_mode {
+            QueuePlayMode::ReplaceAndPlay => {
+                st.set_queue(songs.clone());
+                st.send_audio_sync(PlayerCommand::PlayQueue {
+                    songs,
+                    start_index: 0,
+                })
+            }
+            QueuePlayMode::AppendToQueue => {
+                let mut merged = st.queue();
+                for song in songs {
+                    let dup = merged.iter().any(|existing| {
+                        existing.id == song.id
+                            || (existing.source_type == SourceType::Remote
+                                && song.source_type == SourceType::Remote
+                                && existing.provider_id == song.provider_id
+                                && existing.remote_id == song.remote_id)
+                    });
+                    if !dup {
+                        merged.push(song);
+                    }
+                }
+                st.set_queue(merged.clone());
+                st.send_audio_sync(PlayerCommand::ReplaceQueue {
+                    songs: merged,
+                    keep_current: true,
+                })
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("下发跨平台随机播放命令失败：{}", e))??;
+
+    let ps = state.player_state();
+    emit_state(&app, &state);
+    Ok(CloudShufflePlayResult {
+        player_state: ps,
+        queued_count,
+        provider_counts,
+        saved_playlist_id,
+        saved_playlist_name,
+        saved_count,
+    })
+}
