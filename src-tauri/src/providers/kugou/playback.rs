@@ -985,6 +985,17 @@ pub async fn ensure_cached_audio_async(
     cache_root: &Path,
     remote_id: &str,
 ) -> Result<PathBuf> {
+    ensure_cached_audio_with_quality_async(auth, db, cache_root, remote_id, None).await
+}
+
+/// 支持显式指定目标音质档位（例如导出 MP3 时可指定 `"320"`，复用/下载原生 320k/128k MP3）
+pub async fn ensure_cached_audio_with_quality_async(
+    auth: &CommunityAuth,
+    db: &crate::database::Db,
+    cache_root: &Path,
+    remote_id: &str,
+    quality_override: Option<&str>,
+) -> Result<PathBuf> {
     let hash = norm_hash(remote_id);
     let base_stem = sanitize_cache_name(&hash);
     let (album_audio_id, preferred_quality) = {
@@ -992,8 +1003,11 @@ pub async fn ensure_cached_audio_async(
             .conn
             .lock()
             .map_err(|e| ProviderError::Other(e.to_string()))?;
-        let quality = crate::database::repositories::settings_repo::get_or(&conn, "audio_quality", "128")
-            .unwrap_or_else(|_| "128".to_string());
+        let quality = match quality_override {
+            Some(q) => normalize_audio_quality(q).to_string(),
+            None => crate::database::repositories::settings_repo::get_or(&conn, "audio_quality", "128")
+                .unwrap_or_else(|_| "128".to_string()),
+        };
         // 老数据可能存的是原始大小写，两个都查一下
         let found = crate::database::repositories::sync_repo::find_remote_track(&conn, "kugou", remote_id)
             .ok()

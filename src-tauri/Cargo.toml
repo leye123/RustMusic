@@ -1,6 +1,6 @@
 [package]
 name = "rustmusic"
-version = "0.7.5"
+version = "0.7.6"
 description = "RustMusic - 轻量级桌面音乐播放器"
 authors = ["RustMusic"]
 edition = "2021"
@@ -80,6 +80,7 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
     "Foundation",
     "Foundation_Collections",

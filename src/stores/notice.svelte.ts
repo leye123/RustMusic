@@ -7,15 +7,23 @@
  * 同一个位置也承接音频引擎推送的 player-error（版权受限自动跳过等），
  * 避免两个提示条叠在一起。
  */
+export interface NoticeAction {
+  label: string;
+  run: () => void;
+}
+
 class NoticeStore {
   message = $state<string | null>(null);
+  action = $state<NoticeAction | null>(null);
   private timer: ReturnType<typeof setTimeout> | null = null;
 
-  show(message: string, ms = 5000) {
+  show(message: string, ms = 5000, action: NoticeAction | null = null) {
     this.message = message;
+    this.action = action;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.message = null;
+      this.action = null;
       this.timer = null;
     }, ms);
   }
@@ -24,6 +32,7 @@ class NoticeStore {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.message = null;
+    this.action = null;
   }
 }
 

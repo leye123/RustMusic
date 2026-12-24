@@ -184,12 +184,26 @@ pub async fn ensure_cached_audio_async(
     cache_root: &Path,
     remote_id: &str,
 ) -> Result<PathBuf> {
-    let preferred_quality = {
-        let conn = db
-            .conn
-            .lock()
-            .map_err(|e| ProviderError::Other(e.to_string()))?;
-        preferred_netease_quality(&conn)
+    ensure_cached_audio_with_quality_async(auth, db, cache_root, remote_id, None).await
+}
+
+/// 支持显式指定目标音质档位（如导出 MP3 时指定 `"320"` → exhigh/standard 原生 MP3）
+pub async fn ensure_cached_audio_with_quality_async(
+    auth: &NeteaseAuth,
+    db: &crate::database::Db,
+    cache_root: &Path,
+    remote_id: &str,
+    quality_override: Option<&str>,
+) -> Result<PathBuf> {
+    let preferred_quality = match quality_override {
+        Some(q) => shared_cache::normalize_audio_quality(q).to_string(),
+        None => {
+            let conn = db
+                .conn
+                .lock()
+                .map_err(|e| ProviderError::Other(e.to_string()))?;
+            preferred_netease_quality(&conn)
+        }
     };
 
     let base_stem = format!("ne_{}", shared_cache::sanitize_cache_name(remote_id));

@@ -2,12 +2,18 @@
   import { onDestroy, onMount } from 'svelte';
   import {
     X, Music2, Disc3, Play, Pause, SkipBack, SkipForward, Heart, Check,
-    Shuffle, Repeat, Repeat1, ArrowRightLeft, Sparkles,
+    Shuffle, Repeat, Repeat1, ArrowRightLeft, Sparkles, Download, FileText, FolderDown, Copy, Loader2,
   } from '@lucide/svelte';
   import AlbumBackdrop from './AlbumBackdrop.svelte';
   import { visualStore, QUALITY_LABEL } from '../stores/visual.svelte';
   import { themeStore } from '../stores/theme.svelte';
   import { mediaApi } from '../services/media';
+  import {
+    copyPlainLyricsWithNotice,
+    exportAudioWithNotice,
+    exportBundleWithNotice,
+    exportLyricsWithNotice,
+  } from '../services/export';
 
   import AudioVisualizer from './visualizer/AudioVisualizer.svelte';
   import type { SpectrumMode } from '../types/visualizer';
@@ -52,6 +58,41 @@
   let loadedFor = $state<number | null>(null);
   let lyricsSeq = 0;
   let offsetAdjust = $state(0);
+  let exportingKind = $state<'audio' | 'lyrics' | 'bundle' | null>(null);
+  let copiedLyrics = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function runExport(kind: 'audio' | 'lyrics' | 'bundle') {
+    if (exportingKind || ps.currentSongId === null) return;
+    exportingKind = kind;
+    try {
+      const target = { songId: ps.currentSongId };
+      if (kind === 'audio') {
+        await exportAudioWithNotice(target, ps.currentSongTitle, true);
+      } else if (kind === 'lyrics') {
+        await exportLyricsWithNotice(target, ps.currentSongTitle);
+      } else {
+        await exportBundleWithNotice(target, ps.currentSongTitle, true);
+      }
+    } finally {
+      exportingKind = null;
+    }
+  }
+
+  async function copyLyrics() {
+    const ok = await copyPlainLyricsWithNotice(lyrics);
+    if (!ok) return;
+    copiedLyrics = true;
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copiedLyrics = false;
+      copyTimer = null;
+    }, 1800);
+  }
+
+  onDestroy(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+  });
   const totalOffset = $derived((lyrics?.offsetMs ?? 0) - offsetAdjust);
   let scroller: HTMLDivElement | null = $state(null);
   const lineEls: (HTMLButtonElement | undefined)[] = [];
@@ -377,6 +418,52 @@
       </div>
 
       <div class="head-right">
+        {#if ps.currentSongId !== null}
+          <div class="export-group" role="group" aria-label="导出当前歌曲">
+            <button
+              type="button"
+              class="head-pill"
+              onclick={() => void runExport('audio')}
+              disabled={exportingKind !== null}
+              title="一键导出当前歌曲 MP3 到「下载/RustMusic」"
+            >
+              {#if exportingKind === 'audio'}
+                <Loader2 size={13} class="rm-spin" />
+              {:else}
+                <Download size={13} />
+              {/if}
+              <span>MP3</span>
+            </button>
+            <button
+              type="button"
+              class="head-pill"
+              onclick={() => void runExport('lyrics')}
+              disabled={exportingKind !== null}
+              title="一键导出当前歌曲 .lrc 歌词到「下载/RustMusic」"
+            >
+              {#if exportingKind === 'lyrics'}
+                <Loader2 size={13} class="rm-spin" />
+              {:else}
+                <FileText size={13} />
+              {/if}
+              <span>歌词</span>
+            </button>
+            <button
+              type="button"
+              class="head-pill accent"
+              onclick={() => void runExport('bundle')}
+              disabled={exportingKind !== null}
+              title="一键同时导出 MP3 与同名 .lrc 歌词到「下载/RustMusic」"
+            >
+              {#if exportingKind === 'bundle'}
+                <Loader2 size={13} class="rm-spin" />
+              {:else}
+                <FolderDown size={13} />
+              {/if}
+              <span>MP3+词</span>
+            </button>
+          </div>
+        {/if}
         <button
           class="vinyl-btn"
           class:active={visualStore.vinyl}
@@ -492,6 +579,24 @@
                 {#if offsetAdjust !== 0}
                   <button type="button" class="lyric-reset" onclick={resetOffset} title="恢复与 LRC 一致的原始时间轴">归零</button>
                 {/if}
+                <span class="lyric-tools-sep" aria-hidden="true"></span>
+                <button
+                  type="button"
+                  class="lyric-act"
+                  onclick={() => void copyLyrics()}
+                  title="复制纯文本歌词（不含时间轴）"
+                >
+                  {#if copiedLyrics}<Check size={11} /> 已复制{:else}<Copy size={11} /> 复制歌词{/if}
+                </button>
+                <button
+                  type="button"
+                  class="lyric-act"
+                  onclick={() => void runExport('lyrics')}
+                  disabled={exportingKind !== null}
+                  title="导出 .lrc 歌词文件（保留当前偏移）"
+                >
+                  <FileText size={11} /> 导出 LRC
+                </button>
               </div>
               <div class="lyric-lines">
                 {#each lyrics.lines as line, i (i)}
@@ -714,6 +819,47 @@
     align-items: center;
     justify-content: flex-end;
     gap: 8px;
+  }
+  .export-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--r-full);
+    background: var(--imm-surface);
+    border: 1px solid var(--imm-border-soft);
+  }
+  .head-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid transparent;
+    border-radius: var(--r-full);
+    background: transparent;
+    color: var(--imm-text-sub);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      border-color var(--t-fast) var(--ease);
+  }
+  .head-pill:hover:not(:disabled) {
+    background: var(--imm-surface-hover);
+    color: var(--imm-text);
+  }
+  .head-pill.accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+  .head-pill.accent:hover:not(:disabled) {
+    background: var(--accent-soft-2);
+  }
+  .head-pill:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
   .vinyl-btn,
   .close-btn {
@@ -1098,9 +1244,20 @@
     font-size: 10.5px;
     cursor: pointer;
   }
-  .lyric-tools button:hover {
+  .lyric-tools button:hover:not(:disabled) {
     border-color: var(--accent-border);
     color: var(--imm-text);
+  }
+  .lyric-tools-sep {
+    width: 1px;
+    height: 12px;
+    background: var(--imm-border);
+    margin: 0 2px;
+  }
+  .lyric-tools .lyric-act {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
   .lyric-offset-value {
     min-width: 64px;

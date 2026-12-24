@@ -2,11 +2,12 @@
   import { onMount } from 'svelte';
   import {
     ListMusic, Plus, Trash2, Pencil, ArrowUp, ArrowDown, Play, X, Check, ListPlus,
-    ListChecks, CheckCheck, FolderPlus, Info, Shuffle,
+    ListChecks, CheckCheck, FolderPlus, Info, Shuffle, Download,
   } from '@lucide/svelte';
   import { manageApi, type Playlist } from '../services/manage';
   import { libraryApi } from '../services/library';
   import { playerApi } from '../services/player';
+  import { exportSongByKind } from '../services/export';
   import { playerStore } from '../stores/player.svelte';
   import CoverImage from '../components/music/CoverImage.svelte';
   import PlaylistPicker from '../components/music/PlaylistPicker.svelte';
@@ -504,6 +505,7 @@
                   <button class="icon-btn tiny" onclick={() => playFrom(song.id)} title="从这首开始播放" aria-label={`播放 ${song.title}`}><Play size={13} /></button>
                   <button class="icon-btn tiny" onclick={() => playerApi.queueAddLocal([song.id])} title="加入播放队列" aria-label={`加入队列 ${song.title}`}><ListPlus size={13} /></button>
                   <button class="icon-btn tiny" onclick={() => (pickerSongs = [song])} title="加入其他歌单" aria-label={`加入其他歌单 ${song.title}`}><FolderPlus size={13} /></button>
+                  <button class="icon-btn tiny" onclick={() => void exportSongByKind(song, 'bundle')} title="一键导出 MP3 与歌词" aria-label={`导出 ${song.title} MP3 与歌词`}><Download size={13} /></button>
                   <button class="icon-btn tiny" onclick={() => removeSong(song.id)} title="移除" aria-label={`移除 ${song.title}`}><X size={13} /></button>
                 </span>
               </div>

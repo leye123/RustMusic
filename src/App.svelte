@@ -390,7 +390,19 @@
     <div class="toast" role="status">
       <Info size={15} />
       <span>{notice.message}</span>
-      <button onclick={() => notice.clear()} title="关闭" aria-label="关闭提示">
+      {#if notice.action}
+        <button
+          class="toast-action"
+          onclick={() => {
+            const fn = notice.action?.run;
+            notice.clear();
+            fn?.();
+          }}
+        >
+          {notice.action.label}
+        </button>
+      {/if}
+      <button class="toast-close" onclick={() => notice.clear()} title="关闭" aria-label="关闭提示">
         <X size={14} />
       </button>
     </div>
@@ -499,11 +511,11 @@
     position: fixed;
     right: 22px;
     bottom: calc(var(--player-h) + 22px);
-    z-index: 80;
+    z-index: 95;
     display: flex;
     align-items: center;
     gap: 10px;
-    max-width: 420px;
+    max-width: 480px;
     padding: 10px 14px;
     border: 1px solid var(--border);
     border-radius: var(--r-md);
@@ -518,12 +530,29 @@
     flex-shrink: 0;
     color: var(--accent);
   }
-  .toast button {
+  .toast-action {
+    flex-shrink: 0;
+    height: 24px;
+    padding: 0 9px;
+    border: 1px solid var(--accent-border);
+    border-radius: var(--r-sm);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .toast-action:hover {
+    background: var(--accent-soft-2);
+  }
+  .toast-close {
     margin-left: auto;
     display: grid;
     place-items: center;
     width: 22px;
     height: 22px;
+    flex-shrink: 0;
     border: none;
     border-radius: var(--r-xs);
     background: transparent;
@@ -531,7 +560,7 @@
     cursor: pointer;
     transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
   }
-  .toast button:hover {
+  .toast-close:hover {
     background: var(--panel-hover);
     color: var(--text);
   }

@@ -1,11 +1,14 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { Music2, Loader2, Play, ListPlus, Heart, HeartOff, ListMusic, Trash2 } from '@lucide/svelte';
+  import {
+    Music2, Loader2, Play, ListPlus, Heart, HeartOff, ListMusic, Trash2, Download, FileText, FolderDown,
+  } from '@lucide/svelte';
   import SongRow from './SongRow.svelte';
   import SongContextMenu, { type MenuItem } from './SongContextMenu.svelte';
   import PlaylistPicker from './PlaylistPicker.svelte';
   import { playerStore } from '../../stores/player.svelte';
   import { manageApi } from '../../services/manage';
+  import { exportSongByKind } from '../../services/export';
   import type { Song } from '../../types/music';
 
   interface Props {
@@ -151,6 +154,24 @@
       label: '加入歌单…',
       icon: ListMusic,
       run: () => (pickerSongs = [song]),
+    });
+    items.push({
+      id: 'export-bundle',
+      label: '一键导出 MP3 + 歌词',
+      icon: FolderDown,
+      run: () => { void exportSongByKind(song, 'bundle'); },
+    });
+    items.push({
+      id: 'export-mp3',
+      label: '导出 MP3',
+      icon: Download,
+      run: () => { void exportSongByKind(song, 'audio'); },
+    });
+    items.push({
+      id: 'export-lyrics',
+      label: '导出歌词 (.lrc)',
+      icon: FileText,
+      run: () => { void exportSongByKind(song, 'lyrics'); },
     });
     if (onunfavorite) {
       items.push({

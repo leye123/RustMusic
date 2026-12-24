@@ -3,9 +3,10 @@
   import {
     Play, Pause, SkipBack, SkipForward, Volume2, Volume1, VolumeX,
     Repeat, Repeat1, Shuffle, ArrowRightLeft, ListMusic, Mic2, X, Loader2, Heart, Check, Music2,
-    Maximize2,
+    Maximize2, Download,
   } from '@lucide/svelte';
   import { playerApi } from '../services/player';
+  import { exportBundleWithNotice } from '../services/export';
   import { noticeStore } from '../stores/notice.svelte';
   import { manageApi } from '../services/manage';
   import PlaylistPicker from './music/PlaylistPicker.svelte';
@@ -242,8 +243,9 @@
     ps.muted || ps.volume === 0 ? VolumeX : ps.volume < 45 ? Volume1 : Volume2,
   );
 
-  // ---- 收藏 / 加入歌单 ----
+  // ---- 收藏 / 加入歌单 / 一键导出 ----
   let favDone = $state(false);
+  let exporting = $state(false);
   let pickerSongs = $state<Song[] | null>(null);
   let barToast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let barToastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -299,6 +301,16 @@
       return;
     }
     pickerSongs = [song];
+  }
+
+  async function exportCurrentBundle() {
+    if (exporting || ps.currentSongId === null) return;
+    exporting = true;
+    try {
+      await exportBundleWithNotice({ songId: ps.currentSongId }, ps.currentSongTitle, true);
+    } finally {
+      exporting = false;
+    }
   }
 
   // ---- 播放队列弹窗（托盘入口兜底） ----
@@ -543,6 +555,15 @@
         aria-label="收藏到歌单"
       >
         <ListMusic size={16} />
+      </button>
+      <button
+        class="icon-btn"
+        onclick={() => void exportCurrentBundle()}
+        disabled={ps.currentSongId === null || exporting}
+        title="一键导出当前歌曲 MP3 与歌词"
+        aria-label="一键导出当前歌曲 MP3 与歌词"
+      >
+        {#if exporting}<Loader2 size={15} class="rm-spin" />{:else}<Download size={16} />{/if}
       </button>
     </div>
   </div>
