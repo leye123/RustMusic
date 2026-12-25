@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2, Download, RefreshCw, ShieldCheck, Zap, RotateCw } from '@lucide/svelte';
+  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, Minimize2, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2, Download, RefreshCw, ShieldCheck, Zap, RotateCw } from '@lucide/svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
+  import { playerApi } from '../services/player';
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
   import { libraryApi } from '../services/library';
   import { visualStore, QUALITY_LABEL, type VisualQuality } from '../stores/visual.svelte';
@@ -11,6 +12,7 @@
   import { updaterStore } from '../stores/updater.svelte';
   import type { UpdateRouteMode } from '../services/updater';
   import CustomBackgroundCard from '../components/settings/CustomBackgroundCard.svelte';
+  import LyricsSettingsCard from '../components/settings/LyricsSettingsCard.svelte';
 
   let appVersion = $state('');
   let mirrorInput = $state('');
@@ -444,6 +446,22 @@
     try { await systemApi.setSuspendOnHide(enabled); flashSaved(); } catch (e) { error = String(e); }
   }
 
+  async function toggleLowMemory(enabled: boolean) {
+    if (!settings) return;
+    settings.lowMemoryMode = enabled;
+    try { await systemApi.setLowMemoryMode(enabled); flashSaved(); } catch (e) { error = String(e); }
+  }
+
+  async function toggleMiniHover(enabled: boolean) {
+    if (!settings) return;
+    settings.miniHoverEnabled = enabled;
+    try { await systemApi.setMiniHoverEnabled(enabled); flashSaved(); } catch (e) { error = String(e); }
+  }
+
+  function restartNow() {
+    void systemApi.restartApp().catch((e) => (error = String(e)));
+  }
+
   onMount(() => {
     mirrorInput = updaterStore.settings.customMirror;
     invoke<{ version: string }>('get_app_info')
@@ -554,6 +572,8 @@
   </section>
 
   <CustomBackgroundCard onsaved={flashSaved} />
+
+  <LyricsSettingsCard onsaved={flashSaved} />
 
   <section class="card">
     <div class="head">
@@ -836,14 +856,78 @@
     </div>
     <div class="setting-row">
       <div>
+        <p class="row-title">
+          极致低内存模式（关闭 GPU 硬件加速）
+          {#if settings?.lowMemoryActive}
+            <span class="badge">已生效</span>
+          {/if}
+        </p>
+        <p class="muted">
+          默认开启：启动时关闭 WebView2 GPU 硬件加速，可彻底省去双显卡下约 100+ MB 独立 GPU 进程内存；
+          如需极致顺滑的高帧频谱与大窗动画，可关闭此项以启用 GPU 硬件加速。修改后需重启应用生效。
+        </p>
+        {#if settings && settings.lowMemoryMode !== settings.lowMemoryActive}
+          <p class="muted" style="margin-top:6px; color:var(--accent)">
+            配置已保存，重启后即可{settings.lowMemoryMode ? '启用极致低内存模式（关闭 GPU）' : '启用 GPU 硬件加速'}。
+            <button type="button" class="btn" style="margin-left:8px; height:26px; padding:0 10px; font-size:12px" onclick={restartNow}>
+              立即重启生效
+            </button>
+          </p>
+        {/if}
+      </div>
+      <div class="options inline">
+        <button
+          class="option"
+          class:active={settings?.lowMemoryMode !== false}
+          onclick={() => toggleLowMemory(true)}
+          aria-label="极致低内存模式：开启"
+        >开启</button>
+        <button
+          class="option"
+          class:active={settings?.lowMemoryMode === false}
+          onclick={() => toggleLowMemory(false)}
+          aria-label="极致低内存模式：关闭"
+        >关闭</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
+        <p class="row-title">托盘悬停弹出迷你播放器</p>
+        <p class="muted">
+          默认关闭（不创建迷你窗进程，零内存占用）。需要时可直接点击顶部标题栏「迷你播放器」按钮进入灵动岛模式；
+          开启后鼠标悬停在系统托盘图标上也会自动弹出迷你播放器。
+        </p>
+      </div>
+      <div class="options inline">
+        <button
+          class="option"
+          class:active={settings?.miniHoverEnabled === true}
+          onclick={() => toggleMiniHover(true)}
+          aria-label="托盘悬停弹出迷你播放器：开启"
+        >开启</button>
+        <button
+          class="option"
+          class:active={settings?.miniHoverEnabled !== true}
+          onclick={() => toggleMiniHover(false)}
+          aria-label="托盘悬停弹出迷你播放器：关闭"
+        >关闭</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div>
         <p class="row-title">退出行为</p>
         <p class="muted">托盘菜单"退出"始终完全退出应用。</p>
       </div>
       <span class="value">完全退出</span>
     </div>
-    <button class="btn" onclick={() => systemApi.minimizeToTray().catch((e) => (error = String(e)))}>
-      <Minus size={14} /> 立即最小化到托盘
-    </button>
+    <div class="btn-row">
+      <button class="btn" onclick={() => playerApi.enterMiniIsland().catch((e) => (error = String(e)))}>
+        <Minimize2 size={14} /> 切换为灵动岛迷你播放器
+      </button>
+      <button class="btn" onclick={() => systemApi.minimizeToTray().catch((e) => (error = String(e)))}>
+        <Minus size={14} /> 立即最小化到托盘
+      </button>
+    </div>
   </section>
 
   <section class="card">

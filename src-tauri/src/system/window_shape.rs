@@ -32,13 +32,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
     SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE,
+    SWP_NOSIZE, SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
-use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, CreateSolidBrush, DeleteObject, FillRect, SetWindowRgn,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE, WS_CLIPCHILDREN,
+};
 
 /// 圆角半径（逻辑像素），按窗口 DPI 缩放成物理像素。
 const RADIUS_LOGICAL: f64 = 10.0;
@@ -70,6 +75,42 @@ static SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// 窗口缩放因子 ×1000。窗口过程里拿不到 tauri 的 Window，用它换算缩放边框宽度。
 static SCALE_MILLI: AtomicU32 = AtomicU32::new(1000);
+
+/// 与前端当前主题/皮肤 `--shell-solid` 同步的底层 RGB（`0x00RRGGBB`，默认深色 `#0d1017`）。
+/// 用于 `WM_ERASEBKGND` 与 WebView2 `SetDefaultBackgroundColor`，彻底消除缩放时露出黑白框。
+static THEME_BG_RGB: AtomicU32 = AtomicU32::new(0x000D_1017);
+
+/// 是否已经把默认底色应用到 WebView2 控制器
+static DEFAULT_BG_INIT: AtomicBool = AtomicBool::new(false);
+
+/// 同步设置主窗口原生底色与 WebView2 `DefaultBackgroundColor`，
+/// 拖拽缩放露出新区域时以主题同色无缝过渡，避免闪出刺眼白块或黑框。
+pub fn set_bg_color(window: &WebviewWindow, r: u8, g: u8, b: u8) {
+    let packed = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+    THEME_BG_RGB.store(packed, Ordering::Relaxed);
+    DEFAULT_BG_INIT.store(true, Ordering::Relaxed);
+    apply_webview_default_bg(window, r, g, b);
+}
+
+fn apply_webview_default_bg(window: &WebviewWindow, r: u8, g: u8, b: u8) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller2, COREWEBVIEW2_COLOR,
+    };
+    use windows::core::Interface;
+
+    let _ = window.with_webview(move |wv| {
+        let controller = wv.controller();
+        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+            let color = COREWEBVIEW2_COLOR {
+                A: 255,
+                R: r,
+                G: g,
+                B: b,
+            };
+            let _ = unsafe { c2.SetDefaultBackgroundColor(color) };
+        }
+    });
+}
 
 /// 逻辑半径 → 物理半径。
 fn radius_px(scale: f64) -> i32 {
@@ -120,6 +161,15 @@ pub fn apply(window: &WebviewWindow) {
     }
 
     install_frame_less(hwnd);
+    if !DEFAULT_BG_INIT.swap(true, Ordering::Relaxed) {
+        let rgb = THEME_BG_RGB.load(Ordering::Relaxed);
+        apply_webview_default_bg(
+            window,
+            ((rgb >> 16) & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            (rgb & 0xFF) as u8,
+        );
+    }
 
     // 探测一次：Win11 设置成功，Win10 返回 E_INVALIDARG
     let mode = match MODE.load(Ordering::Relaxed) {
@@ -185,6 +235,12 @@ fn install_frame_less(hwnd: HWND) -> bool {
     }
     SUBCLASS_INSTALLED.store(true, Ordering::Relaxed);
     unsafe {
+        // 确保父窗口启用 WS_CLIPCHILDREN，避免父背景擦除覆画到 WebView2 子窗口表面上造成闪烁
+        let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        let cur_style = GetWindowLongPtrW(raw, GWL_STYLE);
+        if (cur_style & (WS_CLIPCHILDREN as isize)) == 0 {
+            SetWindowLongPtrW(raw, GWL_STYLE, cur_style | (WS_CLIPCHILDREN as isize));
+        }
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -218,6 +274,29 @@ unsafe extern "system" fn frame_less_proc(
             // 常规态原样保留即可铺满客户区（绝不能调 GetWindowRect 拿旧的 (-32000,-32000) 覆盖！）。
             normalize_client_rect(hwnd, wparam, lparam);
             return LRESULT(0);
+        }
+        WM_ERASEBKGND => {
+            // 用当前主题/皮肤的 `--shell-solid` 实色填充拖拽缩放时短暂露出的新客户区边缘，
+            // 取代系统默认纯白/纯黑画刷，消除缩放过程中的黑白框。
+            let hdc = wparam.0 as windows_sys::Win32::Graphics::Gdi::HDC;
+            if !hdc.is_null() {
+                let mut rc = std::mem::zeroed::<windows_sys::Win32::Foundation::RECT>();
+                let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                if GetClientRect(raw, &mut rc) != 0 {
+                    let rgb = THEME_BG_RGB.load(Ordering::Relaxed);
+                    let r = (rgb >> 16) & 0xFF;
+                    let g = (rgb >> 8) & 0xFF;
+                    let b = rgb & 0xFF;
+                    // Win32 COLORREF 字节序为 0x00BBGGRR
+                    let colorref = r | (g << 8) | (b << 16);
+                    let brush = CreateSolidBrush(colorref);
+                    if !brush.is_null() {
+                        FillRect(hdc, &rc, brush);
+                        DeleteObject(brush as _);
+                    }
+                }
+            }
+            return LRESULT(1);
         }
         WM_NCHITTEST => {
             return hit_test(hwnd, lparam);

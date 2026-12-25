@@ -79,6 +79,14 @@
   const colsCompact = $derived(
     (selectable ? '26px ' : '') + '30px minmax(180px, 2.6fr) minmax(90px, 1.1fr) 58px 86px',
   );
+  // 中窄窗口（<= 820px）隐藏独立艺术家列（艺术家自动折入歌曲副标题）
+  const colsNarrow = $derived(
+    (selectable ? '24px ' : '') + '28px minmax(120px, 1fr) 52px 72px',
+  );
+  // 极窄窗口（<= 600px）隐藏时长列，确保歌名与操作按钮不拥挤
+  const colsXs = $derived(
+    (selectable ? '24px ' : '') + '24px minmax(110px, 1fr) 64px',
+  );
 
   const ps = $derived(playerStore.state);
 
@@ -197,7 +205,7 @@
 
 <div
   class="songs"
-  style="--cols:{cols};--cols-compact:{colsCompact}"
+  style="--cols:{cols};--cols-compact:{colsCompact};--cols-narrow:{colsNarrow};--cols-xs:{colsXs}"
   role={songs.length > 0 ? 'table' : undefined}
   aria-label={songs.length > 0 ? ariaLabel : undefined}
   aria-rowcount={songs.length > 0 ? songs.length + 1 : undefined}
@@ -217,7 +225,7 @@
       <span role="columnheader">歌曲</span>
       <span class="col-artist" role="columnheader">艺术家</span>
       {#if showAlbum}<span class="col-album" role="columnheader">专辑</span>{/if}
-      <span role="columnheader" style="text-align:right">时长</span>
+      <span class="col-duration" role="columnheader" style="text-align:right">时长</span>
       <span role="columnheader"><span class="sr-only">操作</span></span>
     </div>
 

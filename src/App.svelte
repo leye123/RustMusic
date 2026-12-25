@@ -5,6 +5,7 @@
   import { X, Info, Loader2 } from '@lucide/svelte';
 
   import TitleBar from './components/layout/TitleBar.svelte';
+  import WindowResizeHandles from './components/layout/WindowResizeHandles.svelte';
   import Sidebar from './components/layout/Sidebar.svelte';
   import TopBar from './components/layout/TopBar.svelte';
   import CustomBackdrop from './components/layout/CustomBackdrop.svelte';
@@ -22,6 +23,7 @@
   import { updaterStore } from './stores/updater.svelte';
   import { backgroundStore } from './stores/background.svelte';
   import { themeStore } from './stores/theme.svelte';
+  import { lyricsStore } from './stores/lyrics.svelte';
 
   type NavId =
     | 'home'
@@ -97,6 +99,9 @@
   let showSideQueue = $state(true);
   let showCloudShuffle = $state(false);
   let appInfo = $state<AppInfo | null>(null);
+  let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1200);
+  // 窗口拉窄至 <= 860px 时自动收起侧栏为图标轨，拉宽后自动恢复用户偏好
+  const effectiveSidebarCollapsed = $derived(sidebarCollapsed || viewportWidth <= 860);
 
   const notice = noticeStore;
   const queueCount = $derived(playerStore.state.queueLen);
@@ -162,9 +167,29 @@
     let unlistenPlayerError: (() => void) | null = null;
     let unlistenNav: (() => void) | null = null;
     let unlistenRestored: (() => void) | null = null;
+    let unlistenVisibility: (() => void) | null = null;
     let restoreRaf = 0;
+    let vpResizeRaf = 0;
+    let prevNarrowQueue = typeof window !== 'undefined' ? window.innerWidth <= 960 : false;
+    const onViewportResize = () => {
+      if (vpResizeRaf) return;
+      vpResizeRaf = requestAnimationFrame(() => {
+        vpResizeRaf = 0;
+        if (disposed) return;
+        const w = window.innerWidth;
+        viewportWidth = w;
+        // 首次从宽窗缩窄到 <= 960px 时自动收起右侧队列，避免挡住主内容区（随时可点顶栏队列按钮以抽屉形式弹出）
+        const narrowNow = w <= 960;
+        if (narrowNow && !prevNarrowQueue && showSideQueue) {
+          showSideQueue = false;
+        }
+        prevNarrowQueue = narrowNow;
+      });
+    };
+    window.addEventListener('resize', onViewportResize);
     const stopUpdater = updaterStore.init();
     void backgroundStore.init();
+    void lyricsStore.init();
 
     sidebarCollapsed = localStorage.getItem('rustmusic-sidebar-collapsed') === '1';
     showSideQueue = localStorage.getItem('rustmusic-side-queue') !== '0';
@@ -224,9 +249,22 @@
       })
       .catch(() => {});
 
+    // 接收后端基于 Win32 IsIconic 的真实可见性通知：主窗口最小化/隐藏到托盘时
+    // 立即暂停全站 CSS 无限循环动画，避免 Chromium 后台空转合成帧
+    listen<boolean>('window-visibility', (e) => {
+      if (disposed) return;
+      document.documentElement.classList.toggle('win-hidden', !e.payload);
+    })
+      .then((un) => {
+        if (disposed) un();
+        else unlistenVisibility = un;
+      })
+      .catch(() => {});
+
     // 从长时间最小化 / 托盘隐藏 / 休眠恢复后同步最新播放状态并触发一帧合成器重绘
     listen('window-restored', () => {
       if (disposed) return;
+      document.documentElement.classList.remove('win-hidden');
       playerApi
         .getState()
         .then((s) => {
@@ -251,25 +289,34 @@
     return () => {
       disposed = true;
       cancelAnimationFrame(restoreRaf);
+      if (vpResizeRaf) cancelAnimationFrame(vpResizeRaf);
+      window.removeEventListener('resize', onViewportResize);
+      document.documentElement.classList.remove('win-hidden');
       stopUpdater();
       unlistenPlayer?.();
       unlistenPlayerError?.();
       unlistenNav?.();
       unlistenRestored?.();
+      unlistenVisibility?.();
       noticeStore.clear();
+      lyricsStore.dispose();
     };
   });
 </script>
 
 <div class="app">
-  <CustomBackdrop />
+  <WindowResizeHandles />
+  <!-- 沉浸播放页自带全屏 AlbumBackdrop，进入沉浸页时卸载背后完全被遮挡的自定义背景，避免同时解码两份 1080p 位图 -->
+  {#if !showNowPlaying}
+    <CustomBackdrop />
+  {/if}
   <TitleBar />
   <div class="app-body">
     <Sidebar
       current={currentPage}
       onnavigate={navigate}
       version={appInfo?.version ?? ''}
-      collapsed={sidebarCollapsed}
+      collapsed={effectiveSidebarCollapsed}
       ontoggle={toggleSidebar}
       updateVersion={updaterStore.hasAvailableUpdate ? (updaterStore.checkResult?.version ?? null) : null}
       updateReady={updaterStore.readyToInstall}
@@ -380,7 +427,7 @@
     </main>
 
     <SideQueue
-      open={showSideQueue}
+      open={showSideQueue && !showNowPlaying}
       onclose={closeSideQueue}
       onopenCloudShuffle={() => (showCloudShuffle = true)}
     />
@@ -496,6 +543,16 @@
     min-height: 0;
     overflow-y: auto;
     padding: 8px 26px 20px;
+  }
+  @media (max-width: 780px) {
+    .page-scroll {
+      padding: 6px 14px 16px;
+    }
+  }
+  @media (max-width: 560px) {
+    .page-scroll {
+      padding: 4px 10px 14px;
+    }
   }
   .page-scroll.is-now-playing {
     overflow: hidden;

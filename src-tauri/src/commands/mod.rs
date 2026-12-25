@@ -2,6 +2,7 @@ pub mod library;
 pub mod player;
 pub mod manage;
 pub mod media;
+pub mod lyrics;
 pub mod provider;
 pub mod sync;
 pub mod system;

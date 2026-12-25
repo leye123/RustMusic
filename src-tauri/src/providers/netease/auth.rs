@@ -26,6 +26,8 @@ pub(crate) const EAPI_HOST: &str = "https://interfacepc.music.163.com";
 const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.29.205117";
 const APP_VER: &str = "3.1.17.204416";
 const OS_VER: &str = "Microsoft-Windows-10-Professional-build-19045-64bit";
+/// 后台静默续期周期（3 天）：定期刷新服务端会话并接住轮换的 MUSIC_U Cookie
+const AUTO_REFRESH_INTERVAL_SECS: u64 = 3 * 24 * 3600;
 
 #[derive(Debug, Clone, Default)]
 struct NeteaseCredentials {
@@ -36,6 +38,7 @@ struct NeteaseCredentials {
     user_id: Option<i64>,
     user_name: Option<String>,
     vip_type: Option<i64>,
+    token_refreshed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +53,8 @@ struct StoredSession {
     user_id: Option<i64>,
     user_name: Option<String>,
     vip_type: Option<i64>,
+    #[serde(default)]
+    token_refreshed_at: Option<u64>,
 }
 
 /// 磁盘会话包装：DPAPI 加密 `MUSIC_U` 等凭据
@@ -80,17 +85,44 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn extract_cookie_value(set_cookies: &[String], name: &str) -> Option<String> {
+/// 从 `Set-Cookie` 响应头中安全提取有效 Cookie 值：
+/// - 仅解析首个分号前的 `name=value`，忽略后续属性段
+/// - 拒绝空值、`deleted`、`null`、短于 `min_len` 的值
+/// - 拒绝服务端用于删除 Cookie 的 `Max-Age=0` / `Expires=...1970...` 头
+fn extract_valid_set_cookie(set_cookies: &[String], name: &str, min_len: usize) -> Option<String> {
     let prefix = format!("{}=", name);
     for raw in set_cookies {
-        for part in raw.split(';') {
-            let trimmed = part.trim();
-            if let Some(val) = trimmed.strip_prefix(&prefix) {
-                let v = val.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
+        let mut parts = raw.split(';');
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let Some(val_raw) = first.trim().strip_prefix(&prefix) else {
+            continue;
+        };
+        let val = val_raw.trim().trim_matches('"');
+        if val.len() < min_len
+            || val.eq_ignore_ascii_case("deleted")
+            || val.eq_ignore_ascii_case("null")
+        {
+            continue;
+        }
+        let mut clearing = false;
+        for attr in parts {
+            let trimmed = attr.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("max-age") {
+                    if v.trim().parse::<i64>().map(|n| n <= 0).unwrap_or(false) {
+                        clearing = true;
+                        break;
+                    }
+                } else if k.trim().eq_ignore_ascii_case("expires") && v.contains("1970") {
+                    clearing = true;
+                    break;
                 }
             }
+        }
+        if !clearing {
+            return Some(val.to_string());
         }
     }
     None
@@ -196,6 +228,7 @@ impl NeteaseAuth {
             c.user_id = s.user_id;
             c.user_name = s.user_name;
             c.vip_type = s.vip_type;
+            c.token_refreshed_at = s.token_refreshed_at;
         }
     }
 
@@ -216,6 +249,7 @@ impl NeteaseAuth {
                 user_id: c.user_id,
                 user_name: c.user_name.clone(),
                 vip_type: c.vip_type,
+                token_refreshed_at: c.token_refreshed_at,
             }
         };
         if let Some(parent) = path.parent() {
@@ -277,6 +311,59 @@ impl NeteaseAuth {
         if let Some(path) = self.session_file() {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// 吸收响应头中的 `Set-Cookie`：
+    /// - 始终补录 `NMTID` 降低风控概率；
+    /// - 已登录且接口返回业务 `code=200`（`rotate_session == true`）时，自动接住服务端轮换下发的新
+    ///   `MUSIC_U` 与 `__csrf` 并立即 DPAPI 加密落盘，避免老 Cookie 过期却未同步到本地。
+    fn absorb_response_cookies(&self, set_cookies: &[String], rotate_session: bool) -> bool {
+        if set_cookies.is_empty() {
+            return false;
+        }
+        let new_nmtid = extract_valid_set_cookie(set_cookies, "NMTID", 1);
+        let new_music_u = if rotate_session {
+            extract_valid_set_cookie(set_cookies, "MUSIC_U", 16)
+        } else {
+            None
+        };
+        let new_csrf = if rotate_session {
+            extract_valid_set_cookie(set_cookies, "__csrf", 1)
+        } else {
+            None
+        };
+
+        let mut should_persist = false;
+        if let Ok(mut c) = self.creds.write() {
+            let logged_in = c.music_u.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+            if let Some(nm) = new_nmtid {
+                if c.nmtid.as_deref() != Some(nm.as_str()) {
+                    c.nmtid = Some(nm);
+                    if logged_in {
+                        should_persist = true;
+                    }
+                }
+            }
+            if logged_in && rotate_session {
+                if let Some(mu) = new_music_u {
+                    if c.music_u.as_deref() != Some(mu.as_str()) {
+                        c.music_u = Some(mu);
+                        c.token_refreshed_at = Some(now_secs());
+                        should_persist = true;
+                    }
+                }
+                if let Some(cs) = new_csrf {
+                    if c.csrf.as_deref() != Some(cs.as_str()) {
+                        c.csrf = Some(cs);
+                        should_persist = true;
+                    }
+                }
+            }
+        }
+        if should_persist {
+            self.save_session();
+        }
+        should_persist
     }
 
     /// 发送网易云标准 `eapi` POST 请求（全程 HTTPS），返回 `(JSON 响应体, Set-Cookie 列表)`
@@ -372,15 +459,6 @@ impl NeteaseAuth {
                 .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                 .collect();
 
-            // 记录服务端下发的 NMTID，减少后续接口触发风控概率
-            if let Some(new_nmtid) = extract_cookie_value(&set_cookies, "NMTID") {
-                if let Ok(mut c) = self.creds.write() {
-                    if c.nmtid.is_none() {
-                        c.nmtid = Some(new_nmtid);
-                    }
-                }
-            }
-
             let text = match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
@@ -406,6 +484,8 @@ impl NeteaseAuth {
 
             let json_val: Value = serde_json::from_str(&text)
                 .map_err(|_| ProviderError::Other("网易云返回了非 JSON 响应".into()))?;
+            let ok_200 = json_val.get("code").and_then(|v| v.as_i64()) == Some(200);
+            self.absorb_response_cookies(&set_cookies, ok_200);
             return Ok((json_val, set_cookies));
         }
 
@@ -486,8 +566,8 @@ impl NeteaseAuth {
                 })
             }
             803 => {
-                let music_u = extract_cookie_value(&set_cookies, "MUSIC_U");
-                let csrf = extract_cookie_value(&set_cookies, "__csrf");
+                let music_u = extract_valid_set_cookie(&set_cookies, "MUSIC_U", 1);
+                let csrf = extract_valid_set_cookie(&set_cookies, "__csrf", 1);
                 let Some(mu) = music_u else {
                     return Ok(QrCheckResult {
                         state: QrCodeState::Error,
@@ -500,6 +580,7 @@ impl NeteaseAuth {
                     if csrf.is_some() {
                         c.csrf = csrf;
                     }
+                    c.token_refreshed_at = Some(now_secs());
                 }
                 // 拉取完整账号资料与黑胶 VIP 状态
                 let _ = self.refresh_account_profile().await;
@@ -580,6 +661,70 @@ impl NeteaseAuth {
         Ok((uid, nickname, vip_type))
     }
 
+    /// 主动调用 `/api/login/token/refresh` 续期网易云会话（服务端若下发新 `MUSIC_U` / `__csrf`
+    /// 会由 `eapi_post` 自动吸收并 DPAPI 加密落盘；失败绝不清空本地凭据）
+    pub async fn refresh_token(&self) -> Result<bool> {
+        self.ensure_enabled()?;
+        if !self.has_session() {
+            return Err(ProviderError::AuthRequired("尚未登录网易云账号".into()));
+        }
+        let (body, _) = self
+            .eapi_post("/api/login/token/refresh", serde_json::Map::new())
+            .await?;
+        let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if code == 200 {
+            if let Ok(mut c) = self.creds.write() {
+                c.token_refreshed_at = Some(now_secs());
+            }
+            self.save_session();
+            return Ok(true);
+        }
+        if code == 301 {
+            return Err(ProviderError::Unauthorized(
+                "网易云登录已过期，请重新扫码登录".into(),
+            ));
+        }
+        Err(ProviderError::Other(format!(
+            "网易云刷新登录态失败（code={}）",
+            code
+        )))
+    }
+
+    /// 判断当前已保存的网易云会话是否到达定期静默续期窗口
+    pub(crate) fn needs_auto_refresh(&self, now: u64) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let Ok(c) = self.creds.read() else {
+            return false;
+        };
+        if c.music_u.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
+            return false;
+        }
+        match c.token_refreshed_at {
+            Some(ts) => now.saturating_sub(ts) >= AUTO_REFRESH_INTERVAL_SECS,
+            // 升级前遗留会话没有记录刷新时间，首次联网静默续期一次以建立时间基线
+            None => true,
+        }
+    }
+
+    /// 若达到静默续期窗口则后台刷新一次登录态；失败绝不清空本地凭据
+    pub async fn auto_refresh_if_due(&self) -> bool {
+        if !self.needs_auto_refresh(now_secs()) {
+            return false;
+        }
+        match self.refresh_token().await {
+            Ok(_) => {
+                eprintln!("[netease] 后台静默续期成功");
+                true
+            }
+            Err(e) => {
+                eprintln!("[netease] 后台静默续期未成功（本地会话已保留）：{}", e);
+                false
+            }
+        }
+    }
+
     /// 校验当前网易云会话有效性（不会在网络抖动时清空本地会话）
     pub async fn session_status(&self) -> SessionStatus {
         if !self.has_session() {
@@ -593,14 +738,20 @@ impl NeteaseAuth {
             };
         }
         match self.refresh_account_profile().await {
-            Ok((uid, name, vip)) => SessionStatus {
-                logged_in: true,
-                valid: true,
-                user_id: Some(uid),
-                user_name: Some(name),
-                vip_type: Some(vip),
-                message: None,
-            },
+            Ok((uid, name, vip)) => {
+                // 手动校验有效且已到续期周期时，顺带静默续期一次（失败不影响当前校验结果）
+                if self.needs_auto_refresh(now_secs()) {
+                    let _ = self.refresh_token().await;
+                }
+                SessionStatus {
+                    logged_in: true,
+                    valid: true,
+                    user_id: Some(uid),
+                    user_name: Some(name),
+                    vip_type: Some(vip),
+                    message: None,
+                }
+            }
             Err(ProviderError::Unauthorized(msg)) => {
                 let (uid, name, vip) = self
                     .creds
@@ -638,5 +789,122 @@ impl NeteaseAuth {
 impl Default for NeteaseAuth {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_valid_set_cookie_handles_rotation_and_rejects_deletions() {
+        let valid_token = "00AABBCCDDEEFF112233445566778899";
+        let headers = vec![
+            format!(
+                "MUSIC_U={}; Max-Age=1296000; Path=/; HttpOnly",
+                valid_token
+            ),
+            "__csrf=abc123def; Path=/".to_string(),
+        ];
+        assert_eq!(
+            extract_valid_set_cookie(&headers, "MUSIC_U", 16).as_deref(),
+            Some(valid_token)
+        );
+        assert_eq!(
+            extract_valid_set_cookie(&headers, "__csrf", 1).as_deref(),
+            Some("abc123def")
+        );
+
+        // 服务端清空 Cookie 的各类形式均应被拒绝
+        let clearing = vec![
+            "MUSIC_U=; Max-Age=0; Path=/".to_string(),
+            "MUSIC_U=deleted; Path=/".to_string(),
+            "MUSIC_U=00AABBCCDDEEFF112233445566778899; Max-Age=0; Path=/".to_string(),
+            "MUSIC_U=00AABBCCDDEEFF112233445566778899; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/".to_string(),
+            "MUSIC_U=short; Path=/".to_string(),
+        ];
+        assert_eq!(extract_valid_set_cookie(&clearing, "MUSIC_U", 16), None);
+    }
+
+    #[test]
+    fn absorb_response_cookies_rotates_and_persists_only_when_logged_in() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustmusic_netease_cookie_rot_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let auth = NeteaseAuth::new();
+        auth.init_data_dir(dir.clone());
+
+        // 未登录时不得误把普通接口下发的 MUSIC_U 写为登录态
+        let rot_headers = vec![
+            "MUSIC_U=11223344556677889900aabbccddeeff; Max-Age=1296000; Path=/".to_string(),
+            "__csrf=csrf_new; Path=/".to_string(),
+            "NMTID=nmt_1; Path=/".to_string(),
+        ];
+        assert!(!auth.absorb_response_cookies(&rot_headers, true));
+        assert!(!auth.has_session());
+
+        // 模拟已登录旧会话
+        if let Ok(mut c) = auth.creds.write() {
+            c.music_u = Some("old_music_u_00000000000000000000".to_string());
+            c.csrf = Some("csrf_old".to_string());
+            c.user_id = Some(42);
+            c.user_name = Some("tester".to_string());
+        }
+        auth.save_session();
+
+        // 非 code=200 响应不应轮换 MUSIC_U
+        assert!(!auth.absorb_response_cookies(&rot_headers, false));
+
+        // 业务 code=200 响应应轮换 MUSIC_U / __csrf 并写回加密文件 + 更新时间戳
+        assert!(auth.absorb_response_cookies(&rot_headers, true));
+        let auth2 = NeteaseAuth::new();
+        auth2.init_data_dir(dir.clone());
+        let (mu, cs, ts) = {
+            let c = auth2.creds.read().unwrap();
+            (c.music_u.clone(), c.csrf.clone(), c.token_refreshed_at)
+        };
+        assert_eq!(mu.as_deref(), Some("11223344556677889900aabbccddeeff"));
+        assert_eq!(cs.as_deref(), Some("csrf_new"));
+        assert!(ts.is_some());
+
+        // 收到 Max-Age=0 清空头不得抹掉现有 MUSIC_U
+        let wipe_headers = vec!["MUSIC_U=; Max-Age=0; Path=/".to_string()];
+        assert!(!auth2.absorb_response_cookies(&wipe_headers, true));
+        assert_eq!(
+            auth2.creds.read().unwrap().music_u.as_deref(),
+            Some("11223344556677889900aabbccddeeff")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn needs_auto_refresh_respects_interval_and_legacy_sessions() {
+        let auth = NeteaseAuth::new();
+        let now = now_secs();
+        // 未登录不续期
+        assert!(!auth.needs_auto_refresh(now));
+
+        // 遗留会话无时间戳 → 触发一次
+        if let Ok(mut c) = auth.creds.write() {
+            c.music_u = Some("legacy_music_u_0000000000000000".to_string());
+            c.token_refreshed_at = None;
+        }
+        assert!(auth.needs_auto_refresh(now));
+
+        // 刚刷新后 1 小时内不续期，满 3 天后触发
+        if let Ok(mut c) = auth.creds.write() {
+            c.token_refreshed_at = Some(now);
+        }
+        assert!(!auth.needs_auto_refresh(now + 3600));
+        assert!(auth.needs_auto_refresh(now + AUTO_REFRESH_INTERVAL_SECS + 1));
+
+        // 关闭开关不续期
+        auth.set_enabled(false);
+        assert!(!auth.needs_auto_refresh(now + AUTO_REFRESH_INTERVAL_SECS + 1));
     }
 }

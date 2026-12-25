@@ -32,16 +32,29 @@ pub(crate) fn map_netease_fee_type(fee: Option<i64>) -> Option<String> {
 }
 
 /// 升级网易云图片链接为 HTTPS，避免混合内容或部分代理阻断
-fn normalize_pic_url(raw: Option<&str>) -> Option<String> {
+/// 归一化网易云封面地址：升级 HTTPS 并为 `music.126.net` 补齐 `param=400y400` 尺寸裁切，
+/// 避免浏览器与封面缓存拉取 1500–3000px 原图造成单张 9–36 MB 显存浪费。
+pub(crate) fn normalize_pic_url(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() {
         return None;
     }
-    if let Some(rest) = s.strip_prefix("http://") {
-        Some(format!("https://{}", rest))
+    let https = if let Some(rest) = s.strip_prefix("http://") {
+        format!("https://{}", rest)
     } else {
-        Some(s.to_string())
+        s.to_string()
+    };
+    Some(append_netease_cover_param(&https, 400))
+}
+
+/// 为网易云 CDN 封面地址按需补充 `?param=<size>y<size>`（已有 `param=` 或非网易云域名则原样返回）
+pub(crate) fn append_netease_cover_param(url: &str, size: u32) -> String {
+    let lower = url.to_ascii_lowercase();
+    if !lower.contains("music.126.net/") || lower.contains("param=") {
+        return url.to_string();
     }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{}{}param={}y{}", url, sep, size, size)
 }
 
 /// 把网易云单曲 JSON 对象（`/api/v3/song/detail` 或 `/api/cloudsearch/pc`）映射为 `RemoteTrack`
@@ -366,29 +379,159 @@ impl NeteaseAuth {
             .unwrap_or_default();
         Ok(tracks)
     }
+}
 
-    /// 获取网易云歌词（标准 LRC 原文）
-    pub async fn fetch_lyrics(&self, remote_id: &str) -> Result<String> {
+/// 网易云 `/api/song/lyric/v1` 返回的完整多轨道歌词包（原文 LRC / 翻译 tlyric / 罗马音 / 逐字 YRC / YRC 翻译 / YRC 罗马音）
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeteaseLyricBundle {
+    pub lrc: Option<String>,
+    pub tlyric: Option<String>,
+    pub romalrc: Option<String>,
+    pub yrc: Option<String>,
+    pub ytlrc: Option<String>,
+    #[serde(default)]
+    pub yromalrc: Option<String>,
+    /// 缓存格式版本：v2 起走 `/api/song/lyric/v1` 拉取真实逐字 YRC 与 YTLRC
+    #[serde(default)]
+    pub schema_version: u8,
+}
+
+impl NeteaseLyricBundle {
+    pub fn is_empty(&self) -> bool {
+        self.yrc.as_deref().map(str::trim).map(str::is_empty).unwrap_or(true)
+            && self.lrc.as_deref().map(str::trim).map(str::is_empty).unwrap_or(true)
+    }
+
+    pub fn has_rich_lyrics(&self) -> bool {
+        self.yrc.as_deref().map(str::trim).map(|s| !s.is_empty()).unwrap_or(false)
+            || self.ytlrc.as_deref().map(str::trim).map(|s| !s.is_empty()).unwrap_or(false)
+            || self.tlyric.as_deref().map(str::trim).map(|s| !s.is_empty()).unwrap_or(false)
+    }
+}
+
+impl NeteaseAuth {
+    fn extract_lyric_bundle_from_body(body: &Value) -> NeteaseLyricBundle {
+        let extract = |key: &str| -> Option<String> {
+            body.get(key)
+                .and_then(|l| l.get("lyric"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        NeteaseLyricBundle {
+            lrc: extract("lrc"),
+            tlyric: extract("tlyric"),
+            romalrc: extract("romalrc"),
+            yrc: extract("yrc"),
+            ytlrc: extract("ytlrc"),
+            yromalrc: extract("yromalrc"),
+            schema_version: 2,
+        }
+    }
+
+    /// 获取网易云完整多轨道歌词包：
+    /// 优先调用 `/api/song/lyric/v1`（官方逐字 YRC + YTLRC + YROMALRC + LRC + TLYRIC 端点），
+    /// 若为空或异常再回退旧版 `/api/song/lyric`。
+    pub async fn fetch_lyric_bundle(&self, remote_id: &str) -> Result<NeteaseLyricBundle> {
         let song_id = remote_id
             .trim()
             .parse::<i64>()
             .map_err(|_| ProviderError::Other(format!("无效网易云歌曲 ID: {}", remote_id)))?;
+
+        // 1) 优先 v1 逐字端点（对齐 NeteaseCloudMusicApi lyric_new.js 参数）
+        let mut v1_data = serde_json::Map::new();
+        v1_data.insert("id".into(), json!(song_id));
+        v1_data.insert("cp".into(), json!(false));
+        v1_data.insert("tv".into(), json!(0));
+        v1_data.insert("lv".into(), json!(0));
+        v1_data.insert("rv".into(), json!(0));
+        v1_data.insert("kv".into(), json!(0));
+        v1_data.insert("yv".into(), json!(0));
+        v1_data.insert("ytv".into(), json!(0));
+        v1_data.insert("yrv".into(), json!(0));
+
+        if let Ok((body, _)) = self.eapi_post("/api/song/lyric/v1", v1_data).await {
+            let bundle = Self::extract_lyric_bundle_from_body(&body);
+            if !bundle.is_empty() {
+                return Ok(bundle);
+            }
+        }
+
+        // 2) 回退经典 `/api/song/lyric`
         let mut data = serde_json::Map::new();
         data.insert("id".into(), json!(song_id));
         data.insert("tv".into(), json!(-1));
         data.insert("lv".into(), json!(-1));
         data.insert("rv".into(), json!(-1));
         data.insert("kv".into(), json!(-1));
-
         let (body, _) = self.eapi_post("/api/song/lyric", data).await?;
-        let lrc = body
-            .get("lrc")
-            .and_then(|l| l.get("lyric"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        Ok(lrc)
+        Ok(Self::extract_lyric_bundle_from_body(&body))
+    }
+
+    /// 按歌名、歌手与时长在网易云精准查找匹配曲目 ID（供本地歌曲平台优先匹配逐字/双语歌词）
+    pub async fn find_song_id_for_lyrics(
+        &self,
+        title: &str,
+        artist: &str,
+        duration_secs: u32,
+    ) -> Option<String> {
+        let t = title.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let query = if artist.trim().is_empty() {
+            t.to_string()
+        } else {
+            format!("{} {}", t, artist.trim())
+        };
+        let hits = self.search_songs(&query, 6).await.ok()?;
+        let t_low = t.to_ascii_lowercase();
+        let a_low = artist.trim().to_ascii_lowercase();
+        hits.into_iter()
+            .max_by_key(|track| {
+                let mut score: i32 = 0;
+                let ht = track.title.trim().to_ascii_lowercase();
+                let ha = track.artist.trim().to_ascii_lowercase();
+                if ht == t_low {
+                    score += 60;
+                } else if ht.contains(&t_low) || t_low.contains(&ht) {
+                    score += 30;
+                }
+                if !a_low.is_empty() {
+                    if ha == a_low || ha.contains(&a_low) || a_low.contains(&ha) {
+                        score += 35;
+                    }
+                }
+                if duration_secs > 0 && track.duration > 0 {
+                    let diff = track.duration.abs_diff(duration_secs);
+                    if diff <= 3 {
+                        score += 25;
+                    } else if diff <= 8 {
+                        score += 10;
+                    } else if diff > 25 {
+                        score -= 40;
+                    }
+                }
+                score
+            })
+            .filter(|track| {
+                // 至少歌名基本吻合且时长不过分悬殊，避免抓错歌词
+                let ht = track.title.trim().to_ascii_lowercase();
+                let title_ok = ht == t_low || ht.contains(&t_low) || t_low.contains(&ht);
+                let dur_ok = duration_secs == 0
+                    || track.duration == 0
+                    || track.duration.abs_diff(duration_secs) <= 20;
+                title_ok && dur_ok
+            })
+            .map(|track| track.remote_id)
+    }
+
+    /// 获取网易云歌词（标准 LRC 原文，保留既有签名兼容导出等功能）
+    pub async fn fetch_lyrics(&self, remote_id: &str) -> Result<String> {
+        let bundle = self.fetch_lyric_bundle(remote_id).await?;
+        Ok(bundle.lrc.unwrap_or_default())
     }
 }
 
@@ -428,7 +571,25 @@ mod tests {
         assert_eq!(track.fee_type.as_deref(), Some("free"));
         assert_eq!(
             track.cover_url.as_deref(),
-            Some("https://p1.music.126.net/abc/123.jpg")
+            Some("https://p1.music.126.net/abc/123.jpg?param=400y400")
+        );
+    }
+
+    #[test]
+    fn append_netease_cover_param_is_idempotent_and_scoped() {
+        assert_eq!(
+            append_netease_cover_param("https://p2.music.126.net/xyz/1.jpg", 400),
+            "https://p2.music.126.net/xyz/1.jpg?param=400y400"
+        );
+        // 已有 param= 不重复拼接
+        assert_eq!(
+            append_netease_cover_param("https://p2.music.126.net/xyz/1.jpg?param=180y180", 400),
+            "https://p2.music.126.net/xyz/1.jpg?param=180y180"
+        );
+        // 非网易云域名原样透传
+        assert_eq!(
+            append_netease_cover_param("https://imge.kugou.com/stdmusic/240/a.jpg", 400),
+            "https://imge.kugou.com/stdmusic/240/a.jpg"
         );
     }
 }

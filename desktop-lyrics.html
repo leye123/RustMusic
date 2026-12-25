@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN" class="desktop-lyrics-window">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RustMusic 桌面歌词</title>
+    <style>
+      html,
+      body,
+      #app {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent !important;
+        overflow: hidden;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+    </style>
+  </head>
+  <body class="desktop-lyrics-window">
+    <div id="app"></div>
+    <script type="module" src="/src/desktop-lyrics.ts"></script>
+  </body>
+</html>

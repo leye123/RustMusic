@@ -3,7 +3,7 @@
   import {
     Play, Pause, SkipBack, SkipForward, Volume2, Volume1, VolumeX,
     Repeat, Repeat1, Shuffle, ArrowRightLeft, ListMusic, Mic2, X, Loader2, Heart, Check, Music2,
-    Maximize2, Download,
+    Maximize2, Download, PictureInPicture2, MousePointerClick,
   } from '@lucide/svelte';
   import { playerApi } from '../services/player';
   import { exportBundleWithNotice } from '../services/export';
@@ -12,6 +12,7 @@
   import PlaylistPicker from './music/PlaylistPicker.svelte';
   import { playerStore } from '../stores/player.svelte';
   import { visualStore } from '../stores/visual.svelte';
+  import { lyricsStore } from '../stores/lyrics.svelte';
   import { formatDuration, type PlayMode, type Song } from '../types/music';
 
   interface Props {
@@ -653,6 +654,29 @@
     {#if ps.sampleRate > 0}
       <span class="quality-pill t-num">{(ps.sampleRate / 1000).toFixed(1)}kHz</span>
     {/if}
+    {#if lyricsStore.desktopVisible && lyricsStore.desktop.clickThrough}
+      <button
+        class="icon-btn is-active"
+        onclick={() =>
+          void lyricsStore
+            .setDesktopClickThrough(false)
+            .catch((e) => noticeStore.show(String(e)))}
+        title="桌面歌词处于鼠标穿透状态，点击立即解锁交互（Ctrl+Alt+Shift+L）"
+        aria-label="解锁桌面歌词鼠标穿透"
+      >
+        <MousePointerClick size={15} />
+      </button>
+    {/if}
+    <button
+      class="icon-btn"
+      class:is-active={lyricsStore.desktopVisible}
+      onclick={() =>
+        void lyricsStore.toggleDesktop().catch((e) => noticeStore.show(String(e)))}
+      title={lyricsStore.desktopVisible ? '隐藏桌面悬浮歌词（Ctrl+Alt+L）' : '打开桌面悬浮歌词（Ctrl+Alt+L）'}
+      aria-label="桌面悬浮歌词"
+    >
+      <PictureInPicture2 size={16} />
+    </button>
     <button
       class="lyrics-pill"
       class:is-active={lyricsActive}
@@ -1248,6 +1272,82 @@
     }
     .ctrl-mode:first-child {
       display: none;
+    }
+  }
+  @media (max-width: 860px) {
+    .player-bar {
+      grid-template-columns: minmax(0, 28fr) minmax(0, 46fr) minmax(0, 26fr);
+      gap: 10px;
+      padding: 0 12px;
+    }
+    .track-ops {
+      display: none;
+    }
+    .track-cover {
+      width: 44px;
+      height: 44px;
+    }
+    .aux {
+      gap: 5px;
+    }
+  }
+  @media (max-width: 680px) {
+    .player-bar {
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.55fr) auto;
+      gap: 8px;
+      padding: 0 10px;
+    }
+    .track {
+      gap: 8px;
+    }
+    .track-cover {
+      width: 38px;
+      height: 38px;
+    }
+    .track-title {
+      font-size: 12.5px;
+    }
+    .track-artist {
+      font-size: 11px;
+    }
+    .controls {
+      gap: 4px;
+    }
+    .play-btn {
+      width: 34px;
+      height: 34px;
+    }
+    .ctrl-mode {
+      display: none;
+    }
+    .time {
+      font-size: 10px;
+      min-width: 28px;
+    }
+    .progress-row {
+      gap: 6px;
+    }
+    .lyrics-pill {
+      height: 28px;
+      padding: 0 7px;
+    }
+    .aux {
+      gap: 3px;
+    }
+  }
+  @media (max-width: 560px) {
+    .player-bar {
+      grid-template-columns: minmax(0, 1fr) minmax(136px, 1.3fr) auto;
+      gap: 6px;
+      padding: 0 8px;
+    }
+    .track-artist,
+    .time {
+      display: none;
+    }
+    .queue-panel {
+      width: min(360px, calc(100vw - 20px));
+      right: 6px;
     }
   }
 </style>

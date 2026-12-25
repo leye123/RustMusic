@@ -4,12 +4,13 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [svelte(), tailwindcss()],
-  // 双入口：主窗口 index.html + 托盘悬浮迷你播放器 mini.html
+  // 多入口：主窗口 index.html + 托盘悬浮迷你播放器 mini.html + 桌面悬浮歌词 desktop-lyrics.html
   build: {
     rollupOptions: {
       input: {
         main: 'index.html',
         mini: 'mini.html',
+        desktopLyrics: 'desktop-lyrics.html',
       },
     },
   },

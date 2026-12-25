@@ -261,4 +261,50 @@
       width: 220px;
     }
   }
+  @media (max-width: 820px) {
+    .topbar {
+      padding: 0 16px;
+      gap: 10px;
+    }
+    .title {
+      font-size: 17px;
+    }
+    .search {
+      width: 165px;
+      height: 33px;
+      padding: 0 10px;
+    }
+    .search:focus-within {
+      width: 195px;
+    }
+  }
+  @media (max-width: 640px) {
+    .topbar {
+      padding: 0 10px;
+      gap: 6px;
+    }
+    .title {
+      font-size: 15px;
+    }
+    .actions {
+      gap: 6px;
+    }
+    .search {
+      width: 120px;
+      height: 30px;
+      gap: 5px;
+      padding: 0 8px;
+    }
+    .search:focus-within {
+      width: 155px;
+    }
+    .q-badge {
+      display: none;
+    }
+    .pill-btn {
+      padding: 0 6px;
+      min-width: 28px;
+      height: 28px;
+    }
+  }
 </style>

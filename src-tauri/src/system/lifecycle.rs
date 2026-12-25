@@ -48,18 +48,24 @@ pub enum State {
 
 pub const MAIN: &str = "main";
 pub const MINI: &str = "mini";
+pub const DESKTOP_LYRICS: &str = "desktop-lyrics";
 
-/// 主窗口：隐藏后 1.2s 挂起（给窗口动画和「刚隐藏就恢复」留余量）
+/// 主窗口：隐藏后 1.2s 挂起（仅在用户手动开启 `suspend_on_hide` 时生效）
 const MAIN_GRACE: Duration = Duration::from_millis(1200);
-/// 迷你面板：隐藏后 2.5s 挂起（它短暂隐藏又弹出的情况很常见，别打断下一次悬停）
+/// 主窗口未启用挂起时的 LOW 内存降级宽限期（15s）：
+/// 短时切出再点回任务栏时保留已光栅化瓦片，实现零闪烁瞬显；长时间后台听歌则自动切入 LOW 降内存。
+const MAIN_LOW_GRACE: Duration = Duration::from_secs(15);
+/// 迷你面板：隐藏后 2.5s 降级
 const MINI_GRACE: Duration = Duration::from_millis(2500);
+/// 桌面悬浮歌词：隐藏后 2.5s 切入 LOW 内存目标级别（60s 后由 desktop_lyrics 彻底释放独立 WebView）
+const DESKTOP_LYRICS_GRACE: Duration = Duration::from_millis(2500);
 /// 轮询间隔
 const POLL: Duration = Duration::from_millis(400);
 /// 轮询间隔超过这个值就认为系统睡过一觉或发生了长时间卡顿
 const WAKE_GAP: Duration = Duration::from_secs(30);
-/// 最小化/隐藏超过该时长后，恢复时主动触发 WebView2 可见性翻转（false -> true）
-/// 以重建可能已被 Win11 DWM / Chromium 回收的 DirectComposition 表面。
-const LONG_HIDE_BOUNCE_THRESHOLD: Duration = Duration::from_secs(3);
+/// 仅在 GPU 硬件加速模式下，最小化/隐藏超过 60 秒后恢复时才触发可见性翻转重建 DComp 表面；
+/// 避免普通短时最小化恢复时 150ms 后闪黑/闪白一下（休眠唤醒与显示变更仍通过 force_bounce 强制重建）。
+const LONG_HIDE_BOUNCE_THRESHOLD: Duration = Duration::from_secs(60);
 /// 恢复后二次表面刷新延迟：避开 Win11 最小化还原动画期间的短暂遮挡态。
 const POST_RESTORE_REFRESH_DELAY: Duration = Duration::from_millis(150);
 
@@ -81,9 +87,121 @@ static MAIN_RESTORE: Mutex<MainRestoreTracker> = Mutex::new(MainRestoreTracker {
 /// 恢复刷新代际号：快速反复最小化/还原时，旧的延迟任务自动失效，绝不堆积。
 static RESTORE_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// 当前进程是否启用了「极致低内存模式（禁用 WebView2 GPU 硬件加速）」
+static LOW_MEMORY_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const LOW_MEMORY_FLAG_FILE: &str = "low_memory.flag";
+
+/// 查询本次启动是否实际运行在极致低内存（禁用 GPU）模式下
+pub fn is_low_memory_mode_active() -> bool {
+    LOW_MEMORY_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// 构造传给 WebView2 的精简启动参数（纯函数，便于单测）：
+/// - 始终开启：单渲染进程共享（主窗 + 桌面歌词 + 迷你窗共用 1 套 V8/Blink 省 ~25–40 MB）、
+///   收紧 HTTP/媒体缓存上限、V8 `--optimize-for-size` 并关闭无用浏览器特性；
+/// - 可选极致低内存模式：追加 `--disable-gpu --disable-gpu-compositing` 彻底省掉独立硬件 GPU 进程。
+pub(crate) fn build_webview2_browser_args(existing: Option<&str>, low_memory_gpu_off: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(raw) = existing {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    let has = |flag: &str| {
+        existing
+            .map(|s| s.contains(flag))
+            .unwrap_or(false)
+    };
+    for flag in [
+        "--renderer-process-limit=1",
+        "--disk-cache-size=16777216",
+        "--media-cache-size=1048576",
+        "--js-flags=--optimize-for-size",
+        "--disable-features=BackForwardCache,Translate,MediaRouter",
+    ] {
+        if !has(flag) {
+            parts.push(flag.to_string());
+        }
+    }
+    if low_memory_gpu_off {
+        for flag in ["--disable-gpu", "--disable-gpu-compositing"] {
+            if !has(flag) {
+                parts.push(flag.to_string());
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn low_memory_flag_paths() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Some(wv) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").filter(|v| !v.is_empty()) {
+        out.push(std::path::PathBuf::from(wv).join(LOW_MEMORY_FLAG_FILE));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        out.push(
+            std::path::PathBuf::from(appdata)
+                .join("com.rustmusic.app")
+                .join(LOW_MEMORY_FLAG_FILE),
+        );
+    }
+    out
+}
+
+/// 解析低内存标记文件内容（纯函数，便于单测）：
+/// - 未配置/缺失标记文件时**默认返回 `true`（默认关闭 GPU 硬件加速，低内存优先）**；
+/// - 仅当用户显式开启 GPU 硬件加速写入 `"0"` / `"false"` 时返回 `false`。
+pub(crate) fn parse_low_memory_flag_content(content: Option<&str>) -> bool {
+    match content.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref v) if v == "0" || v == "false" => false,
+        _ => true,
+    }
+}
+
+/// 在创建首个 WebView2 窗口前调用：读取低内存标记并注入 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+pub fn configure_webview2_process_args() {
+    #[cfg(windows)]
+    {
+        let raw_flag = low_memory_flag_paths()
+            .into_iter()
+            .find_map(|p| std::fs::read_to_string(&p).ok());
+        let low_mem = parse_low_memory_flag_content(raw_flag.as_deref());
+        LOW_MEMORY_ACTIVE.store(low_mem, Ordering::Relaxed);
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+        let merged = build_webview2_browser_args(existing.as_deref(), low_mem);
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &merged);
+        eprintln!(
+            "[lifecycle] WebView2 启动参数已配置（默认关闭 GPU 硬件加速 / 极致低内存模式：{}）",
+            if low_mem { "开启" } else { "关闭（已启用 GPU 加速）" }
+        );
+    }
+}
+
+/// 将极致低内存模式标记显式写入 `"1"` / `"0"`（不可靠删除文件区分，因为默认值为开启）
+pub fn persist_low_memory_flag(enabled: bool) {
+    let payload: &[u8] = if enabled { b"1" } else { b"0" };
+    for path in low_memory_flag_paths() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, payload);
+    }
+}
+
 /// 判断恢复时是否需要对 WebView2 控制器做可见性翻转（false -> true）。
-/// 短暂切换不做翻转避免闪动；长时间最小化/隐藏、休眠唤醒或显示变更后必须翻转以重建 GPU 合成表面。
-pub(crate) fn should_bounce_visibility(hidden_for: Duration, force_bounce: bool) -> bool {
+/// - 软件渲染模式（`low_memory_active == true`）：无 DirectComposition GPU 表面可丢失，
+///   永不翻转可见性，彻底消除最小化还原后 150ms 的闪屏；
+/// - GPU 加速模式：仅在长时间最小化（>= 60s）、休眠唤醒或显示变更后才翻转重建 DComp 表面。
+pub(crate) fn should_bounce_visibility(
+    hidden_for: Duration,
+    force_bounce: bool,
+    low_memory_active: bool,
+) -> bool {
+    if low_memory_active {
+        return false;
+    }
     force_bounce || hidden_for >= LONG_HIDE_BOUNCE_THRESHOLD
 }
 
@@ -126,10 +244,14 @@ pub fn main_window_visible() -> bool {
 
 static MAIN_LC: OnceLock<WebviewLifecycle> = OnceLock::new();
 static MINI_LC: OnceLock<WebviewLifecycle> = OnceLock::new();
+static DESKTOP_LYRICS_LC: OnceLock<WebviewLifecycle> = OnceLock::new();
 
 pub fn of(label: &str) -> &'static WebviewLifecycle {
     match label {
         MINI => MINI_LC.get_or_init(|| WebviewLifecycle::new(MINI, false)),
+        DESKTOP_LYRICS => {
+            DESKTOP_LYRICS_LC.get_or_init(|| WebviewLifecycle::new(DESKTOP_LYRICS, false))
+        }
         _ => MAIN_LC.get_or_init(|| WebviewLifecycle::new(MAIN, true)),
     }
 }
@@ -272,6 +394,15 @@ impl WebviewLifecycle {
 
     /// 尽力而为地挂起。失败降级到 LOW，不重试、不 panic。
     pub fn suspend(&'static self, app: &AppHandle) {
+        // 共享单渲染进程（--renderer-process-limit=1）时，若桌面悬浮歌词或灵动岛迷你播放器正处于显示状态，
+        // 挂起主窗口会连带冻结同进程里的悬浮窗口；改为切入安全的 LOW 内存目标级别。
+        if self.label == MAIN
+            && (crate::system::desktop_lyrics::is_visible()
+                || crate::system::mini::is_island_mode(app))
+        {
+            self.enter_low(app);
+            return;
+        }
         // 关键约束：**每次隐藏只尝试一次挂起**。
         // 观察线程每 400ms 跑一轮，如果失败后立刻重试，就会并发发起多次 TrySuspend，
         // 完成回调的成功/失败结果互相覆盖，状态在 Suspended 与 LowMemory 之间弹跳，
@@ -376,18 +507,26 @@ fn do_show_main(app: &AppHandle) {
         }
         let _ = window.set_focus();
         on_main_restored_native();
+        crate::system::mini::on_main_shown(app);
     }
 }
 
 /// 由 Win32 子类（`WM_SIZE(SIZE_MINIMIZED)` / `WM_SHOWWINDOW(FALSE)`）或观察线程调用：
-/// 记录主窗口进入最小化/隐藏的起始时间，并取消尚未执行的延迟恢复任务。
+/// 记录主窗口进入最小化/隐藏的起始时间，取消尚未执行的延迟恢复任务，并通知前端立即停帧。
 pub fn on_main_hidden_native() {
-    MAIN_VISIBLE.store(false, Ordering::Relaxed);
+    let was_visible = MAIN_VISIBLE.swap(false, Ordering::Relaxed);
     RESTORE_GEN.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut guard) = MAIN_RESTORE.lock() {
         guard.hidden_since.get_or_insert_with(Instant::now);
     }
     of(MAIN).on_hidden();
+    if was_visible {
+        if let Some(app) = APP_HANDLE.get() {
+            // Windows 无边框 WebView2 最小化时不会自动把 document.hidden 置为 true，
+            // 显式广播 window-visibility=false 让歌词 rAF、频谱与 CSS 旋转动画立刻停工。
+            let _ = app.emit_to(MAIN, "window-visibility", false);
+        }
+    }
 }
 
 /// 由 Win32 子类（`WM_SIZE(SIZE_RESTORED/MAXIMIZED)` / `WM_SHOWWINDOW(TRUE)`）或 `do_show_main` 调用：
@@ -407,8 +546,11 @@ pub fn on_main_restored_native() {
     let Some(app) = APP_HANDLE.get().cloned() else {
         return;
     };
+    if was_marked_invisible {
+        let _ = app.emit_to(MAIN, "window-visibility", true);
+    }
     let hidden_for = was_hidden_since.map(|t| t.elapsed()).unwrap_or_default();
-    let need_bounce = should_bounce_visibility(hidden_for, force_bounce);
+    let need_bounce = should_bounce_visibility(hidden_for, force_bounce, is_low_memory_mode_active());
     schedule_main_restore_refresh(app, need_bounce);
 }
 
@@ -462,10 +604,20 @@ fn schedule_main_restore_refresh(app: AppHandle, need_bounce: bool) {
         return;
     }
 
-    // 立即校正第一帧（不翻转可见性，避免还原瞬间闪黑）
+    // 常规恢复（软件渲染模式或 GPU 模式短时最小化 < 60s）：
+    // 无需 150ms 后二次可见性翻转，仅在尺寸失配时静默校正边界并立刻同步状态，彻底零闪烁。
+    if !need_bounce {
+        lc.ensure_awake(&app);
+        refresh_surface(&app, MAIN, false);
+        lc.sync_player_state(&app);
+        let _ = app.emit_to(MAIN, "window-restored", ());
+        return;
+    }
+
+    // GPU 模式长时间最小化（>= 60s）或休眠/显示变更恢复：
+    // 先静默校正尺寸，150ms 还原动画结束后再做一次 DComp 表面重建，防止 Win11 黑框占位。
     refresh_surface(&app, MAIN, false);
 
-    // 延迟 150ms 二次刷新：避开 Win11 最小化恢复动画期的遮挡竞态
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(POST_RESTORE_REFRESH_DELAY).await;
         if RESTORE_GEN.load(Ordering::Acquire) != gen {
@@ -478,7 +630,7 @@ fn schedule_main_restore_refresh(app: AppHandle, need_bounce: bool) {
             return;
         }
         lc.ensure_awake(&app);
-        refresh_surface(&app, MAIN, need_bounce);
+        refresh_surface(&app, MAIN, true);
         lc.sync_player_state(&app);
         let _ = app.emit_to(MAIN, "window-restored", ());
     });
@@ -516,6 +668,7 @@ pub fn spawn_watcher(app: AppHandle) {
         .spawn(move || {
             let mut main_hidden_at: Option<Instant> = None;
             let mut mini_hidden_at: Option<Instant> = None;
+            let mut lyrics_hidden_at: Option<Instant> = None;
             // 用墙钟判断睡眠：QPC/Instant 在系统挂起期间通常不前进，
             // 只有 SystemTime 才会跨睡眠跳变。
             let mut last_wall = std::time::SystemTime::now();
@@ -531,7 +684,7 @@ pub fn spawn_watcher(app: AppHandle) {
                             "[lifecycle] 检测到 {:.0}s 的调度空档（系统睡眠/卡顿），执行恢复检查",
                             gap.as_secs_f64()
                         );
-                        for label in [MAIN, MINI] {
+                        for label in [MAIN, MINI, DESKTOP_LYRICS] {
                             let lc = of(label);
                             if !lc.suspended.load(Ordering::Relaxed) {
                                 lc.restore_visible_if_needed(&app);
@@ -548,6 +701,7 @@ pub fn spawn_watcher(app: AppHandle) {
                 for (label, grace, hidden_at) in [
                     (MAIN, MAIN_GRACE, &mut main_hidden_at),
                     (MINI, MINI_GRACE, &mut mini_hidden_at),
+                    (DESKTOP_LYRICS, DESKTOP_LYRICS_GRACE, &mut lyrics_hidden_at),
                 ] {
                     let Some(win) = app.get_webview_window(label) else {
                         *hidden_at = None;
@@ -584,15 +738,18 @@ pub fn spawn_watcher(app: AppHandle) {
                             lc.on_hidden();
                         }
                         Some(since) => {
-                            if since.elapsed() >= grace
+                            let effective_grace = if label == MAIN && !lc.can_suspend() {
+                                MAIN_LOW_GRACE
+                            } else {
+                                grace
+                            };
+                            if since.elapsed() >= effective_grace
                                 && matches!(lc.state(), State::Inactive)
                             {
                                 if lc.can_suspend() {
                                     lc.suspend(&app);
-                                } else if label == MINI && lc.state() == State::Inactive {
-                                    // 只有迷你面板在关闭挂起时仍降内存级别：
-                                    // 它是常驻辅助窗口，LOW 已验证有效。
-                                    // 主窗口在未开启挂起时保持正常内存级别，避免触发不可控的挂起错误。
+                                } else if lc.state() == State::Inactive {
+                                    // 隐藏/最小化满宽限期且未启用挂起时，切入安全的 LOW 内存目标级别
                                     lc.enter_low(&app);
                                 }
                             }
@@ -654,55 +811,80 @@ pub fn refresh_surface(app: &AppHandle, label: &str, bounce_visibility: bool) {
                 let controller = wv.controller();
                 let was_foreground = GetForegroundWindow() == parent_sys;
 
-                // 1. 同步 wry 容器子 HWND 尺寸至真实客户区
+                // 1. 仅在 wry 容器子 HWND 尺寸确实与父客户区不一致时才调整，避免无谓重绘闪烁
                 let mut child_hwnd = HWND::default();
                 if controller.ParentWindow(&mut child_hwnd).is_ok() && !child_hwnd.0.is_null() {
-                    let _ = SetWindowPos(
+                    let mut child_rect = std::mem::zeroed::<windows_sys::Win32::Foundation::RECT>();
+                    let needs_resize = GetClientRect(
                         child_hwnd.0 as windows_sys::Win32::Foundation::HWND,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        width,
-                        height,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
+                        &mut child_rect,
+                    ) == 0
+                        || (child_rect.right - child_rect.left) != width
+                        || (child_rect.bottom - child_rect.top) != height;
+                    if needs_resize || bounce_visibility {
+                        let _ = SetWindowPos(
+                            child_hwnd.0 as windows_sys::Win32::Foundation::HWND,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            width,
+                            height,
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
                 }
 
-                // 2. 长时间最小化 / 休眠唤醒后通过可见性翻转强制重建 DComp 表面
-                if bounce_visibility {
-                    let _ = controller.SetIsVisible(false);
-                }
-                let _ = controller.SetIsVisible(true);
-
-                // 3. 对内部控制器边界做 1px 轻推再复原，绕过 WebView2 同尺寸 no-op 优化
+                // 2. 边界检查：常规恢复仅在边界确实失配时校正，不触发 1px 抖动与闪屏；
+                //    仅在 bounce_visibility=true（GPU 长时最小化/休眠重建 DComp 表面）时才做翻转与轻推。
                 let exact = RECT {
                     left: 0,
                     top: 0,
                     right: width,
                     bottom: height,
                 };
-                if width > 1 && height > 1 {
-                    let nudged = RECT {
-                        left: 0,
-                        top: 0,
-                        right: width - 1,
-                        bottom: height,
-                    };
-                    let _ = controller.SetBounds(nudged);
-                }
-                let _ = controller.SetBounds(exact);
-                let _ = controller.NotifyParentWindowPositionChanged();
+                let mut cur_bounds = RECT::default();
+                let bounds_mismatch = if controller.Bounds(&mut cur_bounds).is_ok() {
+                    cur_bounds.left != exact.left
+                        || cur_bounds.top != exact.top
+                        || cur_bounds.right != exact.right
+                        || cur_bounds.bottom != exact.bottom
+                } else {
+                    true
+                };
 
-                if bounce_visibility && was_foreground {
-                    let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                if bounce_visibility {
+                    let _ = controller.SetIsVisible(false);
+                    let _ = controller.SetIsVisible(true);
+                    if width > 1 && height > 1 {
+                        let nudged = RECT {
+                            left: 0,
+                            top: 0,
+                            right: width - 1,
+                            bottom: height,
+                        };
+                        let _ = controller.SetBounds(nudged);
+                    }
+                    let _ = controller.SetBounds(exact);
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                    if was_foreground {
+                        let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                    let _ = RedrawWindow(
+                        parent_sys,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
+                } else {
+                    let mut vis = windows::core::BOOL(1);
+                    if controller.IsVisible(&mut vis).is_ok() && !vis.as_bool() {
+                        let _ = controller.SetIsVisible(true);
+                    }
+                    if bounds_mismatch {
+                        let _ = controller.SetBounds(exact);
+                        let _ = controller.NotifyParentWindowPositionChanged();
+                    }
                 }
-
-                let _ = RedrawWindow(
-                    parent_sys,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-                );
             }
         });
     }
@@ -924,21 +1106,53 @@ fn do_resume(app: &AppHandle, lc: &'static WebviewLifecycle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_bounce_visibility, LONG_HIDE_BOUNCE_THRESHOLD};
+    use super::{
+        build_webview2_browser_args, parse_low_memory_flag_content, should_bounce_visibility,
+        LONG_HIDE_BOUNCE_THRESHOLD,
+    };
     use std::time::Duration;
 
     #[test]
-    fn bounce_visibility_triggers_on_long_hide_or_system_wake() {
-        // 短暂最小化且未休眠：不翻转可见性，避免还原闪动
-        assert!(!should_bounce_visibility(Duration::from_millis(500), false));
+    fn bounce_visibility_triggers_only_in_gpu_mode_on_long_hide_or_wake() {
+        // 软件渲染模式（默认关闭 GPU）：无 DComp 表面丢失风险，永不翻转避免闪屏
+        assert!(!should_bounce_visibility(Duration::from_secs(600), false, true));
+        assert!(!should_bounce_visibility(Duration::ZERO, true, true));
+
+        // GPU 加速模式：短时最小化（< 60s）不翻转避免闪动
+        assert!(!should_bounce_visibility(Duration::from_secs(10), false, false));
         assert!(!should_bounce_visibility(
             LONG_HIDE_BOUNCE_THRESHOLD - Duration::from_millis(1),
+            false,
             false
         ));
-        // 长时间最小化/隐藏：强制翻转重建 DirectComposition 表面
-        assert!(should_bounce_visibility(LONG_HIDE_BOUNCE_THRESHOLD, false));
-        assert!(should_bounce_visibility(Duration::from_secs(600), false));
-        // 系统休眠唤醒 / 显示器变化：即使时间很短也要强制重建表面
-        assert!(should_bounce_visibility(Duration::ZERO, true));
+        // GPU 加速模式 + 长时间最小化/隐藏（>= 60s）：翻转重建 DirectComposition 表面
+        assert!(should_bounce_visibility(LONG_HIDE_BOUNCE_THRESHOLD, false, false));
+        assert!(should_bounce_visibility(Duration::from_secs(600), false, false));
+        // GPU 加速模式 + 系统休眠唤醒 / 显示器变化：强制重建表面
+        assert!(should_bounce_visibility(Duration::ZERO, true, false));
+    }
+
+    #[test]
+    fn low_memory_flag_defaults_to_gpu_disabled_unless_explicitly_off() {
+        assert!(parse_low_memory_flag_content(None));
+        assert!(parse_low_memory_flag_content(Some("")));
+        assert!(parse_low_memory_flag_content(Some("1")));
+        assert!(parse_low_memory_flag_content(Some("true")));
+        assert!(!parse_low_memory_flag_content(Some("0")));
+        assert!(!parse_low_memory_flag_content(Some("false\n")));
+    }
+
+    #[test]
+    fn build_webview2_args_includes_slim_and_optional_gpu_disable() {
+        let normal = build_webview2_browser_args(None, false);
+        assert!(normal.contains("--renderer-process-limit=1"));
+        assert!(normal.contains("--js-flags=--optimize-for-size"));
+        assert!(!normal.contains("--disable-gpu"));
+
+        let low = build_webview2_browser_args(Some("--custom-flag"), true);
+        assert!(low.starts_with("--custom-flag"));
+        assert!(low.contains("--renderer-process-limit=1"));
+        assert!(low.contains("--disable-gpu"));
+        assert!(low.contains("--disable-gpu-compositing"));
     }
 }

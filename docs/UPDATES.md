@@ -3,7 +3,7 @@
 本文档记录 RustMusic 从初版到当前版本的功能演进、关键实现决策与已知限制。
 接口细节、UI 规范、依赖清单等零散文档已合并到此，项目只维护这一份更新记录。
 
-- 当前版本：**0.7.6**
+- 当前版本：**0.8.0**
 - 技术栈：Rust（Tauri 2）+ Svelte 5（runes）+ TypeScript + Vite 8 + Tailwind CSS v4 + CPAL/Symphonia
 - 支持平台：Windows 10 / 11（x64）
 
@@ -33,10 +33,51 @@
 | 0.7.4 | 播放稳定性与 Win11 恢复修复 | 音频引擎代际抢占取消与命令合并、CPAL 输出流异常自愈、失效缓存与失败缓存自清理、网易云错误码细化、Win11 长时间最小化恢复黑框修复（`WM_NCCALCSIZE` + `SetWindowSubclass` + WebView2 表面重建） |
 | 0.7.5 | 跨平台云端随机播放 | 跨多云平台（酷狗/网易云）自定义数量随机抽歌、均衡/比例配比、跳过 VIP 与同名去重、实时预览换一批、一键播队列/存歌单播放、本地歌单云曲目歌词封面补齐、数据库诊断增强 |
 | 0.7.6 | 一键导出歌词与 MP3 | 沉浸页/底栏/全局右键菜单/歌单行一键导出 MP3、`.lrc` 歌词或打包导出、纯文本歌词一键复制、真实容器魔数校验、偏移量同步导出与资源管理器高亮定位 |
+| 0.8.0 | 歌词生态、桌面悬浮歌词、灵动岛迷你播放器与深度内存优化 | 统一多格式逐字歌词（LRC/ELRC/TTML/YRC/KRC）与平台优先缓存、5 种双语与 3 种逐字动效、独立透明置顶桌面悬浮歌词、顶部灵动岛迷你播放器（默认关闭零常驻内存）、8 方向自由缩放与响应式布局、云平台 3 天静默续期与 Cookie 轮换、默认低内存模式（关 GPU）与零闪屏恢复 |
 
 ---
 
-## 近期版本记录（0.6.9 – 0.7.6）
+## 近期版本记录（0.6.9 – 0.8.0）
+
+### 0.8.0：逐字双语歌词与标签生态、独立桌面悬浮歌词与 WebView2 深度内存优化
+
+1. **统一歌词数据模型与可插拔多格式解析器（`src-tauri/src/lyrics/`）**
+   - 建立统一文档模型 `model.rs`（`Lyrics`、`LyricLine`、`LyricWord`、`LyricMetadata`、`LyricFormat`、`LyricSource`、`LyricSyncSnapshot`、`AudioTagSummary`），保留全部标准与未识别元数据标签，且保持原有前端 IPC 字段向后兼容。
+   - 新增插件化 `LyricParser` trait 与 `ParserRegistry`（`parser.rs`），支持内容嗅探与显式 `UnsupportedFormat` / `UnsupportedVariant` 错误报告：
+     - `lrc.rs`：标准 LRC + Enhanced LRC（`<mm:ss.xx>` / 内联 `[mm:ss.xx]` 逐字）+ 同时间戳双语配对 + 异常时间容错；
+     - `ttml.rs`：纯 Rust 零依赖 XML 分词/DOM 解析器，覆盖 W3C TTML 1/2 及 Apple/AMLL 扩展（`ttm:role="x-translation"`、`x-roman`、`x-bg`、`ttm:agent`、`amll:meta`）；
+     - `yrc.rs`：网易云逐字 YRC 解析与 `YrcVariantAdapter` 变体扩展口，未知变体明确拒绝而不误解析；
+     - `krc.rs`：酷狗 `krc1` 二进制魔数校验、XOR 解密 + `flate2` zlib 解压、相对字时还原与 `[language:<base64 JSON>]` 内嵌中文译文（`type == 1`）/ 罗马音（`type == 0`）提取。
+   - 新增 `bilingual.rs`（±450ms 单调自适应时间轴对齐 + 手动编辑最高优先级覆写 + 可选在线翻译 trait）、`sync.rs`（O(log n) 逐行/逐字定位与受限倍速插值）与 `tags.rs`（`lofty 0.25` 严格只读内嵌歌词与元数据查看）。
+2. **平台优先拉取 + 本地持久化缓存与 SQLite Schema v10**
+   - `lyrics/manager.rs` + `lyrics/finder.rs` 实现平台优先 → 缓存落盘策略：酷狗曲目优先请求最优候选 KRC（`providers/kugou/playback.rs` 时长统一秒→毫秒并按评分择优）落盘 `<hash>.krc.txt`（失败降级 LRC）；网易云曲目升级 `/api/song/lyric/v1` 组合包（`yrc` / `ytlrc` / `yromalrc` / `lrc` / `tlyric` / `romalrc`）落盘 `ne_<id>.bundle.json` v2；本地歌曲若缺少逐字或译文亦自动向酷狗/网易云拉取并缓存至 `remote_lyrics/local_<hash>.*`（失败记 24 小时负缓存防重复请求）。
+   - 数据库迁移升级至 **Schema v10**（新增 `lyric_bindings`、`lyric_translations` 表及索引与 `lyric_binding_repo.rs`），支持稳定 `song_key`（`remote:<pid>:<rid>` / `local:<norm_path>`）绑定导入歌词、伴随译文及逐行手动编辑译文。
+   - `commands/lyrics.rs` 新增 17 个歌词与悬浮窗命令（文档加载、同步、导入、绑定、搜索、译文保存、标签查看、平台重拉、展示配置与悬浮窗控制）。
+3. **独立透明桌面悬浮歌词窗口与真机问题全修复**
+   - 新增 `src-tauri/src/system/desktop_lyrics.rs` 与第三 Vite 入口 `desktop-lyrics.html` / `src/desktop-lyrics.ts` / `src/components/DesktopLyrics.svelte`，以及共享逐字渲染组件 `WordLyricLine.svelte`、4 页签管理弹窗 `LyricManageModal.svelte`、设置卡片 `LyricsSettingsCard.svelte`、前端高精度同步模块 `src/services/lyricSync.ts` 与响应式状态 `src/stores/lyrics.svelte.ts`。
+   - **三轮 Windows 真机实测修复**：
+     - 首次打开悬浮窗假死：将创建/显示命令改为 `async` 并在后台线程构建 WebView2，彻底消除主 UI 线程 STA 死锁；
+     - 透明底与拖动/缩放：`src/app.css` 豁免 `.desktop-lyrics-window`、`background_color(0,0,0,0)`、默认 0% 纯透背景；改用 `WS_EX_TOOLWINDOW`（移除阻断拖动的 `WS_EX_NOACTIVATE`），支持整面 `startDragging()` 与右下角 `startResizeDragging('SouthEast')` 及 HiDPI 逻辑尺寸记忆；
+     - 切换样式位置漂移：后端 `update_config` 始终以窗口实况 `outer_position()` 为准，仅在显式 `apply_size == true`（横竖屏或改尺寸滑块）时调整窗口大小；
+     - 逐字对比度与描边发脏：初版使用 `filter: drop-shadow` 解决 `background-clip: text` 描边穿透，随后在内存专项优化中进一步升级为静态 `.wl-underlay` 底层描边 + 仅当前单字渐变高亮（零离屏 GPU 滤镜 pass），同时修复浅色主题底色并重做 5 套高对比度桌面预设（默认「冰蓝纯透」）；
+     - 竖排工具栏裁切：竖排模式下工具栏自动切换为窗口左侧 32px 窄竖条（正向图标 + 独立拖拽把手），彻底消除旋转后按钮截断与遮挡歌词。
+   - 接入托盘右键菜单项与全局快捷键 `Ctrl+Alt+L`（显隐）及 `Ctrl+Alt+Shift+L`（锁定/鼠标穿透切换）。
+   - **云平台凭据静默续期与 Cookie 轮换回写**：
+     - 酷狗（`providers/kugou/community_auth.rs`）持久化 `token_refreshed_at`，`refresh_token` 保留原昵称/VIP 字段，新增 3 天周期的 `auto_refresh_if_due()`；
+     - 网易云（`providers/netease/auth.rs`）在 `eapi_post` 业务 `code=200` 时安全吸收服务端轮换下发的新 `MUSIC_U` / `__csrf` 并 DPAPI 落盘（严格拒绝 `Max-Age=0`、`Expires=1970`、`deleted` 等清空头），新增 `/api/login/token/refresh` 与 3 天周期 `auto_refresh_if_due()`；
+     - `lib.rs` 启动延迟 8 秒后在后台每 12 小时巡检并按需静默续期，失败绝不清空本地会话。
+   - **WebView2 高刷屏渲染与内存专项优化（基于 2K 100Hz / 1080p 144Hz 真机采样）**：
+     - `WordLyricLine.svelte`：用整句静态 `.wl-underlay` 描边/阴影底层 + 非卡拉 OK 原生 `text-shadow` 彻底替代 6 层 `filter: drop-shadow` 离屏 GPU 滤镜；仅对当前正在唱的 1 个字（`.singing`）启用 `background-clip: text` 梯度，并将 `--wp` 按 `1%` 步进量化；
+     - `LyricsPanel.svelte` / `DesktopLyrics.svelte` / `visual.svelte.ts`：逐字 `rAF` 统一封顶 30fps（33ms）并接入 `document.hidden` 立即停帧；主窗歌词仅向当前高亮行传 `effectiveTimeMs`（非当前行恒为 `0`，消除每秒上万次无效 prop 传播）；高清频谱封顶 60fps（16ms）；
+     - `system/lifecycle.rs` + `system/desktop_lyrics.rs`：桌面悬浮歌词纳入 `LOW` 内存生命周期，隐藏后立刻降级并在持续隐藏 60 秒后自动销毁独立 WebView 彻底回收渲染进程与透明 GPU 交换链；主窗基于 Win32 `IsIconic` 广播 `window-visibility` 暂停后台 CSS 动画与 `rAF`；启动前自动注入 WebView2 单渲染进程共享（`--renderer-process-limit=1`）与内核缓存瘦身参数，并在设置页新增可选「极致低内存模式（禁用 GPU 硬件加速，支持一键重启生效）」；
+     - 前台显存与堆瘦身：网易云封面自动按显示尺寸追加 `?param=180y180`/`320y320`/`400y400` 裁切（杜绝 1500–3000px 原图显存黑洞）；`LyricsPanel` 仅当前高亮行实例化 `<WordLyricLine>`、非当前行用纯静态 HTML；沉浸页自动卸载背后被遮挡的 `CustomBackdrop` 并释放 `SideQueue` 内存副本。
+   - **8 方向自由缩放、响应式布局与零闪屏恢复**：
+     - 窗口最小尺寸降至 `460×500`，新增 8 方向边缘/四角缩放热区（`WindowResizeHandles.svelte`），并通过 `WS_CLIPCHILDREN` + 主题同色 `WM_ERASEBKGND` + `SetDefaultBackgroundColor` 彻底消除缩放黑白框；侧边栏（`<=860px`）、队列面板（`<=960px`）、底栏控件与歌曲列表自动响应折叠。
+     - 默认关闭 WebView2 GPU 硬件加速（低内存模式，设置页可一键切回 GPU 并重启生效），软件渲染模式下禁用无意义的可见性翻转，彻底消除最小化还原后的闪屏。
+   - **灵动岛迷你播放器（默认不启用）**：
+     - 标题栏新增「迷你播放器」按钮及托盘菜单项，点击后隐藏主窗口，仅在屏幕顶部居中保留透明灵动岛胶囊（`296×58`），支持旋转封面、胶囊内直接播放/暂停（悬停不误触展开）、整面拖动与锚点记忆、点击展开按钮对称展开为完整迷你播放器卡片（`396×224`），移开鼠标 650ms 自动收起回胶囊，双击或点击返回按钮随时恢复主界面。
+     - 默认不启用迷你播放器且关闭托盘悬停弹出（`mini_hover_enabled = false`，可在设置页手动开启），隐藏 60 秒后自动销毁迷你 WebView 彻底释放内存。
+   - 验证：`pnpm run check` 0 error / 0 warning；`pnpm build`（3 入口）通过；`cargo test --lib --offline` **331 passed, 0 failed, 3 ignored**（0 编译警告）。
 
 ### 0.7.6：一键导出歌词（LRC / 纯文本）与 MP3
 
@@ -1228,21 +1269,23 @@ songs(source_type='remote', provider_id, remote_id, local_path=NULL)
 
 ## 4. 目录与模块速查
 
+> 更详尽的代码规模基线、包体体积、热点文件清单与工程红线另见仓库根目录 [`reviewer.md`](../reviewer.md)。
+
 ```
 src-tauri/src/
-├── audio/            解码、队列、环形缓冲、重采样、EQ、ReplayGain、FFT 频谱、引擎
+├── audio/            解码、队列、环形缓冲、重采样、EQ、ReplayGain、FFT 频谱、代际取消与引擎
 ├── cache/            封面缓存
-├── commands/         Tauri 命令（player/media/system/auth/storage/visual…）
-├── database/         SQLite 连接、迁移、仓储
+├── commands/         Tauri 命令（player/media/lyrics/system/auth/library/manage/sync/storage/visual/updater/provider，共 170 端点）
+├── database/         SQLite 连接、Schema v10 迁移（20 张表）、9 个仓储（含 lyric_binding_repo / lyric_offset_repo）
 ├── domain/           领域模型（Song / RemoteTrack 等）
 ├── library/          扫描、监听与媒体元数据解析
-├── lyrics/           LRC 解析与本地歌词查找
+├── lyrics/           统一模型、插件化解析注册表、LRC/ELRC/TTML/YRC/KRC 解析、双语对齐、同步引擎、Lofty 只读标签、平台优先缓存编排
 ├── providers/
-│   ├── kugou/        酷狗原生协议、扫码登录、云端拉取、播放缓存
-│   └── netease/      网易云原生 eapi 协议、扫码登录、云端拉取、播放缓存
+│   ├── kugou/        酷狗原生协议、扫码登录、云端拉取、KRC 逐字歌词与音频缓存
+│   └── netease/      网易云原生 eapi 协议、扫码登录、云端拉取、/api/song/lyric/v1 YRC 组合包与音频缓存
 ├── services/         播放控制器、队列健康与持久化、同步服务、跨平台云随机（cloud_shuffle）
 ├── storage/          数据目录解析与迁移
-├── system/           托盘、任务栏、SMTC、状态同步、快捷键、迷你窗口、窗口圆角/子类化、生命周期、在线更新
+├── system/           托盘、任务栏、SMTC、状态同步、快捷键、迷你窗口、桌面悬浮歌词窗口（desktop_lyrics）、窗口圆角/子类化、生命周期、在线更新
 └── visual/           专辑色板提取与自定义背景预模糊
 ```
 
@@ -1250,11 +1293,17 @@ src-tauri/src/
 
 ```
 src/
-├── components/       PlayerBar / LyricsPanel / MiniPlayer / SideQueue / CloudShuffleModal / UpdateModal / layout / music
+├── components/
+│   ├── lyrics/       WordLyricLine（逐字双语渲染）/ LyricManageModal（导入/搜索/译文编辑/只读标签）
+│   ├── settings/     CustomBackgroundCard / LyricsSettingsCard
+│   ├── layout/       主窗口框架、侧栏、自绘标题栏
+│   ├── music/        SongList / 封面组件 / 歌单弹窗
+│   ├── visualizer/   实时 FFT 频谱画布
+│   └── ...           PlayerBar / LyricsPanel / DesktopLyrics / MiniPlayer / SideQueue / CloudShuffleModal / UpdateModal
 ├── pages/            Home / LocalMusic / RecentPage / Favorites / Playlists / KugouPage / NeteasePage / SettingsPage / SearchPage
-├── services/         player / media / export / provider / manage / system / updater
-├── stores/           player / theme / visual / background / updater / notice（Svelte 5 runes）
-└── types/            领域类型
+├── services/         player / media / lyrics / lyricSync / export / provider / manage / system / updater / background / auth / library / storage / visual
+├── stores/           player / lyrics / theme / visual / background / updater / notice（Svelte 5 runes）
+└── types/            领域类型（含统一歌词文档、同步快照与悬浮窗配置）
 ```
 
 ---

@@ -1293,13 +1293,23 @@ select:focus-visible,
   background: var(--divider);
 }
 
+/* ---------- 最小化/隐藏后台省电：暂停全站 CSS 无限循环动画 ---------- */
+html.win-hidden *,
+html.win-hidden *::before,
+html.win-hidden *::after {
+  animation-play-state: paused !important;
+}
+
 /* ---------- 迷你播放器窗口 ---------- */
 html.mini-window,
-body.mini-window {
+body.mini-window,
+html.desktop-lyrics-window,
+body.desktop-lyrics-window {
   background: transparent !important;
   overflow: hidden;
 }
-body.mini-window #app {
+body.mini-window #app,
+body.desktop-lyrics-window #app {
   display: block;
   background: transparent !important;
 }
@@ -1320,5 +1330,45 @@ body.mini-window #app {
 @media (max-width: 1040px) {
   :root {
     --sidebar-w: 198px;
+  }
+}
+.sub-artist-inline,
+.song-sub.only-narrow {
+  display: none;
+}
+.sub-artist-inline + .sub-provider::before {
+  content: ' · ';
+  opacity: 0.65;
+}
+@media (max-width: 820px) {
+  .col-artist {
+    display: none;
+  }
+  .sub-artist-inline {
+    display: inline;
+  }
+  .song-sub.only-narrow {
+    display: block;
+  }
+  .songs-head,
+  .song-row {
+    grid-template-columns: var(--cols-narrow, 28px minmax(120px, 1fr) 52px 72px);
+  }
+}
+@media (max-width: 600px) {
+  :root {
+    --shell-gap: 5px;
+    --player-h: 72px;
+    --topbar-h: 50px;
+  }
+  .col-duration {
+    display: none;
+  }
+  .songs-head,
+  .song-row {
+    grid-template-columns: var(--cols-xs, 24px minmax(110px, 1fr) 64px);
+    gap: 6px;
+    padding-left: 8px;
+    padding-right: 8px;
   }
 }

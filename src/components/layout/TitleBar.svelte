@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { Minus, Square, Copy, X, AudioLines } from '@lucide/svelte';
+  import { Minus, Square, Copy, X, AudioLines, Minimize2 } from '@lucide/svelte';
   import { playerStore } from '../../stores/player.svelte';
+  import { playerApi } from '../../services/player';
 
   const win = getCurrentWindow();
   let maximized = $state(false);
@@ -13,6 +14,7 @@
   onMount(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    let resizeRaf = 0;
     const onDblClick = (e: MouseEvent) => {
       if ((e.target as HTMLElement).closest('button')) return;
       void win.toggleMaximize();
@@ -26,9 +28,16 @@
         })
         .catch(() => {});
     };
+    const scheduleSync = () => {
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        sync();
+      });
+    };
     sync();
     void win
-      .onResized(sync)
+      .onResized(scheduleSync)
       .then((un) => {
         if (disposed) un();
         else unlisten = un;
@@ -36,6 +45,7 @@
       .catch(() => {});
     return () => {
       disposed = true;
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
       unlisten?.();
       barEl?.removeEventListener('dblclick', onDblClick);
     };
@@ -45,6 +55,9 @@
 
   function minimize() {
     void win.minimize().catch(warn);
+  }
+  function enterMiniPlayer() {
+    void playerApi.enterMiniIsland().catch(warn);
   }
   function toggleMax() {
     void win.toggleMaximize().catch(warn);
@@ -71,6 +84,17 @@
   <div class="spacer" data-tauri-drag-region></div>
 
   <div class="controls">
+    <button
+      type="button"
+      class="mini-entry"
+      onclick={enterMiniPlayer}
+      title="隐藏主界面，仅保留顶部灵动岛迷你播放器"
+      aria-label="迷你播放器"
+    >
+      <Minimize2 size={12.5} strokeWidth={2} />
+      <span class="mini-label">迷你播放器</span>
+    </button>
+    <span class="ctrl-sep" aria-hidden="true"></span>
     <button class="wc" onclick={minimize} title="最小化" aria-label="最小化">
       <Minus size={14} strokeWidth={1.9} />
     </button>
@@ -160,6 +184,38 @@
     align-items: center;
     gap: 3px;
   }
+  .mini-entry {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-full);
+    background: var(--panel);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+  }
+  .mini-entry:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+  .mini-entry:active {
+    transform: scale(0.96);
+  }
+  .ctrl-sep {
+    width: 1px;
+    height: 14px;
+    margin: 0 4px;
+    background: var(--border-soft);
+    flex-shrink: 0;
+  }
   .wc {
     width: 34px;
     height: 26px;
@@ -182,6 +238,16 @@
   }
   @media (max-width: 720px) {
     .now-pill {
+      display: none;
+    }
+  }
+  @media (max-width: 600px) {
+    .mini-entry {
+      width: 28px;
+      padding: 0;
+      justify-content: center;
+    }
+    .mini-label {
       display: none;
     }
   }

@@ -171,16 +171,42 @@
     start();
   }
 
+  let rafTimer: ReturnType<typeof setTimeout> | null = null;
+  let winVisible =
+    typeof document !== 'undefined'
+      ? !document.documentElement.classList.contains('win-hidden')
+      : true;
+
+  function isActiveVisible() {
+    return visible && winVisible;
+  }
+
   function start() {
-    if (running) return;
+    if (running || !enabled || !isActiveVisible()) return;
     running = true;
     raf = requestAnimationFrame(tick);
   }
 
   function stop() {
     running = false;
+    if (rafTimer) {
+      clearTimeout(rafTimer);
+      rafTimer = null;
+    }
     if (raf) cancelAnimationFrame(raf);
     raf = 0;
+  }
+
+  function scheduleNext(delayMs: number) {
+    if (delayMs > 4) {
+      rafTimer = setTimeout(() => {
+        rafTimer = null;
+        if (!running) return;
+        raf = requestAnimationFrame(tick);
+      }, delayMs);
+    } else {
+      raf = requestAnimationFrame(tick);
+    }
   }
 
   function flat() {
@@ -196,10 +222,12 @@
 
   function tick(ts: number) {
     raf = 0;
-    if (!enabled || !visible || !canvas) {
+    if (!enabled || !isActiveVisible() || !canvas) {
       running = false;
       return;
     }
+
+    const minGap = QUALITY_FRAME_MS[visualStore.quality];
 
     if (lastFrameAt === 0 || ts - lastFrameAt > IDLE_MS) {
       for (let i = 0; i < BANDS; i++) displayed[i] *= 0.82;
@@ -209,14 +237,12 @@
         running = false;
         return;
       }
-      raf = requestAnimationFrame(tick);
+      scheduleNext(minGap || 16);
       return;
     }
 
-    // 按视觉档位限帧：高清不限、均衡 30fps、省电 20fps
-    const minGap = QUALITY_FRAME_MS[visualStore.quality];
     if (minGap > 0 && lastDrawAt > 0 && ts - lastDrawAt < minGap) {
-      raf = requestAnimationFrame(tick);
+      scheduleNext(Math.max(0, minGap - (ts - lastDrawAt)));
       return;
     }
     lastDrawAt = ts;
@@ -226,7 +252,7 @@
       displayed[i] += (target - displayed[i]) * 0.35;
     }
     draw();
-    raf = requestAnimationFrame(tick);
+    scheduleNext(minGap);
   }
 
   function draw() {
@@ -323,9 +349,22 @@
 
     const onVis = () => {
       visible = document.visibilityState === 'visible';
-      if (visible) start();
+      if (isActiveVisible()) start();
+      else stop();
     };
     document.addEventListener('visibilitychange', onVis);
+
+    let unWinVis: (() => void) | null = null;
+    listen<boolean>('window-visibility', (e) => {
+      winVisible = e.payload;
+      if (isActiveVisible()) start();
+      else stop();
+    })
+      .then((f) => {
+        if (disposed) f();
+        else unWinVis = f;
+      })
+      .catch(() => {});
 
     let un: (() => void) | null = null;
     listen<SpectrumFrame>('spectrum-frame', onFrame)
@@ -343,6 +382,7 @@
       disposed = true;
       ro?.disconnect();
       document.removeEventListener('visibilitychange', onVis);
+      unWinVis?.();
       un?.();
     };
   });

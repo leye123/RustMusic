@@ -551,94 +551,195 @@ impl CommunityAuth {
             .ok_or_else(|| ProviderError::Other("未返回歌曲 id".into()))
     }
 
-/// 获取云端歌词（LRC 文本）。
-///
-/// 1. `GET https://lyrics.kugou.com/v1/search`（hash + keyword + duration）→ candidates
-/// 2. `GET https://lyrics.kugou.com/download`（fmt=lrc）→ base64 的 LRC
-///
-/// 任一环节失败都返回 Err，由调用方决定是否显示空歌词。
-pub async fn fetch_lyrics(
-    &self,
-    hash: &str,
-    album_audio_id: i64,
-    duration: u32,
-    keyword: &str,
-) -> Result<String> {
-    use base64::Engine;
-    let hash = norm_hash(hash);
-    let params: Vec<(&str, String)> = vec![
-        ("album_audio_id", album_audio_id.to_string()),
-        ("duration", duration.to_string()),
-        ("hash", hash),
-        ("keyword", keyword.to_string()),
-        ("lrctxt", "1".to_string()),
-        ("man", "no".to_string()),
-    ];
-    let signed = self.build_signed_request(
-        "https://lyrics.kugou.com",
-        "/v1/search",
-        "",
-        &params,
-        &[],
-        None,
-    );
-    let mut req = self.http().get(&signed.url);
-    for (k, v) in &signed.headers {
-        req = req.header(k, v);
+    /// 向酷狗歌词接口搜索最佳候选，返回 `(id, accesskey)`。
+    /// `duration` 兼容秒和毫秒（小于 10_000 自动转为毫秒）。
+    async fn search_lyric_candidate(
+        &self,
+        hash: &str,
+        album_audio_id: i64,
+        duration: u32,
+        keyword: &str,
+    ) -> Result<(String, String)> {
+        let hash = norm_hash(hash);
+        let dur_ms = if duration > 0 && duration < 10_000 {
+            duration.saturating_mul(1000)
+        } else {
+            duration
+        };
+        let mut params: Vec<(&str, String)> = vec![
+            ("duration", dur_ms.to_string()),
+            ("keyword", keyword.to_string()),
+            ("lrctxt", "1".to_string()),
+            ("man", "yes".to_string()),
+        ];
+        if album_audio_id > 0 {
+            params.push(("album_audio_id", album_audio_id.to_string()));
+        }
+        if !hash.is_empty() {
+            params.push(("hash", hash));
+        }
+        let signed = self.build_signed_request(
+            "https://lyrics.kugou.com",
+            "/v1/search",
+            "",
+            &params,
+            &[],
+            None,
+        );
+        let mut req = self.http().get(&signed.url);
+        for (k, v) in &signed.headers {
+            req = req.header(k, v);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(format!("搜索歌词失败: {}", e)))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| ProviderError::Parse(format!("读取歌词搜索结果失败: {}", e)))?;
+        let json: Value = serde_json::from_str(&text)
+            .map_err(|e| ProviderError::Parse(format!("歌词搜索结果解析失败: {}", e)))?;
+
+        let cands = json
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ProviderError::Other("未找到匹配歌词".into()))?;
+        if cands.is_empty() {
+            return Err(ProviderError::Other("未找到匹配歌词".into()));
+        }
+        // 优先选择带 KRC 逐字（krctype == 2 或 score 最高）的有效候选
+        let cand = cands
+            .iter()
+            .max_by_key(|c| {
+                let krctype = c.get("krctype").and_then(|v| v.as_i64()).unwrap_or(0);
+                let score = c.get("score").and_then(|v| v.as_i64()).unwrap_or(0);
+                let has_key = c
+                    .get("accesskey")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                (has_key as i64, (krctype == 2) as i64, score)
+            })
+            .ok_or_else(|| ProviderError::Other("未找到匹配歌词".into()))?;
+
+        let id = cand
+            .get("id")
+            .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .ok_or_else(|| ProviderError::Other("歌词候选缺少 id".into()))?;
+        let accesskey = cand
+            .get("accesskey")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        Ok((id, accesskey))
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ProviderError::Network(format!("搜索歌词失败: {}", e)))?;
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| ProviderError::Parse(format!("读取歌词搜索结果失败: {}", e)))?;
-    let json: Value = serde_json::from_str(&text)
-        .map_err(|e| ProviderError::Parse(format!("歌词搜索结果解析失败: {}", e)))?;
 
-    let cand = json
-        .get("candidates")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .ok_or_else(|| ProviderError::Other("未找到匹配歌词".into()))?;
-    let id = cand
-        .get("id")
-        .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_i64().map(|n| n.to_string())))
-        .ok_or_else(|| ProviderError::Other("歌词候选缺少 id".into()))?;
-    let accesskey = cand
-        .get("accesskey")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+    /// 获取酷狗 KRC 逐字与内嵌双语翻译歌词（自动解密为明文 UTF-8 KRC）。
+    pub async fn fetch_krc_lyrics(
+        &self,
+        hash: &str,
+        album_audio_id: i64,
+        duration: u32,
+        keyword: &str,
+    ) -> Result<String> {
+        use base64::Engine;
+        let (id, accesskey) = self
+            .search_lyric_candidate(hash, album_audio_id, duration, keyword)
+            .await?;
+        let dl_url = format!(
+            "https://lyrics.kugou.com/download?ver=1&client=android&id={}&accesskey={}&fmt=krc&charset=utf8",
+            urlencode(&id),
+            urlencode(&accesskey)
+        );
+        let dl = self
+            .http()
+            .get(&dl_url)
+            .header("User-Agent", DOWNLOAD_UA)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(format!("下载 KRC 歌词失败: {}", e)))?;
+        let dl_text = dl
+            .text()
+            .await
+            .map_err(|e| ProviderError::Parse(format!("读取 KRC 歌词失败: {}", e)))?;
+        let dl_json: Value = serde_json::from_str(&dl_text)
+            .map_err(|e| ProviderError::Parse(format!("KRC 歌词响应解析失败: {}", e)))?;
+        let encoded = dl_json
+            .get("content")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ProviderError::Other("KRC 歌词内容为空".into()))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|e| ProviderError::Parse(format!("KRC Base64 解码失败: {}", e)))?;
+        crate::lyrics::krc::decrypt_krc_bytes(&bytes)
+            .map_err(|e| ProviderError::Parse(e.to_string()))
+    }
 
-    let dl_url = format!(
-        "https://lyrics.kugou.com/download?ver=1&client=android&id={}&accesskey={}&fmt=lrc&charset=utf8",
-        urlencode(&id),
-        urlencode(&accesskey)
-    );
-    let dl = self
-        .http()
-        .get(&dl_url)
-        .header("User-Agent", DOWNLOAD_UA)
-        .send()
-        .await
-        .map_err(|e| ProviderError::Network(format!("下载歌词失败: {}", e)))?;
-    let dl_text = dl
-        .text()
-        .await
-        .map_err(|e| ProviderError::Parse(format!("读取歌词失败: {}", e)))?;
-    let dl_json: Value = serde_json::from_str(&dl_text)
-        .map_err(|e| ProviderError::Parse(format!("歌词响应解析失败: {}", e)))?;
-    let encoded = dl_json
-        .get("content")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ProviderError::Other("歌词内容为空".into()))?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|e| ProviderError::Parse(format!("歌词解码失败: {}", e)))?;
-    String::from_utf8(bytes).map_err(|e| ProviderError::Parse(format!("歌词不是有效文本: {}", e)))
-}
+    /// 按歌名/歌手/时长直接从酷狗搜索并下载 KRC 逐字双语歌词（供本地歌曲平台优先匹配）
+    pub async fn search_krc_by_keyword(
+        &self,
+        title: &str,
+        artist: &str,
+        duration_secs: u32,
+    ) -> Result<String> {
+        let keyword = if artist.trim().is_empty() {
+            title.trim().to_string()
+        } else {
+            format!("{} - {}", artist.trim(), title.trim())
+        };
+        if keyword.is_empty() {
+            return Err(ProviderError::Other("缺少搜索关键词".into()));
+        }
+        self.fetch_krc_lyrics("", 0, duration_secs, &keyword).await
+    }
+
+    /// 获取云端歌词（LRC 文本）。
+    ///
+    /// 1. `GET https://lyrics.kugou.com/v1/search`（hash + keyword + duration）→ candidates
+    /// 2. `GET https://lyrics.kugou.com/download`（fmt=lrc）→ base64 的 LRC
+    ///
+    /// 任一环节失败都返回 Err，由调用方决定是否显示空歌词。
+    pub async fn fetch_lyrics(
+        &self,
+        hash: &str,
+        album_audio_id: i64,
+        duration: u32,
+        keyword: &str,
+    ) -> Result<String> {
+        use base64::Engine;
+        let (id, accesskey) = self
+            .search_lyric_candidate(hash, album_audio_id, duration, keyword)
+            .await?;
+
+        let dl_url = format!(
+            "https://lyrics.kugou.com/download?ver=1&client=android&id={}&accesskey={}&fmt=lrc&charset=utf8",
+            urlencode(&id),
+            urlencode(&accesskey)
+        );
+        let dl = self
+            .http()
+            .get(&dl_url)
+            .header("User-Agent", DOWNLOAD_UA)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(format!("下载歌词失败: {}", e)))?;
+        let dl_text = dl
+            .text()
+            .await
+            .map_err(|e| ProviderError::Parse(format!("读取歌词失败: {}", e)))?;
+        let dl_json: Value = serde_json::from_str(&dl_text)
+            .map_err(|e| ProviderError::Parse(format!("歌词响应解析失败: {}", e)))?;
+        let encoded = dl_json
+            .get("content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ProviderError::Other("歌词内容为空".into()))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| ProviderError::Parse(format!("歌词解码失败: {}", e)))?;
+        String::from_utf8(bytes).map_err(|e| ProviderError::Parse(format!("歌词不是有效文本: {}", e)))
+    }
 
     /// GET /v5/url（对齐 SongApi.url）
     async fn fetch_url_v5(
@@ -1101,8 +1202,11 @@ pub async fn download_cover(url: &str, file: &Path) -> Result<()> {
             .await
             .map_err(|e| ProviderError::Other(format!("创建封面缓存目录失败: {}", e)))?;
     }
+    // 兼容历史已入库的无 param 网易云原图链接：下载时按 400x400 裁切，
+    // 但仍落盘在原 url 对应的 md5 路径下，不破坏缓存键查找。
+    let fetch_url = crate::providers::netease::cloud::append_netease_cover_param(url, 400);
     let resp = cover_client()
-        .get(url)
+        .get(&fetch_url)
         .header("User-Agent", DOWNLOAD_UA)
         .send()
         .await

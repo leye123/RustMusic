@@ -68,7 +68,13 @@
 
   $effect(() => {
     void ps.queueLen;
-    if (open) void refresh();
+    if (open) {
+      void refresh();
+    } else {
+      // 队列抽屉关闭或切进沉浸歌词页时释放前端数组副本，避免长期持有数百条歌曲对象
+      refreshSeq += 1;
+      queue = [];
+    }
   });
 
   function playIndex(i: number) {
@@ -218,6 +224,19 @@
     box-shadow: var(--rim), var(--shell-shadow);
     overflow: hidden;
     animation: sq-in 200ms var(--ease);
+  }
+  /* 窄窗口下自动切换为右侧悬浮抽屉，绝不挤压主内容区 */
+  @media (max-width: 960px) {
+    .side-queue {
+      position: fixed;
+      top: calc(var(--titlebar-h) + 6px);
+      right: 8px;
+      bottom: calc(var(--player-h) + 14px);
+      z-index: 60;
+      width: min(300px, calc(100vw - 68px));
+      background: var(--panel-elevated);
+      box-shadow: var(--rim), var(--shadow-lg);
+    }
   }
   @keyframes sq-in {
     from {

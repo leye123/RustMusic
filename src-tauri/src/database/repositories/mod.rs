@@ -4,5 +4,6 @@ pub mod playlist_repo;
 pub mod sync_repo;
 pub mod settings_repo;
 pub mod lyric_offset_repo;
+pub mod lyric_binding_repo;
 pub mod track_position_repo;
 pub mod hidden_path_repo;

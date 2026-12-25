@@ -1,7 +1,7 @@
 use rusqlite::{Connection, Result};
 
 /// 数据库 schema 版本。后续变更在此追加并提升版本号。
-pub const SCHEMA_VERSION: i32 = 9;
+pub const SCHEMA_VERSION: i32 = 10;
 
 /// 创建全部表与索引。使用 IF NOT EXISTS 保证幂等与版本迁移安全。
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -202,6 +202,35 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             offset_ms INTEGER NOT NULL DEFAULT 0
         );
 
+        -- 歌曲与用户导入/指定歌词文件及翻译文件的稳定关联（v10 新增，按 song_key 区分同名曲）
+        CREATE TABLE IF NOT EXISTS lyric_bindings (
+            song_key         TEXT PRIMARY KEY,
+            song_id          INTEGER,
+            title            TEXT NOT NULL DEFAULT '',
+            artist           TEXT NOT NULL DEFAULT '',
+            album            TEXT NOT NULL DEFAULT '',
+            lyric_path       TEXT,
+            lyric_format     TEXT,
+            translation_path TEXT,
+            translation_lang TEXT,
+            source           TEXT NOT NULL DEFAULT 'userImported',
+            updated_at       INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_lyric_bindings_song_id ON lyric_bindings(song_id);
+
+        -- 用户手动编辑的单曲逐行译文（v10 新增，优先级高于自动对齐，绝不被覆盖）
+        CREATE TABLE IF NOT EXISTS lyric_translations (
+            song_key   TEXT NOT NULL,
+            line_index INTEGER NOT NULL,
+            time_ms    INTEGER NOT NULL DEFAULT 0,
+            lang       TEXT NOT NULL DEFAULT 'zh',
+            text       TEXT NOT NULL,
+            source     TEXT NOT NULL DEFAULT 'manual',
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (song_key, line_index, lang)
+        );
+        CREATE INDEX IF NOT EXISTS idx_lyric_translations_song ON lyric_translations(song_key);
+
         -- 版本信息
         CREATE TABLE IF NOT EXISTS schema_meta (
             version INTEGER NOT NULL
@@ -280,8 +309,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        // 17 张业务表 + schema_meta = 18
-        assert_eq!(count, 18, "expected 18 tables, got {}", count);
+        // 19 张业务表 + schema_meta = 20
+        assert_eq!(count, 20, "expected 20 tables, got {}", count);
     }
 
     #[test]

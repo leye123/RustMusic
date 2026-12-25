@@ -4,15 +4,19 @@
   "description": "RustMusic 主窗口默认权限集",
   "windows": [
     "main",
-    "mini"
+    "mini",
+    "desktop-lyrics"
   ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-maximize",
     "core:window:allow-unmaximize",
-    "core:window:allow-close"
+    "core:window:allow-close",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position"
   ]
 }

@@ -23,6 +23,7 @@ use crate::commands::library as library_commands;
 use crate::commands::player as player_commands;
 use crate::commands::manage as manage_commands;
 use crate::commands::media as media_commands;
+use crate::commands::lyrics as lyrics_commands;
 use crate::commands::provider as provider_commands;
 use crate::commands::sync as sync_commands;
 use crate::commands::system as system_commands;
@@ -63,6 +64,8 @@ pub fn run() {
                 std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
             }
         }
+        // 在首个 WebView2 窗口创建前注入单渲染进程共享、缓存裁剪及可选极致低内存参数
+        crate::system::lifecycle::configure_webview2_process_args();
     }
 
     tauri::Builder::default()
@@ -173,6 +176,13 @@ pub fn run() {
                     if crate::system::mini::is_visible(&handle) {
                         let _ = handle.emit_to(
                             crate::system::mini::LABEL,
+                            "player-state",
+                            ps.clone(),
+                        );
+                    }
+                    if crate::system::desktop_lyrics::is_visible() {
+                        let _ = handle.emit_to(
+                            crate::system::desktop_lyrics::LABEL,
                             "player-state",
                             ps.clone(),
                         );
@@ -421,9 +431,28 @@ pub fn run() {
 
             // 系统级控制入口：状态同步（托盘/SMTC/任务栏）、任务栏缩略图按钮、系统媒体控制
             crate::system::init(app.handle());
+            // 加载托盘悬停弹出迷你播放器设置（默认关闭，仅主动点击「迷你播放器」进入灵动岛）
+            crate::system::mini::load_from_settings(app.handle());
+            // 若用户上次开启了桌面悬浮歌词，则延迟懒恢复显示
+            crate::system::desktop_lyrics::restore_on_startup(app.handle());
 
             // 音乐目录监听：文件变化 3 秒去抖后自动增量扫描（设置项可关闭）
             crate::library::watcher::start(app.handle().clone());
+
+            // 后台定期静默续期云平台登录凭据（每 3 天按需续期，每 12 小时检查一次；
+            // 启动延迟 8 秒以免抢占首屏资源，失败绝不清除本地凭据）
+            if let Some(s) = app.try_state::<AppState>() {
+                let kg_auth = s.providers.kugou_community_auth().clone();
+                let ne_auth = s.providers.netease_auth().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    loop {
+                        kg_auth.auto_refresh_if_due().await;
+                        ne_auth.auto_refresh_if_due().await;
+                        tokio::time::sleep(std::time::Duration::from_secs(12 * 3600)).await;
+                    }
+                });
+            }
 
             Ok(())
         })
@@ -501,6 +530,23 @@ pub fn run() {
             media_commands::export_song_audio,
             media_commands::export_song_bundle,
             media_commands::reveal_file_in_explorer,
+            lyrics_commands::import_song_lyrics,
+            lyrics_commands::import_song_translation,
+            lyrics_commands::save_song_translations,
+            lyrics_commands::fetch_platform_lyrics,
+            lyrics_commands::clear_song_lyric_binding,
+            lyrics_commands::read_song_audio_tags,
+            lyrics_commands::search_local_lyrics,
+            lyrics_commands::get_lyric_display_settings,
+            lyrics_commands::set_lyric_display_settings,
+            lyrics_commands::get_desktop_lyrics_config,
+            lyrics_commands::set_desktop_lyrics_config,
+            lyrics_commands::toggle_desktop_lyrics,
+            lyrics_commands::set_desktop_lyrics_visible,
+            lyrics_commands::set_desktop_lyrics_locked,
+            lyrics_commands::set_desktop_lyrics_click_through,
+            lyrics_commands::is_desktop_lyrics_visible,
+            lyrics_commands::open_lyrics_settings,
             storage_commands::get_storage_info,
             storage_commands::migrate_storage,
             storage_commands::open_storage_dir,
@@ -508,6 +554,10 @@ pub fn run() {
             crate::system::mini::mini_set_interacting,
             crate::system::mini::mini_set_pinned,
             crate::system::mini::mini_hide,
+            crate::system::mini::mini_enter_island,
+            crate::system::mini::mini_exit_island,
+            crate::system::mini::mini_set_expanded,
+            crate::system::mini::mini_get_mode,
             storage_commands::clear_cache,
             media_commands::get_cover,
             media_commands::get_current_cover,
@@ -543,9 +593,12 @@ pub fn run() {
             system_commands::set_watch_music_dirs,
             system_commands::set_resume_position,
             system_commands::set_suspend_on_hide,
+            system_commands::set_low_memory_mode,
+            system_commands::set_mini_hover_enabled,
             system_commands::set_sleep_timer,
             system_commands::get_sleep_timer,
             system_commands::save_window_state,
+            system_commands::set_window_bg_color,
             system_commands::minimize_to_tray,
             system_commands::show_main_window,
             system_commands::list_output_devices,
@@ -601,6 +654,7 @@ pub fn run() {
                         }
                     }
                 }
+                crate::system::desktop_lyrics::shutdown(app);
                 crate::system::shutdown();
             }
         });

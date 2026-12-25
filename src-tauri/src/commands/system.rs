@@ -16,6 +16,12 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     /// 窗口隐藏时是否挂起 WebView2（省内存，默认关闭）
     pub suspend_on_hide: bool,
+    /// 极致低内存模式：启动时向 WebView2 传入禁用 GPU 加速参数（大幅压低前台内存，需重启生效）
+    pub low_memory_mode: bool,
+    /// 当前运行进程是否实际运行在极致低内存模式下（用于界面提示是否需要重启生效）
+    pub low_memory_active: bool,
+    /// 鼠标悬停系统托盘图标时是否弹出迷你播放器（默认关闭）
+    pub mini_hover_enabled: bool,
     /// 音乐目录变化时是否自动增量扫描（默认开启）
     pub watch_music_dirs: bool,
     /// 点播某一首时是否恢复上次进度（默认开启）
@@ -37,6 +43,9 @@ fn get_settings(state: &AppState) -> Result<AppSettings, AppError> {
         exit_behavior: settings_repo::get_or(&conn, "exit_behavior", "quit").map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
         minimize_to_tray: settings_repo::get_or(&conn, "minimize_to_tray", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         suspend_on_hide: settings_repo::get_or(&conn, "suspend_on_hide", "false").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
+        low_memory_mode: settings_repo::get_or(&conn, "low_memory_mode", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
+        low_memory_active: crate::system::lifecycle::is_low_memory_mode_active(),
+        mini_hover_enabled: settings_repo::get_or(&conn, "mini_hover_enabled", "false").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         watch_music_dirs: settings_repo::get_or(&conn, "watch_music_dirs", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         resume_position: settings_repo::get_or(&conn, "resume_position", "true").map_err(|e| AppError::new("DB_ERROR", e.to_string()))? == "true",
         output_device: settings_repo::get_or(&conn, "output_device", "").map_err(|e| AppError::new("DB_ERROR", e.to_string()))?,
@@ -84,6 +93,18 @@ pub fn set_suspend_on_hide(
     Ok(())
 }
 
+/// 极致低内存模式（禁用 WebView2 GPU 硬件加速）：写库 + 写启动标记文件，重启应用后生效。
+#[tauri::command]
+pub fn set_low_memory_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), AppError> {
+    {
+        let conn = state.db.conn.lock().map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+        settings_repo::set(&conn, "low_memory_mode", if enabled { "true" } else { "false" })
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    }
+    crate::system::lifecycle::persist_low_memory_flag(enabled);
+    Ok(())
+}
+
 /// 目录变化自动扫描开关（监听线程 10 秒内自行生效，不需要重启）
 #[tauri::command]
 pub fn set_watch_music_dirs(state: State<'_, AppState>, enabled: bool) -> Result<(), AppError> {
@@ -105,6 +126,33 @@ pub fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result
     let conn = state.db.conn.lock().map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
     settings_repo::set(&conn, "minimize_to_tray", &enabled.to_string())
         .map_err(|e| AppError::new("DB_ERROR", e.to_string()))
+}
+
+/// 托盘悬停弹出迷你播放器开关（默认关闭，立即生效）
+#[tauri::command]
+pub fn set_mini_hover_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), AppError> {
+    {
+        let conn = state.db.conn.lock().map_err(|e| AppError::new("LOCK_ERROR", e.to_string()))?;
+        settings_repo::set(&conn, "mini_hover_enabled", if enabled { "true" } else { "false" })
+            .map_err(|e| AppError::new("DB_ERROR", e.to_string()))?;
+    }
+    crate::system::mini::set_hover_enabled(enabled);
+    Ok(())
+}
+
+/// 同步主窗口原生背景色与 WebView2 DefaultBackgroundColor（消除缩放时的黑白框）
+#[tauri::command]
+pub fn set_window_bg_color(app: tauri::AppHandle, r: u8, g: u8, b: u8) {
+    #[cfg(windows)]
+    {
+        if let Some(win) = app.get_webview_window(crate::system::lifecycle::MAIN) {
+            crate::system::window_shape::set_bg_color(&win, r, g, b);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, r, g, b);
+    }
 }
 
 /// 主动保存窗口状态

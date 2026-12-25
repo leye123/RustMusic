@@ -108,11 +108,20 @@
           <span class="fee-tag unavail" title="暂无版权或已下架">无版权</span>
         {/if}
       </div>
-      {#if song.sourceType === 'remote'}
-        <div class="song-sub">
-          {song.providerId === 'kugou' ? '酷狗音乐' : (song.providerId ?? '云端音乐')}
-        </div>
-      {/if}
+      <div class="song-sub" class:only-narrow={song.sourceType !== 'remote'}>
+        {#if song.artist}
+          <span class="sub-artist-inline">{song.artist}</span>
+        {/if}
+        {#if song.sourceType === 'remote'}
+          <span class="sub-provider">
+            {song.providerId === 'netease'
+              ? '网易云音乐'
+              : song.providerId === 'kugou'
+                ? '酷狗音乐'
+                : (song.providerId ?? '云端音乐')}
+          </span>
+        {/if}
+      </div>
     </div>
   </div>
 
@@ -120,7 +129,7 @@
   {#if showAlbum}
     <span class="song-cell col-album" role="cell" title={song.album}>{song.album || '—'}</span>
   {/if}
-  <span class="song-duration" role="cell">{formatDuration(song.duration)}</span>
+  <span class="song-duration col-duration" role="cell">{formatDuration(song.duration)}</span>
 
   <div class="song-actions" role="cell">
     <button class="icon-btn" onclick={() => onplay?.(song)} title="播放" aria-label={`播放 ${song.title}`}>

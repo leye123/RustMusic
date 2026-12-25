@@ -1,3 +1,5 @@
+import { invoke } from '@tauri-apps/api/core';
+
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type ResolvedTheme = 'light' | 'dark';
 export type ThemeStyle = 'obsidian' | 'aurora' | 'vinyl' | 'emerald' | 'rose' | 'minimal';
@@ -64,6 +66,25 @@ class ThemeStore {
     if (typeof document === 'undefined') return;
     document.documentElement.dataset.theme = this.resolved;
     document.documentElement.dataset.style = this.style;
+    this.syncNativeWindowBg();
+  }
+
+  /** 将当前皮肤的 `--shell-solid` 同步给 Win32 窗口底色与 WebView2 DefaultBackgroundColor，消除缩放黑白框 */
+  private syncNativeWindowBg() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (
+      document.documentElement.classList.contains('mini-window')
+      || document.documentElement.classList.contains('desktop-lyrics-window')
+    ) {
+      return;
+    }
+    requestAnimationFrame(() => {
+      const raw = getComputedStyle(document.documentElement)
+        .getPropertyValue('--shell-solid')
+        .trim();
+      const rgb = parseCssRgb(raw) ?? (this.resolved === 'light' ? [244, 246, 250] : [13, 16, 23]);
+      invoke('set_window_bg_color', { r: rgb[0], g: rgb[1], b: rgb[2] }).catch(() => {});
+    });
   }
 
   setMode(mode: string) {
@@ -91,6 +112,29 @@ class ThemeStore {
     }
     this.syncDocument();
   }
+}
+
+function parseCssRgb(raw: string): [number, number, number] | null {
+  if (!raw) return null;
+  if (raw.startsWith('#')) {
+    const hex = raw.slice(1);
+    if (hex.length === 3) {
+      return [
+        parseInt(hex[0] + hex[0], 16),
+        parseInt(hex[1] + hex[1], 16),
+        parseInt(hex[2] + hex[2], 16),
+      ];
+    }
+    if (hex.length >= 6) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
+    }
+  }
+  const m = raw.match(/rgba?\(\s*(\d+)\s*[,\s]+(\d+)\s*[,\s]+(\d+)/i);
+  if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+  return null;
 }
 
 export const themeStore = new ThemeStore();

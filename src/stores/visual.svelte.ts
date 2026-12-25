@@ -23,9 +23,9 @@ export const QUALITY_LABEL: Record<VisualQuality, string> = {
   low: '省电',
 };
 
-/** 频谱绘制的最小帧间隔（毫秒）：0 表示不额外限帧 */
+/** 频谱绘制的最小帧间隔（毫秒）：高清锁定 60fps（避免 144Hz/240Hz 高刷屏空耗 GPU），均衡 30fps，省电 20fps */
 export const QUALITY_FRAME_MS: Record<VisualQuality, number> = {
-  high: 0,
+  high: 16,
   balanced: 33,
   low: 50,
 };

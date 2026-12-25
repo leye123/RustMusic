@@ -1,13 +1,26 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
   import {
     X, Music2, Disc3, Play, Pause, SkipBack, SkipForward, Heart, Check,
     Shuffle, Repeat, Repeat1, ArrowRightLeft, Sparkles, Download, FileText, FolderDown, Copy, Loader2,
+    Languages, SlidersHorizontal, PictureInPicture2, AlertTriangle,
   } from '@lucide/svelte';
   import AlbumBackdrop from './AlbumBackdrop.svelte';
+  import WordLyricLine from './lyrics/WordLyricLine.svelte';
+  import LyricManageModal from './lyrics/LyricManageModal.svelte';
   import { visualStore, QUALITY_LABEL } from '../stores/visual.svelte';
   import { themeStore } from '../stores/theme.svelte';
+  import { lyricsStore } from '../stores/lyrics.svelte';
   import { mediaApi } from '../services/media';
+  import {
+    BILINGUAL_MODE_OPTIONS,
+    buildBilingualPlan,
+    evaluateLyricSync,
+    formatLyricFormatLabel,
+    formatLyricSourceLabel,
+    interpolatePlaybackMs,
+  } from '../services/lyricSync';
   import {
     copyPlainLyricsWithNotice,
     exportAudioWithNotice,
@@ -61,6 +74,152 @@
   let exportingKind = $state<'audio' | 'lyrics' | 'bundle' | null>(null);
   let copiedLyrics = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let showManageModal = $state(false);
+  let reloadSignal = $state(0);
+
+  // ---- 60fps 逐字插值时钟（严格锚定播放器权威 positionMs，仅在逐字播放时启动 rAF） ----
+  let anchorPosMs = $state(0);
+  let anchorPerfMs = $state(0);
+  let smoothPosMs = $state(0);
+  let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
+  let winVisible = $state(
+    typeof document !== 'undefined'
+      ? !document.documentElement.classList.contains('win-hidden')
+      : true,
+  );
+  let rafId = 0;
+  let rafTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** 逐字插值节拍（~30 FPS）：先定时等待再对齐单帧 rAF，杜绝 100/144Hz 屏高频空唤醒 JS 线程 */
+  const WORD_RAF_MIN_MS = 33;
+
+  $effect(() => {
+    const pos = ps.positionMs;
+    anchorPosMs = pos;
+    anchorPerfMs = performance.now();
+    smoothPosMs = pos;
+  });
+
+  const needsWordRaf = $derived(
+    !docHidden
+      && winVisible
+      && mode === 'lyrics'
+      && ps.playing
+      && Boolean(lyrics?.hasWordTiming)
+      && lyricsStore.display.wordByWordEnabled,
+  );
+
+  $effect(() => {
+    if (!needsWordRaf) {
+      if (rafTimer) {
+        clearTimeout(rafTimer);
+        rafTimer = null;
+      }
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      return;
+    }
+    let active = true;
+    const step = () => {
+      rafId = 0;
+      if (!active) return;
+      const elapsed = performance.now() - anchorPerfMs;
+      smoothPosMs = interpolatePlaybackMs(anchorPosMs, elapsed, ps.playing, ps.durationMs, 1, 340);
+      rafTimer = setTimeout(() => {
+        rafTimer = null;
+        if (!active) return;
+        rafId = requestAnimationFrame(step);
+      }, WORD_RAF_MIN_MS);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => {
+      active = false;
+      if (rafTimer) {
+        clearTimeout(rafTimer);
+        rafTimer = null;
+      }
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+  });
+
+  const disp = $derived(lyricsStore.display);
+
+  // 共享静态歌词行的样式变量挂在父容器一次，避免为整首歌 100~200 行重复创建子组件与行内 style 字符串
+  const lyricLinesStyle = $derived(
+    [
+      `gap:${disp.lineSpacing}px`,
+      `--wl-orig-size:${disp.originalFontSize}px`,
+      `--wl-tr-size:${disp.translationFontSize}px`,
+      `--wl-orig-font:${disp.originalFontFamily || 'inherit'}`,
+      `--wl-tr-font:${disp.translationFontFamily || 'inherit'}`,
+      disp.originalColor ? `--wl-orig-color:${disp.originalColor}` : '',
+      disp.translationColor ? `--wl-tr-color:${disp.translationColor}` : '',
+      `--wl-orig-alpha:${disp.originalOpacity}`,
+      `--wl-tr-alpha:${disp.translationOpacity}`,
+    ]
+      .filter(Boolean)
+      .join(';'),
+  );
+
+  function cycleBilingualMode() {
+    const idx = BILINGUAL_MODE_OPTIONS.findIndex((o) => o.id === disp.bilingualMode);
+    const next = BILINGUAL_MODE_OPTIONS[(idx + 1) % BILINGUAL_MODE_OPTIONS.length];
+    lyricsStore.updateDisplay(
+      {
+        bilingualMode: next.id,
+        showTranslation: next.id !== 'original',
+      },
+      true,
+    );
+  }
+
+  const bilingualShortLabel = $derived(
+    BILINGUAL_MODE_OPTIONS.find((o) => o.id === disp.bilingualMode)?.short ?? '双语',
+  );
+
+  let unlistenLyrics: (() => void) | null = null;
+  let unlistenOffset: (() => void) | null = null;
+  let unlistenWinVis: (() => void) | null = null;
+  let disposed = false;
+
+  onMount(() => {
+    void lyricsStore.init();
+    listen<number>('lyrics-updated', (e) => {
+      if (e.payload === ps.currentSongId) {
+        loadedFor = null;
+        reloadSignal += 1;
+      }
+    })
+      .then((u) => {
+        if (disposed) u();
+        else unlistenLyrics = u;
+      })
+      .catch(() => {});
+    listen<{ songId: number; offsetMs: number }>('lyric-offset-changed', (e) => {
+      if (e.payload.songId === ps.currentSongId) {
+        offsetAdjust = e.payload.offsetMs;
+      }
+    })
+      .then((u) => {
+        if (disposed) u();
+        else unlistenOffset = u;
+      })
+      .catch(() => {});
+    listen<boolean>('window-visibility', (e) => {
+      winVisible = e.payload;
+      if (e.payload) visibleTick += 1;
+    })
+      .then((u) => {
+        if (disposed) u();
+        else unlistenWinVis = u;
+      })
+      .catch(() => {});
+  });
 
   async function runExport(kind: 'audio' | 'lyrics' | 'bundle') {
     if (exportingKind || ps.currentSongId === null) return;
@@ -91,7 +250,13 @@
   }
 
   onDestroy(() => {
+    disposed = true;
     if (copyTimer) clearTimeout(copyTimer);
+    if (rafTimer) clearTimeout(rafTimer);
+    if (rafId) cancelAnimationFrame(rafId);
+    unlistenLyrics?.();
+    unlistenOffset?.();
+    unlistenWinVis?.();
   });
   const totalOffset = $derived((lyrics?.offsetMs ?? 0) - offsetAdjust);
   let scroller: HTMLDivElement | null = $state(null);
@@ -145,25 +310,10 @@
     commitSeek(ratioAt(e.clientX) * durationSec);
   }
 
-  const activeIndex = $derived.by(() => {
-    const lines = lyrics?.lines;
-    if (!lines || lines.length === 0) return -1;
-    const t = ps.positionMs + totalOffset;
-    // 二分查找当前歌词行（O(log n)），减少 4Hz 状态更新时的遍历开销
-    let lo = 0;
-    let hi = lines.length - 1;
-    let ans = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      if (lines[mid].timeMs <= t) {
-        ans = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    return ans;
-  });
+  const syncState = $derived(
+    evaluateLyricSync(lyrics, needsWordRaf ? smoothPosMs : ps.positionMs, offsetAdjust),
+  );
+  const activeIndex = $derived(syncState.lineIndex);
 
   $effect(() => {
     const id = ps.currentSongId ?? null;
@@ -175,6 +325,7 @@
   let visibleTick = $state(0);
   $effect(() => {
     void visibleTick;
+    void reloadSignal;
     const id = ps.currentSongId;
     if (id === loadedFor) return;
     if (typeof document !== 'undefined' && document.hidden) return;
@@ -204,6 +355,7 @@
 
   $effect(() => {
     const onVis = () => {
+      docHidden = document.hidden;
       if (!document.hidden) visibleTick += 1;
     };
     document.addEventListener('visibilitychange', onVis);
@@ -466,6 +618,15 @@
         {/if}
         <button
           class="vinyl-btn"
+          class:active={lyricsStore.desktopVisible}
+          onclick={() => void lyricsStore.toggleDesktop()}
+          title={lyricsStore.desktopVisible ? '隐藏桌面悬浮歌词（Ctrl+Alt+L）' : '打开桌面悬浮歌词（Ctrl+Alt+L）'}
+          aria-label="切换桌面悬浮歌词"
+        >
+          <PictureInPicture2 size={15} />
+        </button>
+        <button
+          class="vinyl-btn"
           class:active={visualStore.vinyl}
           onclick={() => visualStore.setVinyl(!visualStore.vinyl)}
           title="切换黑胶旋转样式"
@@ -555,6 +716,14 @@
           </div>
           <h2 class="side-title">{ps.currentSongTitle || '暂无播放'}</h2>
           <p class="side-artist">{ps.currentSongArtist || '—'}</p>
+          {#if lyrics && lyrics.lines.length > 0}
+            <div class="side-badges">
+              <span class="glass-chip">{formatLyricFormatLabel(lyrics.format)}</span>
+              <span class="glass-chip">{formatLyricSourceLabel(lyrics.source)}</span>
+              {#if lyrics.hasWordTiming}<span class="glass-chip accent">逐字</span>{/if}
+              {#if lyrics.hasTranslation}<span class="glass-chip accent">双语</span>{/if}
+            </div>
+          {/if}
         </aside>
 
         <div class="lyrics-col">
@@ -563,7 +732,16 @@
               <div class="lyrics-empty">
                 <Disc3 size={34} strokeWidth={1.3} />
                 <p class="empty-title">暂无同步歌词</p>
-                <p class="empty-desc">本地歌曲会自动读取同名 .lrc；云端歌曲（酷狗 / 网易云）播放时自动在线获取并缓存。</p>
+                <p class="empty-desc">支持自动读取本地 .ttml / .yrc / .elrc / .lrc 及音频内嵌标签，云端曲目自动拉取逐字与翻译歌词。</p>
+                {#if ps.currentSongId !== null}
+                  <button
+                    type="button"
+                    class="empty-import-btn"
+                    onclick={() => (showManageModal = true)}
+                  >
+                    <SlidersHorizontal size={13} /> 导入 / 搜索本地歌词
+                  </button>
+                {/if}
               </div>
             {:else}
               <div class="lyric-tools">
@@ -577,16 +755,51 @@
                 </span>
                 <button type="button" onclick={() => nudgeOffset(500)} title="歌词延后 0.5 秒">+0.5s</button>
                 {#if offsetAdjust !== 0}
-                  <button type="button" class="lyric-reset" onclick={resetOffset} title="恢复与 LRC 一致的原始时间轴">归零</button>
+                  <button type="button" class="lyric-reset" onclick={resetOffset} title="恢复与歌词文件一致的原始时间轴">归零</button>
                 {/if}
                 <span class="lyric-tools-sep" aria-hidden="true"></span>
+                {#if lyrics.hasTranslation}
+                  <button
+                    type="button"
+                    class="lyric-act"
+                    class:is-on={disp.showTranslation && disp.bilingualMode !== 'original'}
+                    onclick={cycleBilingualMode}
+                    title="切换双语显示模式（原文 / 仅译 / 原上译下 / 译上原下 / 双语并显）"
+                  >
+                    <Languages size={11} /> {bilingualShortLabel}
+                  </button>
+                  {#if lyrics.availableLanguages && lyrics.availableLanguages.length > 1}
+                    <select
+                      class="lyric-lang-select"
+                      value={disp.preferredLang}
+                      onchange={(e) =>
+                        lyricsStore.updateDisplay(
+                          { preferredLang: (e.currentTarget as HTMLSelectElement).value },
+                          true,
+                        )}
+                      aria-label="翻译语言轨道"
+                    >
+                      {#each lyrics.availableLanguages as lg (lg)}
+                        <option value={lg}>{lg}</option>
+                      {/each}
+                    </select>
+                  {/if}
+                {/if}
+                <button
+                  type="button"
+                  class="lyric-act"
+                  onclick={() => (showManageModal = true)}
+                  title="导入歌词、关联翻译、手动编辑译文与查看音频标签"
+                >
+                  <SlidersHorizontal size={11} /> 歌词管理
+                </button>
                 <button
                   type="button"
                   class="lyric-act"
                   onclick={() => void copyLyrics()}
                   title="复制纯文本歌词（不含时间轴）"
                 >
-                  {#if copiedLyrics}<Check size={11} /> 已复制{:else}<Copy size={11} /> 复制歌词{/if}
+                  {#if copiedLyrics}<Check size={11} /> 已复制{:else}<Copy size={11} /> 复制{/if}
                 </button>
                 <button
                   type="button"
@@ -595,10 +808,24 @@
                   disabled={exportingKind !== null}
                   title="导出 .lrc 歌词文件（保留当前偏移）"
                 >
-                  <FileText size={11} /> 导出 LRC
+                  <FileText size={11} /> 导出
                 </button>
+                {#if lyrics.warnings && lyrics.warnings.length > 0}
+                  <span
+                    class="lyric-warn-dot"
+                    title={lyrics.warnings.join('\n')}
+                    aria-label="歌词解析提示"
+                  >
+                    <AlertTriangle size={12} />
+                  </span>
+                {/if}
               </div>
-              <div class="lyric-lines">
+              <div
+                class="lyric-lines"
+                class:align-center={disp.alignment === 'center'}
+                class:align-right={disp.alignment === 'right'}
+                style={lyricLinesStyle}
+              >
                 {#each lyrics.lines as line, i (i)}
                   <button
                     type="button"
@@ -606,10 +833,52 @@
                     class="lyric-line"
                     class:active={i === activeIndex}
                     class:past={i < activeIndex}
+                    class:align-center={disp.alignment === 'center'}
+                    class:align-right={disp.alignment === 'right'}
                     aria-current={i === activeIndex ? 'true' : undefined}
                     onclick={() => seekTo(i)}
                   >
-                    {line.text || '♪'}
+                    {#if i === activeIndex}
+                      <WordLyricLine
+                        {line}
+                        active={true}
+                        past={false}
+                        effectiveTimeMs={syncState.effectiveTimeMs}
+                        bilingualMode={disp.bilingualMode}
+                        showTranslation={disp.showTranslation}
+                        preferredLang={disp.preferredLang}
+                        wordByWordEnabled={disp.wordByWordEnabled}
+                        animationStyle={disp.animationStyle}
+                        animationSpeed={disp.animationSpeed}
+                        alignment={disp.alignment}
+                        originalFontSize={disp.originalFontSize}
+                        translationFontSize={disp.translationFontSize}
+                        originalFontFamily={disp.originalFontFamily}
+                        translationFontFamily={disp.translationFontFamily}
+                        originalColor={disp.originalColor}
+                        highlightColor={disp.highlightColor}
+                        translationColor={disp.translationColor}
+                        originalOpacity={disp.originalOpacity}
+                        translationOpacity={disp.translationOpacity}
+                      />
+                    {:else}
+                      {@const p = buildBilingualPlan(line, disp.bilingualMode, disp.showTranslation, disp.preferredLang)}
+                      <div
+                        class="sl-root"
+                        class:bg-vocal={Boolean(line.isBackground)}
+                        class:dual={p.dualColumns}
+                        class:align-center={disp.alignment === 'center'}
+                        class:align-right={disp.alignment === 'right'}
+                      >
+                        {#if p.translationFirst}
+                          {#if p.showTranslation && p.translationText}<span class="sl-tr">{p.translationText}</span>{/if}
+                          {#if p.showOriginal}<span class="sl-orig">{line.text || '♪'}</span>{/if}
+                        {:else}
+                          {#if p.showOriginal}<span class="sl-orig">{line.text || '♪'}</span>{/if}
+                          {#if p.showTranslation && p.translationText}<span class="sl-tr">{p.translationText}</span>{/if}
+                        {/if}
+                      </div>
+                    {/if}
                   </button>
                 {/each}
               </div>
@@ -673,6 +942,20 @@
       </div>
     </footer>
   </div>
+
+  {#if showManageModal && ps.currentSongId !== null}
+    <LyricManageModal
+      songId={ps.currentSongId}
+      songTitle={ps.currentSongTitle || '未命名歌曲'}
+      songArtist={ps.currentSongArtist || ''}
+      {lyrics}
+      onclose={() => (showManageModal = false)}
+      onupdated={(next) => {
+        lyrics = next;
+        lastScrolledIndex = -2;
+      }}
+    />
+  {/if}
 </div>
 
 <style>
@@ -692,8 +975,10 @@
       0 0 38px -8px color-mix(in srgb, var(--accent) 46%, var(--halo, var(--accent)));
     --imm-side-shadow: 0 16px 34px -10px rgba(0, 0, 0, 0.55);
     --imm-knob-ring: rgba(255, 255, 255, 0.9);
-    --imm-lyric-color: rgba(255, 255, 255, 0.84);
-    --imm-lyric-glow: 0 0 24px color-mix(in srgb, var(--accent) 36%, transparent);
+    --imm-lyric-color: rgba(255, 255, 255, 0.9);
+    --imm-karaoke-base: rgba(255, 255, 255, 0.48);
+    --imm-karaoke-hi: #ffffff;
+    --imm-lyric-glow: 0 0 24px color-mix(in srgb, var(--accent) 42%, transparent);
 
     position: relative;
     height: 100%;
@@ -717,7 +1002,9 @@
       0 0 36px -8px color-mix(in srgb, var(--accent) 34%, transparent);
     --imm-side-shadow: 0 16px 32px -12px rgba(15, 23, 42, 0.22);
     --imm-knob-ring: #ffffff;
-    --imm-lyric-color: var(--text-secondary);
+    --imm-lyric-color: rgba(15, 23, 42, 0.82);
+    --imm-karaoke-base: rgba(15, 23, 42, 0.36);
+    --imm-karaoke-hi: var(--accent);
     --imm-lyric-glow: none;
   }
 
@@ -1157,44 +1444,155 @@
     gap: 18px;
     padding: 36% 0;
   }
+  .lyric-lines.align-center {
+    align-items: center;
+  }
+  .lyric-lines.align-right {
+    align-items: flex-end;
+  }
   .lyric-line {
     display: block;
     width: 100%;
-    max-width: 90%;
+    max-width: 92%;
     border: none;
     background: transparent;
     font: inherit;
     text-align: left;
-    font-size: 21px;
-    font-weight: 600;
-    line-height: 1.5;
     color: var(--imm-lyric-color);
     cursor: pointer;
     border-radius: var(--r-sm);
-    padding: 3px 10px;
-    opacity: 0.36;
+    padding: 4px 10px;
+    opacity: 0.56;
     transform-origin: left center;
     /* 跳过视口外歌词行的光栅化与 GPU 瓦片分配，显著降低长歌词内存占用 */
     content-visibility: auto;
-    contain-intrinsic-size: auto 38px;
+    contain-intrinsic-size: auto 44px;
     /* 固定 font-size，改用合成器 scale 高亮：零重排、避免 Skia 字形图集双尺寸膨胀 */
+  }
+  .lyric-line.align-center {
+    transform-origin: center center;
+  }
+  .lyric-line.align-right {
+    transform-origin: right center;
   }
   .lyric-line:hover {
     color: var(--imm-text);
-    opacity: 0.84;
+    opacity: 0.92;
   }
   .lyric-line.past {
-    opacity: 0.24;
+    opacity: 0.42;
   }
   .lyric-line.active {
     color: var(--imm-text);
     text-shadow: var(--imm-lyric-glow);
     letter-spacing: -0.015em;
     opacity: 1;
-    transform: scale(1.1);
+    transform: scale(1.06);
   }
   .stage.is-light .lyric-line.active {
     color: var(--accent);
+  }
+  /* 非当前高亮歌词行的纯静态轻量化渲染（替代数百个子组件实例，样式与 WordLyricLine 保持完全一致） */
+  .sl-root {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    text-align: left;
+    gap: 4px;
+    width: 100%;
+  }
+  .sl-root.align-center {
+    align-items: center;
+    text-align: center;
+  }
+  .sl-root.align-right {
+    align-items: flex-end;
+    text-align: right;
+  }
+  .sl-root.dual {
+    gap: 6px;
+  }
+  .sl-orig {
+    display: inline-block;
+    max-width: 100%;
+    font-family: var(--wl-orig-font, inherit);
+    font-size: var(--wl-orig-size, 20px);
+    line-height: 1.38;
+    font-weight: 650;
+    letter-spacing: 0.01em;
+    color: var(--wl-orig-color, var(--imm-lyric-color, rgba(255, 255, 255, 0.92)));
+    opacity: var(--wl-orig-alpha, 0.95);
+    word-break: break-word;
+    white-space: pre-wrap;
+  }
+  .sl-root.bg-vocal .sl-orig {
+    font-size: calc(var(--wl-orig-size, 20px) * 0.84);
+    font-style: italic;
+  }
+  .sl-tr {
+    display: inline-block;
+    max-width: 100%;
+    font-family: var(--wl-tr-font, inherit);
+    font-size: var(--wl-tr-size, 14px);
+    line-height: 1.42;
+    font-weight: 550;
+    color: var(--wl-tr-color, var(--imm-text-sub, rgba(255, 255, 255, 0.84)));
+    opacity: var(--wl-tr-alpha, 0.85);
+    word-break: break-word;
+  }
+  .sl-root.dual .sl-tr {
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--wl-tr-color, #ffffff) 12%, transparent);
+  }
+
+  .side-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .side-badges .glass-chip.accent {
+    border-color: var(--accent-border);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .empty-import-btn {
+    margin-top: 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: var(--r-full);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .empty-import-btn:hover {
+    background: var(--accent-soft-2);
+  }
+  .lyric-tools .lyric-act.is-on {
+    border-color: var(--accent-border);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .lyric-lang-select {
+    padding: 1px 6px;
+    border-radius: var(--r-full);
+    border: 1px solid var(--imm-border);
+    background: var(--imm-surface);
+    color: var(--imm-text);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .lyric-warn-dot {
+    display: inline-flex;
+    align-items: center;
+    color: #fbbf24;
+    cursor: help;
   }
 
   .lyrics-empty {
@@ -1442,6 +1840,69 @@
     }
     .viz-dock {
       width: 100%;
+    }
+  }
+  @media (max-width: 680px) {
+    .immersive {
+      padding: 10px 14px 14px;
+    }
+    .stage-head {
+      grid-template-columns: auto 1fr auto;
+      gap: 8px;
+    }
+    .head-left {
+      display: none;
+    }
+    .modes {
+      grid-column: 2;
+      justify-self: center;
+    }
+    .modes button {
+      padding: 0 12px;
+      height: 26px;
+      font-size: 11.5px;
+    }
+    .head-pill {
+      padding: 0 7px;
+      font-size: 10.5px;
+    }
+    .export-group {
+      display: none;
+    }
+    .song-title {
+      font-size: clamp(20px, 5vw, 28px);
+    }
+    .song-artist {
+      font-size: 14px;
+    }
+    .controls {
+      gap: 12px;
+    }
+    .ctl-btn {
+      width: 34px;
+      height: 34px;
+    }
+    .play-btn {
+      width: 46px;
+      height: 46px;
+    }
+  }
+  @media (max-height: 620px) {
+    .immersive {
+      padding: 8px 18px 10px;
+    }
+    .art-slot {
+      height: clamp(92px, 22vh, 176px);
+    }
+    .badges {
+      display: none;
+    }
+    .viz-dock {
+      padding: 8px 10px;
+      gap: 6px;
+    }
+    .meta {
+      gap: 8px;
     }
   }
 </style>

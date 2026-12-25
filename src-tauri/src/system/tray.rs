@@ -19,6 +19,8 @@ pub struct TrayHandles {
     play_pause: MenuItem<tauri::Wry>,
     prev: MenuItem<tauri::Wry>,
     next: MenuItem<tauri::Wry>,
+    desktop_lyrics: MenuItem<tauri::Wry>,
+    desktop_lyrics_through: MenuItem<tauri::Wry>,
 }
 
 pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -30,7 +32,10 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let play_pause = MenuItem::with_id(app, "play_pause", "播放", false, None::<&str>)?;
     let next = MenuItem::with_id(app, "next", "下一首", false, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let mini = MenuItem::with_id(app, "mini", "迷你播放器", true, None::<&str>)?;
+    let mini = MenuItem::with_id(app, "mini", "灵动岛迷你播放器", true, None::<&str>)?;
+    let desktop_lyrics = MenuItem::with_id(app, "desktop_lyrics", "桌面悬浮歌词", true, None::<&str>)?;
+    let desktop_lyrics_through =
+        MenuItem::with_id(app, "desktop_lyrics_through", "桌面歌词鼠标穿透", true, None::<&str>)?;
     let queue = MenuItem::with_id(app, "queue", "播放队列", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出 RustMusic", true, None::<&str>)?;
@@ -48,6 +53,8 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             &PredefinedMenuItem::separator(app)?,
             &show,
             &mini,
+            &desktop_lyrics,
+            &desktop_lyrics_through,
             &queue,
             &settings,
             &PredefinedMenuItem::separator(app)?,
@@ -73,6 +80,12 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 "next" => dispatch(app, SystemCommand::Next),
                 "show" => show_window(app),
                 "mini" => crate::system::mini::toggle(app),
+                "desktop_lyrics" => {
+                    crate::system::desktop_lyrics::spawn_toggle(app);
+                }
+                "desktop_lyrics_through" => {
+                    crate::system::desktop_lyrics::spawn_toggle_click_through(app);
+                }
                 "queue" => {
                     show_window(app);
                     // 主窗口自己决定"队列"是面板还是页面，这里只发意图
@@ -94,9 +107,11 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .on_tray_icon_event(|tray, event| {
             let app = tray.app_handle();
             match event {
-                // 悬浮托盘图标：在任务栏上方弹出迷你播放器（不抢焦点）
+                // 悬浮托盘图标：仅在用户于设置中手动开启「托盘悬停弹出迷你窗」后才触发（默认关闭）
                 TrayIconEvent::Enter { .. } => {
-                    crate::system::mini::show_at_cursor(app);
+                    if crate::system::mini::is_hover_enabled() {
+                        crate::system::mini::show_at_cursor(app);
+                    }
                 }
                 // 移出图标后交给后台线程判断：鼠标若已移到面板上则不隐藏
                 TrayIconEvent::Leave { .. } => {}
@@ -105,10 +120,14 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     button_state: MouseButtonState::Up,
                     ..
                 } => {
-                    if !crate::system::mini::is_pinned(app) {
-                        crate::system::mini::hide(app);
+                    if crate::system::mini::is_island_mode(app) {
+                        crate::system::mini::exit_island_mode(app, true);
+                    } else {
+                        if !crate::system::mini::is_pinned(app) {
+                            crate::system::mini::hide(app);
+                        }
+                        toggle_window(app);
                     }
-                    toggle_window(app);
                 }
                 _ => {}
             }
@@ -122,9 +141,29 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         play_pause,
         prev,
         next,
+        desktop_lyrics,
+        desktop_lyrics_through,
     });
 
     Ok(())
+}
+
+/// 刷新托盘中桌面悬浮歌词开关与穿透状态的文案
+pub fn update_desktop_lyrics_menu(app: &AppHandle, visible: bool, click_through: bool) {
+    let Some(handles) = app.try_state::<TrayHandles>() else {
+        return;
+    };
+    let _ = handles.desktop_lyrics.set_text(if visible {
+        "隐藏桌面歌词"
+    } else {
+        "显示桌面歌词"
+    });
+    let _ = handles.desktop_lyrics_through.set_text(if click_through {
+        "关闭桌面歌词穿透"
+    } else {
+        "开启桌面歌词穿透"
+    });
+    let _ = handles.desktop_lyrics_through.set_enabled(visible);
 }
 
 /// 用当前播放状态刷新托盘菜单/提示（只在歌曲或播放状态变化时调用）

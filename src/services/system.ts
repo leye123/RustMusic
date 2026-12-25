@@ -6,6 +6,12 @@ export interface AppSettings {
   minimizeToTray: boolean;
   /** 窗口隐藏时是否挂起 WebView2（省内存，默认关闭） */
   suspendOnHide: boolean;
+  /** 极致低内存模式（禁用 WebView2 GPU 硬件加速，重启生效） */
+  lowMemoryMode: boolean;
+  /** 当前进程是否已运行在极致低内存模式下 */
+  lowMemoryActive: boolean;
+  /** 悬停托盘图标时是否自动弹出迷你播放器（默认关闭） */
+  miniHoverEnabled: boolean;
   /** 音乐目录变化时是否自动增量扫描（默认开启） */
   watchMusicDirs: boolean;
   /** 点播某一首时是否恢复上次进度（默认开启） */
@@ -63,6 +69,15 @@ export const systemApi = {
   async setSuspendOnHide(enabled: boolean): Promise<void> {
     return invoke('set_suspend_on_hide', { enabled });
   },
+  async setLowMemoryMode(enabled: boolean): Promise<void> {
+    return invoke('set_low_memory_mode', { enabled });
+  },
+  async setMiniHoverEnabled(enabled: boolean): Promise<void> {
+    return invoke('set_mini_hover_enabled', { enabled });
+  },
+  async restartApp(): Promise<void> {
+    return invoke('restart_app');
+  },
   async setWatchMusicDirs(enabled: boolean): Promise<void> {
     return invoke('set_watch_music_dirs', { enabled });
   },
@@ -118,4 +133,6 @@ export const DEFAULT_SHORTCUTS = [
   { keys: 'Ctrl + Alt + →', action: '下一首' },
   { keys: 'Ctrl + Alt + ↑', action: '音量增加' },
   { keys: 'Ctrl + Alt + ↓', action: '音量降低' },
+  { keys: 'Ctrl + Alt + L', action: '显示 / 隐藏桌面悬浮歌词' },
+  { keys: 'Ctrl + Alt + Shift + L', action: '切换桌面歌词鼠标穿透' },
 ];

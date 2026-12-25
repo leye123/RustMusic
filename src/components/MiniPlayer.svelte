@@ -1,20 +1,42 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     Play, Pause, SkipBack, SkipForward, Music2,
     Shuffle, Repeat, Repeat1, ArrowRightLeft,
     Volume2, Volume1, VolumeX, Pin, Maximize2, X, Heart,
+    ChevronDown, ChevronUp,
   } from '@lucide/svelte';
-  import { playerApi } from '../services/player';
+  import { playerApi, type MiniModeState } from '../services/player';
   import { manageApi } from '../services/manage';
   import { playerStore } from '../stores/player.svelte';
   import { systemApi } from '../services/system';
   import { formatDuration, type PlayMode } from '../types/music';
 
+  const appWindow = getCurrentWindow();
+
   let ps = $derived(playerStore.state);
   const positionSec = $derived(ps.positionMs / 1000);
   const durationSec = $derived(Math.max(ps.durationMs / 1000, 0));
   const cover = $derived(playerStore.currentCover);
+
+  // ---- 灵动岛模式状态（首帧按窗口高度推断，彻底消除 58px 胶囊闪现大卡片）----
+  let mode = $state<MiniModeState>({
+    island: true,
+    expanded: typeof window !== 'undefined' ? window.innerHeight >= 140 : false,
+  });
+  const isPill = $derived(mode.island && !mode.expanded);
+
+  let lastPillDownAt = 0;
+
+  async function setExpanded(expanded: boolean) {
+    try {
+      mode = await playerApi.setMiniExpanded(expanded);
+      if (!expanded) pinned = false;
+    } catch {
+      /* ignore */
+    }
+  }
 
   // ---- 进度条拖动状态 ----
   let dragging = $state(false);
@@ -214,13 +236,24 @@
   }
 
   function showMain() {
-    systemApi.showMainWindow().catch(() => {});
+    pinned = false;
+    if (mode.island) {
+      void playerApi.exitMiniIsland(true).catch(() => {
+        void systemApi.showMainWindow().catch(() => {});
+      });
+    } else {
+      void systemApi.showMainWindow().catch(() => {});
+    }
   }
 
   async function hideSelf() {
     pinned = false;
     try {
-      await playerApi.hideMini();
+      if (mode.island) {
+        await playerApi.exitMiniIsland(false);
+      } else {
+        await playerApi.hideMini();
+      }
     } catch {
       /* ignore */
     }
@@ -231,6 +264,31 @@
     const el = e.target as HTMLElement | null;
     if (el && el.closest('button, input')) return;
     showMain();
+  }
+
+  /// 灵动岛胶囊拖拽：单击按住平滑拖动位置，双击直接返回主界面
+  function onPillPointerDown(e: PointerEvent) {
+    if (e.button !== 0) return;
+    const el = e.target as HTMLElement | null;
+    if (el?.closest('button, input')) return;
+    const now = Date.now();
+    if (e.detail >= 2 || now - lastPillDownAt < 320) {
+      lastPillDownAt = 0;
+      showMain();
+      return;
+    }
+    lastPillDownAt = now;
+    void appWindow.startDragging().catch(() => {});
+  }
+
+  /// 展开态顶部拖拽区：平滑拖动位置，且不置位 interacting 避免窗口松手后卡住
+  function onHeadDragPointerDown(e: PointerEvent) {
+    if (e.button !== 0) return;
+    if (e.detail >= 2) {
+      showMain();
+      return;
+    }
+    void appWindow.startDragging().catch(() => {});
   }
 
   const barMax = $derived(Math.max(1, Math.floor(durationSec)));
@@ -250,13 +308,23 @@
 
   onMount(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenState: (() => void) | null = null;
+    let unlistenMode: (() => void) | null = null;
 
     const refreshState = () => {
       playerApi
         .getState()
         .then((s) => {
           if (!disposed) playerStore.update(s);
+        })
+        .catch(() => {});
+      playerApi
+        .getMiniMode()
+        .then((m) => {
+          if (!disposed) {
+            mode = m;
+            if (!m.expanded) pinned = false;
+          }
         })
         .catch(() => {});
     };
@@ -266,7 +334,20 @@
       .onState((s) => playerStore.update(s))
       .then((un) => {
         if (disposed) un();
-        else unlisten = un;
+        else unlistenState = un;
+      })
+      .catch(() => {});
+    playerApi
+      .onMiniMode((m) => {
+        if (disposed) return;
+        mode = m;
+        if (!m.expanded) {
+          pinned = false;
+        }
+      })
+      .then((un) => {
+        if (disposed) un();
+        else unlistenMode = un;
       })
       .catch(() => {});
 
@@ -294,248 +375,502 @@
 
     return () => {
       disposed = true;
-      unlisten?.();
+      unlistenState?.();
+      unlistenMode?.();
       document.removeEventListener('visibilitychange', onVisChange);
       window.removeEventListener('pointerup', stopInteraction);
       window.removeEventListener('pointercancel', stopInteraction);
     };
   });
+
   function onCardPointerDown(e: PointerEvent) {
     const el = e.target as HTMLElement | null;
     // 拖拽标题区会进入系统级移动循环，WebView 可能收不到对应的 pointerup，避免卡在 interacting=true
-    if (el?.closest('[data-tauri-drag-region]')) return;
+    if (el?.closest('.drag-strip')) return;
     void interact(true);
   }
 </script>
 
-<div class="mini-shell">
-  <div
-    class="mini"
-    class:is-playing={ps.playing}
-    class:is-pinned={pinned}
-    role="group"
-    aria-label="迷你播放器"
-    onpointerdown={onCardPointerDown}
-    onpointerup={() => interact(false)}
-    ondblclick={openMainOnDblClick}
-  >
-    <!-- 顶部工具栏：状态指示 + 拖拽区 + 固定/主窗口/隐藏 -->
-    <header class="mini-head">
-      <div class="drag-strip" data-tauri-drag-region title="按住可拖动位置">
-        <span class="status-pill" data-tauri-drag-region>
-          {#if ps.playing}
-            <span class="eq-bars" aria-hidden="true"><span></span><span></span><span></span></span>
-            <span data-tauri-drag-region>正在播放</span>
-          {:else if hasTrack}
-            <span class="dot paused" aria-hidden="true"></span>
-            <span data-tauri-drag-region>已暂停</span>
-          {:else}
-            <span class="dot" aria-hidden="true"></span>
-            <span data-tauri-drag-region>RustMusic</span>
-          {/if}
-        </span>
-        {#if isHiRes && hasTrack}
-          <span class="spec-badge" data-tauri-drag-region>Hi-Res</span>
-        {:else if ps.queueLen > 0}
-          <span class="queue-badge t-num" data-tauri-drag-region>{ps.queueLen} 首</span>
-        {/if}
-      </div>
-
-      <div class="head-actions">
-        <button
-          type="button"
-          class="head-btn"
-          class:active={pinned}
-          onclick={togglePin}
-          title={pinned ? '取消固定（移开鼠标将自动隐藏）' : '固定在桌面（不自动隐藏，可拖动位置）'}
-          aria-label={pinned ? '取消固定' : '固定在桌面'}
-          aria-pressed={pinned}
-        >
-          <Pin size={12.5} />
-        </button>
-        <button
-          type="button"
-          class="head-btn"
-          onclick={showMain}
-          title="打开主窗口"
-          aria-label="打开主窗口"
-        >
-          <Maximize2 size={12.5} />
-        </button>
-        <button
-          type="button"
-          class="head-btn close"
-          onclick={hideSelf}
-          title="隐藏迷你播放器"
-          aria-label="隐藏迷你播放器"
-        >
-          <X size={13} />
-        </button>
-      </div>
-    </header>
-
-    <!-- 曲目主信息区：封面 + 标题/歌手 + 收藏 -->
-    <div class="hero">
-      <button
-        type="button"
-        class="cover-btn"
-        class:playing={ps.playing}
-        onclick={showMain}
-        title="点击打开主窗口"
-        aria-label="打开主窗口查看当前歌曲"
-      >
+{#if isPill}
+  <!-- 灵动岛胶囊态（296×58 逻辑尺寸） -->
+  <div class="island-shell">
+    <div
+      class="island-pill"
+      class:is-playing={ps.playing}
+      role="group"
+      aria-label="灵动岛迷你播放器"
+      onpointerdown={onPillPointerDown}
+      title="按住拖动位置 · 点击展开按钮查看完整控制 · 双击返回主界面"
+    >
+      <div class="pill-cover" class:spinning={ps.playing} aria-hidden="true">
         {#if cover}
           <img src={cover} alt="" />
         {:else}
-          <Music2 size={22} strokeWidth={1.6} />
+          <Music2 size={14} strokeWidth={1.9} />
         {/if}
-      </button>
-
-      <div class="track-meta">
-        <div class="title" title={ps.currentSongTitle}>{ps.currentSongTitle || '暂无播放曲目'}</div>
-        <div class="artist" title={ps.currentSongArtist}>{ps.currentSongArtist || '点击主窗口选择歌曲'}</div>
       </div>
 
-      {#if canFavorite}
-        <button
-          type="button"
-          class="fav-btn"
-          class:active={isFav}
-          onclick={toggleFavorite}
-          disabled={favBusy}
-          title={isFav ? '取消收藏' : '添加到我的收藏'}
-          aria-label={isFav ? '取消收藏' : '添加到我的收藏'}
-          aria-pressed={isFav}
-        >
-          <Heart size={15} fill={isFav ? 'currentColor' : 'none'} />
-        </button>
+      <div class="pill-meta">
+        <div class="pill-title">{ps.currentSongTitle || 'RustMusic'}</div>
+        {#if ps.currentSongArtist}
+          <div class="pill-sub">{ps.currentSongArtist}</div>
+        {/if}
+      </div>
+
+      {#if ps.playing}
+        <span class="eq-bars pill-eq" aria-hidden="true"><span></span><span></span><span></span></span>
       {/if}
-    </div>
 
-    <!-- 全宽精密进度条 -->
-    <div class="scrub-wrap">
-      <div class="scrub-slider" class:disabled={durationSec <= 0}>
-        <div class="scrub-rail" aria-hidden="true">
-          <div class="scrub-track">
-            <div class="scrub-fill" style="width:{barPct}%"></div>
-          </div>
-          {#if durationSec > 0}
-            <div class="scrub-thumb" style="left:{barPct}%"></div>
-          {/if}
-        </div>
-        <input
-          type="range"
-          min="0"
-          max={barMax}
-          step="1"
-          value={barVal}
-          disabled={durationSec <= 0}
-          onpointerdown={startSeekDrag}
-          oninput={onSeekInput}
-          onchange={commitSeekDrag}
-          aria-label="播放进度"
-        />
-      </div>
-      <div class="time-row t-num">
-        <span>{formatDuration(Math.floor(displaySec))}</span>
-        <span>{formatDuration(Math.floor(durationSec))}</span>
-      </div>
-    </div>
-
-    <!-- 底部均衡控制栏：模式 | 切歌/播放 | 静音/音量（支持滚轮） -->
-    <div class="deck">
-      <div class="deck-left">
+      <div class="pill-actions">
         <button
           type="button"
-          class="ctl mode-btn"
-          class:active={ps.mode !== 'listLoop'}
-          onclick={cycleMode}
-          title={`播放模式：${modeLabel}（点击切换）`}
-          aria-label={`播放模式：${modeLabel}`}
-        >
-          <ModeIcon size={14} />
-        </button>
-      </div>
-
-      <div class="deck-center">
-        <button
-          type="button"
-          class="ctl nav-btn"
-          onclick={prevTrack}
-          disabled={!hasTrack}
-          title="上一首"
-          aria-label="上一首"
-        >
-          <SkipBack size={16} fill="currentColor" />
-        </button>
-        <button
-          type="button"
-          class="ctl play-btn"
+          class="pill-btn play"
           onclick={togglePlay}
           title={ps.playing ? '暂停' : '播放'}
           aria-label={ps.playing ? '暂停' : '播放'}
         >
           {#if ps.playing}
-            <Pause size={18} fill="currentColor" />
+            <Pause size={12.5} fill="currentColor" />
           {:else}
-            <Play size={18} fill="currentColor" class="play-ico" />
+            <Play size={12.5} fill="currentColor" class="play-ico" />
           {/if}
         </button>
         <button
           type="button"
-          class="ctl nav-btn"
-          onclick={nextTrack}
-          disabled={!hasTrack}
-          title="下一首"
-          aria-label="下一首"
+          class="pill-btn"
+          onclick={() => setExpanded(true)}
+          title="展开迷你播放器"
+          aria-label="展开迷你播放器"
         >
-          <SkipForward size={16} fill="currentColor" />
+          <ChevronDown size={13.5} />
         </button>
       </div>
 
-      <div class="deck-right" onwheel={onVolumeWheel} title="滚轮可快速调节音量">
+      {#if durationSec > 0}
+        <div class="pill-progress" aria-hidden="true">
+          <div class="pill-progress-fill" style="width:{barPct}%"></div>
+        </div>
+      {/if}
+    </div>
+  </div>
+{:else}
+  <!-- 展开态完整迷你播放器卡片（396×224 逻辑尺寸） -->
+  <div class="mini-shell">
+    <div
+      class="mini"
+      class:is-playing={ps.playing}
+      class:is-pinned={pinned}
+      class:is-island={mode.island}
+      role="group"
+      aria-label="迷你播放器"
+      onpointerdown={onCardPointerDown}
+      onpointerup={() => interact(false)}
+      ondblclick={openMainOnDblClick}
+    >
+      <!-- 顶部工具栏：状态指示 + 拖拽区 + 收起/固定/返回主界面/隐藏 -->
+      <header class="mini-head">
+        <div
+          class="drag-strip"
+          role="presentation"
+          onpointerdown={onHeadDragPointerDown}
+          title="按住拖动位置 · 双击返回主界面"
+        >
+          <span class="status-pill">
+            {#if ps.playing}
+              <span class="eq-bars" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span>{mode.island ? '灵动岛 · 播放中' : '正在播放'}</span>
+            {:else if hasTrack}
+              <span class="dot paused" aria-hidden="true"></span>
+              <span>{mode.island ? '灵动岛 · 已暂停' : '已暂停'}</span>
+            {:else}
+              <span class="dot" aria-hidden="true"></span>
+              <span>{mode.island ? 'RustMusic 灵动岛' : 'RustMusic'}</span>
+            {/if}
+          </span>
+          {#if isHiRes && hasTrack}
+            <span class="spec-badge">Hi-Res</span>
+          {:else if ps.queueLen > 0}
+            <span class="queue-badge t-num">{ps.queueLen} 首</span>
+          {/if}
+        </div>
+
+        <div class="head-actions">
+          {#if mode.island}
+            <button
+              type="button"
+              class="head-btn"
+              onclick={() => setExpanded(false)}
+              title="收起为灵动岛胶囊"
+              aria-label="收起为灵动岛胶囊"
+            >
+              <ChevronUp size={13.5} />
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="head-btn"
+            class:active={pinned}
+            onclick={togglePin}
+            title={pinned
+              ? mode.island
+                ? '取消固定（移开鼠标将自动收起为胶囊）'
+                : '取消固定（移开鼠标将自动隐藏）'
+              : mode.island
+                ? '保持展开（移开鼠标不自动收起）'
+                : '固定在桌面（不自动隐藏，可拖动位置）'}
+            aria-label={pinned ? '取消固定' : '固定展开'}
+            aria-pressed={pinned}
+          >
+            <Pin size={12.5} />
+          </button>
+          <button
+            type="button"
+            class="head-btn"
+            onclick={showMain}
+            title="返回主界面"
+            aria-label="返回主界面"
+          >
+            <Maximize2 size={12.5} />
+          </button>
+          <button
+            type="button"
+            class="head-btn close"
+            onclick={hideSelf}
+            title={mode.island ? '关闭灵动岛（隐藏到托盘）' : '隐藏迷你播放器'}
+            aria-label="隐藏迷你播放器"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      </header>
+
+      <!-- 曲目主信息区：封面 + 标题/歌手 + 收藏 -->
+      <div class="hero">
         <button
           type="button"
-          class="ctl vol-btn"
-          class:muted={ps.muted || volDisplay === 0}
-          onclick={toggleMute}
-          title={ps.muted ? '取消静音' : '静音'}
-          aria-label={ps.muted ? '取消静音' : '静音'}
+          class="cover-btn"
+          class:playing={ps.playing}
+          onclick={showMain}
+          title="点击返回主界面"
+          aria-label="返回主界面查看当前歌曲"
         >
-          {#if ps.muted || volDisplay === 0}
-            <VolumeX size={14} />
-          {:else if volDisplay < 50}
-            <Volume1 size={14} />
+          {#if cover}
+            <img src={cover} alt="" />
           {:else}
-            <Volume2 size={14} />
+            <Music2 size={22} strokeWidth={1.6} />
           {/if}
         </button>
-        <div class="vol-slider">
-          <div class="vol-rail" aria-hidden="true">
-            <div class="vol-track">
-              <div class="vol-fill" style="width:{volDisplay}%"></div>
+
+        <div class="track-meta">
+          <div class="title" title={ps.currentSongTitle}>{ps.currentSongTitle || '暂无播放曲目'}</div>
+          <div class="artist" title={ps.currentSongArtist}>{ps.currentSongArtist || '点击返回主界面选择歌曲'}</div>
+        </div>
+
+        {#if canFavorite}
+          <button
+            type="button"
+            class="fav-btn"
+            class:active={isFav}
+            onclick={toggleFavorite}
+            disabled={favBusy}
+            title={isFav ? '取消收藏' : '添加到我的收藏'}
+            aria-label={isFav ? '取消收藏' : '添加到我的收藏'}
+            aria-pressed={isFav}
+          >
+            <Heart size={15} fill={isFav ? 'currentColor' : 'none'} />
+          </button>
+        {/if}
+      </div>
+
+      <!-- 全宽精密进度条 -->
+      <div class="scrub-wrap">
+        <div class="scrub-slider" class:disabled={durationSec <= 0}>
+          <div class="scrub-rail" aria-hidden="true">
+            <div class="scrub-track">
+              <div class="scrub-fill" style="width:{barPct}%"></div>
             </div>
-            <div class="vol-thumb" style="left:{volDisplay}%"></div>
+            {#if durationSec > 0}
+              <div class="scrub-thumb" style="left:{barPct}%"></div>
+            {/if}
           </div>
           <input
             type="range"
             min="0"
-            max="100"
+            max={barMax}
             step="1"
-            value={volDisplay}
-            onpointerdown={startVolDrag}
-            oninput={onVolInput}
-            onchange={commitVolDrag}
-            aria-label="音量"
+            value={barVal}
+            disabled={durationSec <= 0}
+            onpointerdown={startSeekDrag}
+            oninput={onSeekInput}
+            onchange={commitSeekDrag}
+            aria-label="播放进度"
           />
         </div>
-        <span class="vol-num t-num">{volDisplay}</span>
+        <div class="time-row t-num">
+          <span>{formatDuration(Math.floor(displaySec))}</span>
+          <span>{formatDuration(Math.floor(durationSec))}</span>
+        </div>
+      </div>
+
+      <!-- 底部均衡控制栏：模式 | 切歌/播放 | 静音/音量（支持滚轮） -->
+      <div class="deck">
+        <div class="deck-left">
+          <button
+            type="button"
+            class="ctl mode-btn"
+            class:active={ps.mode !== 'listLoop'}
+            onclick={cycleMode}
+            title={`播放模式：${modeLabel}（点击切换）`}
+            aria-label={`播放模式：${modeLabel}`}
+          >
+            <ModeIcon size={14} />
+          </button>
+        </div>
+
+        <div class="deck-center">
+          <button
+            type="button"
+            class="ctl nav-btn"
+            onclick={prevTrack}
+            disabled={!hasTrack}
+            title="上一首"
+            aria-label="上一首"
+          >
+            <SkipBack size={16} fill="currentColor" />
+          </button>
+          <button
+            type="button"
+            class="ctl play-btn"
+            onclick={togglePlay}
+            title={ps.playing ? '暂停' : '播放'}
+            aria-label={ps.playing ? '暂停' : '播放'}
+          >
+            {#if ps.playing}
+              <Pause size={18} fill="currentColor" />
+            {:else}
+              <Play size={18} fill="currentColor" class="play-ico" />
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="ctl nav-btn"
+            onclick={nextTrack}
+            disabled={!hasTrack}
+            title="下一首"
+            aria-label="下一首"
+          >
+            <SkipForward size={16} fill="currentColor" />
+          </button>
+        </div>
+
+        <div class="deck-right" onwheel={onVolumeWheel} title="滚轮可快速调节音量">
+          <button
+            type="button"
+            class="ctl vol-btn"
+            class:muted={ps.muted || volDisplay === 0}
+            onclick={toggleMute}
+            title={ps.muted ? '取消静音' : '静音'}
+            aria-label={ps.muted ? '取消静音' : '静音'}
+          >
+            {#if ps.muted || volDisplay === 0}
+              <VolumeX size={14} />
+            {:else if volDisplay < 50}
+              <Volume1 size={14} />
+            {:else}
+              <Volume2 size={14} />
+            {/if}
+          </button>
+          <div class="vol-slider">
+            <div class="vol-rail" aria-hidden="true">
+              <div class="vol-track">
+                <div class="vol-fill" style="width:{volDisplay}%"></div>
+              </div>
+              <div class="vol-thumb" style="left:{volDisplay}%"></div>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={volDisplay}
+              onpointerdown={startVolDrag}
+              oninput={onVolInput}
+              onchange={commitVolDrag}
+              aria-label="音量"
+            />
+          </div>
+          <span class="vol-num t-num">{volDisplay}</span>
+        </div>
       </div>
     </div>
   </div>
-</div>
+{/if}
 
 <style>
+  /* ================= 灵动岛胶囊态 ================= */
+  .island-shell {
+    box-sizing: border-box;
+    width: 100vw;
+    height: 100vh;
+    padding: 8px 10px 10px;
+    background: transparent;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+  }
+
+  .island-pill {
+    position: relative;
+    box-sizing: border-box;
+    width: 100%;
+    height: 40px;
+    padding: 0 7px 0 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-radius: 999px;
+    background:
+      radial-gradient(90% 140% at 8% 50%, color-mix(in srgb, var(--accent) 26%, transparent) 0%, transparent 62%),
+      rgba(11, 13, 19, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.12),
+      0 6px 18px -4px rgba(0, 0, 0, 0.52);
+    color: #f4f5f8;
+    user-select: none;
+    overflow: hidden;
+    cursor: grab;
+    transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+  }
+  .island-pill:active {
+    cursor: grabbing;
+  }
+  .island-pill.is-playing {
+    border-color: color-mix(in srgb, var(--accent) 46%, rgba(255, 255, 255, 0.14));
+  }
+  .island-pill:hover {
+    border-color: color-mix(in srgb, var(--accent) 68%, rgba(255, 255, 255, 0.22));
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      0 8px 22px -4px rgba(0, 0, 0, 0.6);
+  }
+
+  .pill-cover {
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: rgba(255, 255, 255, 0.72);
+    animation: pill-spin 16s linear infinite;
+    animation-play-state: paused;
+  }
+  .pill-cover.spinning {
+    animation-play-state: running;
+    border-color: color-mix(in srgb, var(--accent) 70%, #ffffff 20%);
+  }
+  .pill-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  @keyframes pill-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+
+  .pill-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 1px;
+  }
+  .pill-title {
+    font-size: 12px;
+    font-weight: 650;
+    line-height: 1.2;
+    color: #f8fafc;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pill-sub {
+    font-size: 10px;
+    line-height: 1.15;
+    color: rgba(226, 232, 240, 0.64);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pill-eq {
+    flex-shrink: 0;
+    margin-right: 1px;
+  }
+
+  .pill-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .pill-btn {
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: rgba(255, 255, 255, 0.09);
+    color: rgba(248, 250, 252, 0.88);
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+      transform var(--t-fast) var(--ease);
+  }
+  .pill-btn:hover {
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+  }
+  .pill-btn:active {
+    transform: scale(0.9);
+  }
+  .pill-btn.play {
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+    color: var(--accent-contrast);
+  }
+  .pill-btn.play:hover {
+    filter: brightness(1.08);
+  }
+  .pill-btn :global(.play-ico) {
+    transform: translateX(0.8px);
+  }
+
+  .pill-progress {
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 0;
+    height: 2px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .pill-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
+    transition: width 0.25s linear;
+  }
+
+  /* ================= 展开态完整卡片 ================= */
   .mini-shell {
     box-sizing: border-box;
     width: 100vw;
@@ -553,17 +888,20 @@
     justify-content: space-between;
     gap: 8px;
     padding: 11px 15px 12px;
-    border-radius: 18px;
+    border-radius: 20px;
     border: 1px solid var(--border);
     background:
       radial-gradient(95% 115% at 6% 0%, var(--accent-soft-2) 0%, transparent 56%),
       radial-gradient(85% 95% at 96% 100%, var(--teal-soft) 0%, transparent 54%),
       var(--mini-bg);
-    box-shadow: var(--rim), 0 5px 14px -2px rgba(0, 0, 0, 0.34);
+    box-shadow: var(--rim), 0 8px 22px -4px rgba(0, 0, 0, 0.42);
     color: var(--text);
     user-select: none;
     overflow: hidden;
     transition: border-color var(--t-base) var(--ease);
+  }
+  .mini.is-island {
+    border-radius: 22px;
   }
   .mini.is-pinned {
     border-color: var(--accent-border);

@@ -148,6 +148,9 @@ pub struct QrCheckResult {
     pub message: Option<String>,
 }
 
+/// 后台静默续期周期（3 天）：避免启动频繁请求触发风控，同时防止长期不点刷新导致 token 过期
+const AUTO_REFRESH_INTERVAL_SECS: u64 = 3 * 24 * 3600;
+
 /// 运行时凭据（仅内存）
 #[derive(Debug, Clone, Default)]
 struct Credentials {
@@ -157,6 +160,8 @@ struct Credentials {
     vip_type: Option<i64>,
     /// 刷新登录时服务端下发的 t1（用于后续 login_by_token）
     t1: Option<String>,
+    /// 最近一次登录或成功换发 token 的 Unix 时间戳（秒）
+    token_refreshed_at: Option<u64>,
 }
 
 /// 会话校验结果（返回前端，不含 token）
@@ -549,12 +554,14 @@ impl CommunityAuth {
         let user_name = v.get("user_name").and_then(|x| x.as_str()).map(String::from);
         let vip_type = v.get("vip_type").and_then(|x| x.as_i64());
         let t1 = v.get("t1").and_then(|x| x.as_str()).map(String::from);
+        let token_refreshed_at = v.get("token_refreshed_at").and_then(|x| x.as_u64());
         if let Ok(mut c) = self.creds.write() {
             c.token = token;
             c.user_id = user_id;
             c.user_name = user_name;
             c.vip_type = vip_type;
             c.t1 = t1;
+            c.token_refreshed_at = token_refreshed_at;
         }
         // 明文文件迁移：写加密文件，成功后删掉明文
         if migrating {
@@ -578,6 +585,7 @@ impl CommunityAuth {
             "user_name": c.user_name,
             "vip_type": c.vip_type,
             "t1": c.t1,
+            "token_refreshed_at": c.token_refreshed_at,
             "mid": mid,
             "dfid": dfid,
             "guid": guid,
@@ -720,6 +728,13 @@ impl CommunityAuth {
         (token, user_id, user_name, vip_type)
     }
 
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
     fn save_session(&self, token: &str, user_id: Option<i64>, user_name: Option<String>) {
         if let Ok(mut c) = self.creds.write() {
             c.token = Some(token.to_string());
@@ -727,6 +742,7 @@ impl CommunityAuth {
             c.user_name = user_name;
             c.vip_type = None;
             c.t1 = None;
+            c.token_refreshed_at = Some(Self::now_secs());
         }
         self.persist_session();
     }
@@ -1100,12 +1116,23 @@ impl CommunityAuth {
                 .or_else(|| Some("登录态刷新未成功，本地凭据已保留".to_string()))
         };
         if let Some(ref t) = new_token {
-            self.save_session(t, new_uid.or(Some(uid)), name.clone());
             if let Ok(mut c) = self.creds.write() {
-                c.t1 = loose_str(json.pointer("/data/t1"));
+                c.token = Some(t.clone());
+                if let Some(id) = new_uid.or(Some(uid)) {
+                    c.user_id = Some(id);
+                }
+                if let Some(ref n) = name {
+                    if !n.trim().is_empty() {
+                        c.user_name = Some(n.clone());
+                    }
+                }
                 if vip.is_some() {
                     c.vip_type = vip;
                 }
+                if let Some(t1) = loose_str(json.pointer("/data/t1")) {
+                    c.t1 = Some(t1);
+                }
+                c.token_refreshed_at = Some(Self::now_secs());
             }
             self.persist_session();
         }
@@ -1117,6 +1144,49 @@ impl CommunityAuth {
             vip_type: vip,
             message,
         })
+    }
+
+    /// 判断当前已保存的酷狗会话是否到达定期静默续期窗口
+    pub(crate) fn needs_auto_refresh(&self, now_secs: u64) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let Ok(c) = self.creds.read() else {
+            return false;
+        };
+        if c.token.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
+            return false;
+        }
+        match c.token_refreshed_at {
+            Some(ts) => now_secs.saturating_sub(ts) >= AUTO_REFRESH_INTERVAL_SECS,
+            // 升级前遗留会话没有记录刷新时间，首次联网静默续期一次以建立时间基线
+            None => true,
+        }
+    }
+
+    /// 若达到静默续期窗口则后台换发一次新 token；失败绝不清空本地凭据
+    pub async fn auto_refresh_if_due(&self) -> bool {
+        if !self.needs_auto_refresh(Self::now_secs()) {
+            return false;
+        }
+        self.ensure_device_registered().await;
+        match self.refresh_token().await {
+            Ok(res) if res.success => {
+                eprintln!("[kugou] 后台静默续期成功");
+                true
+            }
+            Ok(res) => {
+                eprintln!(
+                    "[kugou] 后台静默续期未成功（本地会话已保留）：{}",
+                    res.message.as_deref().unwrap_or("未知原因")
+                );
+                false
+            }
+            Err(e) => {
+                eprintln!("[kugou] 后台静默续期异常（本地会话已保留）：{}", e);
+                false
+            }
+        }
     }
 
     /// 拉取当前账号资料：POST /v3/get_my_info（x-router: usercenter.kugou.com）
@@ -1591,5 +1661,55 @@ mod tests {
         assert!(!st.logged_in);
         assert!(!st.valid);
         assert!(st.message.is_some());
+    }
+
+    #[test]
+    fn token_refreshed_at_persists_and_controls_auto_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustmusic_auth_autorefresh_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 未登录不需要自动续期
+        let auth = CommunityAuth::new();
+        auth.init_data_dir(dir.clone());
+        let now = CommunityAuth::now_secs();
+        assert!(!auth.needs_auto_refresh(now));
+
+        // 刚登录保存的会话记录时间戳，短期内不重复续期；满 3 天后触发
+        auth.save_session("fresh-tok", Some(100), Some("alice".into()));
+        assert!(!auth.needs_auto_refresh(now + 3600));
+        assert!(auth.needs_auto_refresh(now + AUTO_REFRESH_INTERVAL_SECS + 5));
+
+        // 重启恢复后仍保留 token_refreshed_at
+        let auth2 = CommunityAuth::new();
+        auth2.init_data_dir(dir.clone());
+        assert!(!auth2.needs_auto_refresh(now + 3600));
+        assert!(auth2.needs_auto_refresh(now + AUTO_REFRESH_INTERVAL_SECS + 5));
+
+        // 禁用社区登录后不再触发自动续期
+        auth2.set_enabled(false);
+        assert!(!auth2.needs_auto_refresh(now + AUTO_REFRESH_INTERVAL_SECS + 5));
+
+        // 升级前老会话无 token_refreshed_at 时应触发一次静默续期
+        let legacy_dir = std::env::temp_dir().join(format!(
+            "rustmusic_auth_legacy_ts_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&legacy_dir);
+        let _ = std::fs::create_dir_all(&legacy_dir);
+        std::fs::write(
+            legacy_dir.join("kugou_session.json"),
+            r#"{"token":"old-tok","user_id":11,"user_name":"old","mid":"M2","dfid":"D2","guid":"G2"}"#,
+        )
+        .unwrap();
+        let auth3 = CommunityAuth::new();
+        auth3.init_data_dir(legacy_dir.clone());
+        assert!(auth3.needs_auto_refresh(now));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&legacy_dir);
     }
 }

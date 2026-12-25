@@ -69,9 +69,55 @@ export interface ScanResult {
   cancelled: boolean;
 }
 
+export type LyricFormat =
+  | 'lrc'
+  | 'enhancedLrc'
+  | 'ttml'
+  | 'yrc'
+  | 'krc'
+  | 'plainText'
+  | { unknown: string };
+
+export type LyricSource =
+  | 'localFile'
+  | 'embeddedTag'
+  | 'remoteKugou'
+  | 'remoteNetease'
+  | 'userImported'
+  | 'userEdited'
+  | 'unknown';
+
+export interface LyricMetadata {
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  lyricist: string | null;
+  by: string | null;
+  version: string | null;
+  language: string | null;
+  sourceLabel: string | null;
+  offsetMs: number;
+  unknownTags: [string, string][];
+}
+
+export interface LyricWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+}
+
 export interface LyricLine {
   timeMs: number;
+  endMs?: number | null;
   text: string;
+  language?: string | null;
+  words?: LyricWord[];
+  isWordTimed?: boolean;
+  translation?: string | null;
+  translations?: Record<string, string>;
+  agent?: string | null;
+  isBackground?: boolean;
 }
 
 export interface Lyrics {
@@ -79,6 +125,101 @@ export interface Lyrics {
   title: string | null;
   artist: string | null;
   offsetMs: number;
+  format?: LyricFormat;
+  source?: LyricSource;
+  sourcePath?: string | null;
+  metadata?: LyricMetadata;
+  hasWordTiming?: boolean;
+  hasTranslation?: boolean;
+  availableLanguages?: string[];
+  translationSource?: string | null;
+  translationPath?: string | null;
+  warnings?: string[];
+}
+
+export interface AudioTagSummary {
+  path: string;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  lyricist: string | null;
+  language: string | null;
+  year: number | null;
+  trackNumber: number | null;
+  hasEmbeddedLyrics: boolean;
+  embeddedLyricsFormat: LyricFormat | null;
+  embeddedLyricsPreview: string | null;
+}
+
+export interface LocalLyricCandidate {
+  path: string;
+  fileName: string;
+  format: string;
+  title: string | null;
+  artist: string | null;
+  lineCount: number;
+  hasWordTiming: boolean;
+  hasTranslation: boolean;
+}
+
+export type BilingualMode =
+  | 'original'
+  | 'translation'
+  | 'originalTop'
+  | 'translationTop'
+  | 'dual';
+
+export type LyricAlignment = 'left' | 'center' | 'right';
+export type LyricAnimationStyle = 'karaoke' | 'glow' | 'step';
+export type DesktopLyricsOrientation = 'horizontal' | 'vertical';
+
+export interface LyricDisplaySettings {
+  bilingualMode: BilingualMode;
+  showTranslation: boolean;
+  preferredLang: string;
+  originalFontSize: number;
+  translationFontSize: number;
+  originalFontFamily: string;
+  translationFontFamily: string;
+  originalColor: string;
+  highlightColor: string;
+  translationColor: string;
+  originalOpacity: number;
+  translationOpacity: number;
+  lineSpacing: number;
+  alignment: LyricAlignment;
+  animationStyle: LyricAnimationStyle;
+  animationSpeed: number;
+  wordByWordEnabled: boolean;
+}
+
+export interface DesktopLyricsConfig {
+  enabled: boolean;
+  locked: boolean;
+  clickThrough: boolean;
+  x: number | null;
+  y: number | null;
+  width: number;
+  height: number;
+  fontFamily: string;
+  fontSize: number;
+  translationFontSize: number;
+  textColor: string;
+  highlightColor: string;
+  translationColor: string;
+  bgOpacity: number;
+  shadowEnabled: boolean;
+  strokeEnabled: boolean;
+  strokeColor: string;
+  alignment: LyricAlignment;
+  lineSpacing: number;
+  displayLines: 1 | 2 | 3;
+  bilingualMode: BilingualMode;
+  showSongInfo: boolean;
+  showProgress: boolean;
+  animationStyle: LyricAnimationStyle;
+  animationSpeed: number;
+  orientation: DesktopLyricsOrientation;
 }
 
 export type SourceType = 'local' | 'remote';

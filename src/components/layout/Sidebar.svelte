@@ -137,6 +137,15 @@
     width: 66px;
     padding: 6px 8px;
   }
+  @media (max-width: 620px) {
+    .sidebar.collapsed {
+      width: 52px;
+      padding: 6px 5px;
+    }
+    .sidebar.collapsed .nav-item {
+      height: 36px;
+    }
+  }
   .sidebar.collapsed .nav-group + .nav-group {
     margin-top: 10px;
     padding-top: 10px;

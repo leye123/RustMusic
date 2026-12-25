@@ -49,5 +49,20 @@ pub fn register_hotkeys(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
             }
         },
     )?;
+    // 单独注册桌面歌词快捷键（可选，冲突时不影响核心播放快捷键）
+    let _ = app.global_shortcut().on_shortcuts(
+        ["Ctrl+Alt+KeyL", "Ctrl+Alt+Shift+KeyL"],
+        |app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent| {
+            if event.state() != ShortcutState::Pressed {
+                return;
+            }
+            let id = shortcut.to_string();
+            if id.contains("Shift") {
+                crate::system::desktop_lyrics::spawn_toggle_click_through(app);
+            } else {
+                crate::system::desktop_lyrics::spawn_toggle(app);
+            }
+        },
+    );
     Ok(())
 }

@@ -8,6 +8,7 @@ pub mod hotkey;
 pub mod secure;
 pub mod sleep_timer;
 pub mod mini;
+pub mod desktop_lyrics;
 pub mod lifecycle;
 pub mod state_sync;
 pub mod tray;

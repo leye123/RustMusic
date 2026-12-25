@@ -43,6 +43,13 @@ export interface SaveToPlaylistOption {
   newName?: string | null;
 }
 
+export interface MiniModeState {
+  /** 是否处于灵动岛模式（主窗口隐藏，仅保留顶部灵动岛） */
+  island: boolean;
+  /** 灵动岛当前是否展开为完整卡片（非灵动岛模式恒为 true） */
+  expanded: boolean;
+}
+
 export interface CloudShufflePlayResult {
   playerState: PlayerState;
   queuedCount: number;
@@ -60,6 +67,31 @@ export const playerApi = {
   /** 当前播放歌曲的完整信息（收藏 / 加入歌单需要来源与远端标识） */
   async getCurrentSong(): Promise<Song | null> {
     return invoke('get_current_song');
+  },
+
+  /** 切入灵动岛迷你播放器模式（隐藏主窗口，仅保留顶部灵动岛胶囊） */
+  async enterMiniIsland(): Promise<MiniModeState> {
+    return invoke('mini_enter_island');
+  },
+
+  /** 退出灵动岛模式（showMain=true 时恢复主窗口） */
+  async exitMiniIsland(showMain = true): Promise<void> {
+    return invoke('mini_exit_island', { showMain });
+  },
+
+  /** 展开或收起灵动岛卡片 */
+  async setMiniExpanded(expanded: boolean): Promise<MiniModeState> {
+    return invoke('mini_set_expanded', { expanded });
+  },
+
+  /** 查询当前迷你播放器模式 */
+  async getMiniMode(): Promise<MiniModeState> {
+    return invoke('mini_get_mode');
+  },
+
+  /** 监听灵动岛模式 / 展开态变更 */
+  onMiniMode(callback: (mode: MiniModeState) => void): Promise<() => void> {
+    return listen<MiniModeState>('mini-mode', (event) => callback(event.payload));
   },
 
   /** 迷你播放器：拖动进度条时告诉后端"正在交互"，避免被自动隐藏 */

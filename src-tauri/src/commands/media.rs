@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::database::repositories::{lyric_offset_repo, song_repo, sync_repo};
-use crate::lyrics::{load_lyrics, Lyrics};
+use crate::lyrics::Lyrics;
 use crate::state::AppState;
 
 /// 歌词负缓存（"上次没拿到歌词"）的有效期：24 小时
@@ -29,47 +29,10 @@ fn negative_cache_is_fresh(path: &Path, ttl_secs: u64) -> bool {
     now_secs().saturating_sub(stamp) < ttl_secs
 }
 
-/// 根据歌曲 id 加载歌词。
-/// - 本地歌曲：读取同名 .lrc
-/// - 云端歌曲（负数 id 或已物化进 songs 表的云曲目）：在线搜索歌词并缓存为 LRC
+/// 根据歌曲 id 加载统一歌词（含用户绑定、本地多格式/内嵌标签、云端逐字/双语与手动翻译覆盖）。
 #[tauri::command]
 pub async fn get_lyrics(state: State<'_, AppState>, song_id: i64) -> Result<Lyrics, String> {
-    let track = if song_id >= 0 {
-        let song = {
-            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-            song_repo::get_by_ids(&conn, &[song_id])
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .next()
-        };
-        let Some(song) = song else {
-            return Ok(Lyrics::empty());
-        };
-        if let Some(p) = song.local_path {
-            return Ok(load_lyrics(Path::new(&p)));
-        }
-        // 已物化进本地歌单的云端曲目：沿 (provider_id, remote_id) 查远端记录以拉取在线歌词
-        match (song.provider_id.as_deref(), song.remote_id.as_deref()) {
-            (Some(pid), Some(rid)) => {
-                let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-                sync_repo::find_remote_track(&conn, pid, rid).map_err(|e| e.to_string())?
-            }
-            _ => return Ok(Lyrics::empty()),
-        }
-    } else {
-        let row_id = -1_000_000 - song_id;
-        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        sync_repo::find_remote_track_by_row_id(&conn, row_id).map_err(|e| e.to_string())?
-    };
-    let Some(track) = track else {
-        return Ok(Lyrics::empty());
-    };
-
-    let text = fetch_or_load_remote_lrc_text(&state, &track).await;
-    match text {
-        Some(lrc) => Ok(crate::lyrics::lrc::parse(&lrc)),
-        None => Ok(Lyrics::empty()),
-    }
+    crate::lyrics::manager::load_song_lyrics(&state, song_id).await
 }
 
 /// 读取或在线拉取单首云端曲目的原始 LRC 文本（命中缓存零请求；成功写入缓存，失败写 24h 负缓存）。
@@ -418,9 +381,10 @@ pub fn get_lyric_offset(state: State<'_, AppState>, song_id: i64) -> Result<i64,
     lyric_offset_repo::get(&conn, song_id).map_err(|e| e.to_string())
 }
 
-/// 保存歌词时间轴偏移（毫秒），返回实际写入的值（已限幅）。
+/// 保存歌词时间轴偏移（毫秒），返回实际写入的值（已限幅），并跨窗口广播同步给悬浮歌词。
 #[tauri::command]
 pub fn set_lyric_offset(
+    app: AppHandle,
     state: State<'_, AppState>,
     song_id: i64,
     offset_ms: i64,
@@ -429,6 +393,10 @@ pub fn set_lyric_offset(
     let offset = offset_ms.clamp(-30_000, 30_000);
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
     lyric_offset_repo::set(&conn, song_id, offset).map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "lyric-offset-changed",
+        serde_json::json!({ "songId": song_id, "offsetMs": offset }),
+    );
     Ok(offset)
 }
 

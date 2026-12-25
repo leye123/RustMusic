@@ -1,6 +1,6 @@
 [package]
 name = "rustmusic"
-version = "0.7.6"
+version = "0.8.0"
 description = "RustMusic - 轻量级桌面音乐播放器"
 authors = ["RustMusic"]
 edition = "2021"
@@ -43,6 +43,7 @@ rustfft = "6.4"
 # Phase 5: 歌词与封面
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.23"
+flate2 = "1"
 
 # Phase 6: Provider 架构
 async-trait = "0.1"
