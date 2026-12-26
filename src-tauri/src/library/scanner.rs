@@ -93,7 +93,7 @@ impl Scanner {
         let _busy_guard = BusyGuard(self.busy.clone());
         self.cancel.store(false, Ordering::SeqCst);
 
-        let (dirs, fingerprints, hidden) = {
+        let (dirs, raw_fingerprints, raw_hidden) = {
             let conn = self.db.conn.lock().map_err(|e| e.to_string())?;
             (
                 directory_repo::list_directories(&conn).map_err(|e| e.to_string())?,
@@ -103,6 +103,15 @@ impl Scanner {
                     .unwrap_or_default(),
             )
         };
+        // Windows 路径大小写与斜杠分隔符不敏感：统一归一化键避免重扫误判
+        let fingerprints: std::collections::HashMap<String, (i64, i64)> = raw_fingerprints
+            .into_iter()
+            .map(|(k, v)| (normalize_path_key(&k), v))
+            .collect();
+        let hidden: HashSet<String> = raw_hidden
+            .into_iter()
+            .map(|p| normalize_path_key(&p))
+            .collect();
         let roots: Vec<String> = dirs.into_iter().filter(|d| d.enabled).map(|d| d.path).collect();
 
         let mut progress = ScanProgress::default();
@@ -110,8 +119,26 @@ impl Scanner {
         let mut updated = 0u64;
         let mut skipped = 0u64;
         let mut errors = 0u64;
-        // 本次扫描实际见到的文件路径，用于精确识别被删除的文件
+        // 本次扫描实际见到的文件路径（归一化键），用于精确识别被删除的文件
         let mut seen_paths: HashSet<String> = HashSet::new();
+        // 批量写库缓冲：按 200 首分批提交事务，将万首首次扫描从上万次独立 WAL fsync 压到几十次，同时每批释放锁保持 UI 响应
+        const UPSERT_BATCH_SIZE: usize = 200;
+        let mut pending_upserts: Vec<(Song, String)> = Vec::with_capacity(UPSERT_BATCH_SIZE);
+        let flush_batch = |batch: &mut Vec<(Song, String)>, errors: &mut u64| -> Result<(), String> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let conn = self.db.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            for (song, path_str) in batch.drain(..) {
+                if let Err(e) = song_repo::upsert_local(&tx, &song) {
+                    *errors += 1;
+                    eprintln!("[scanner] upsert failed for {}: {}", path_str, e);
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(())
+        };
         // 本次真正完成遍历的根目录：只有这些目录下的「未见到文件」才能判定为已删除。
         // 目录暂时不可用（外接盘未插、网络盘断开、目录被改名）时不能参与清理，
         // 否则其下歌曲会被误删，并因 ON DELETE CASCADE 连带丢掉收藏/歌单/播放历史。
@@ -149,13 +176,14 @@ impl Scanner {
                 }
 
                 let path_str = entry.path().to_string_lossy().to_string();
+                let path_key = normalize_path_key(&path_str);
                 // 被用户移除过的路径不再自动导入（否则目录监听/下次扫描会把歌加回来）
-                if hidden.contains(&path_str) {
+                if hidden.contains(&path_key) {
                     continue;
                 }
                 progress.current_path = path_str.clone();
                 progress.scanned += 1;
-                seen_paths.insert(path_str.clone());
+                seen_paths.insert(path_key.clone());
 
                 // 读取文件指纹（mtime + size）
                 let (mtime, size) = match std::fs::metadata(entry.path()) {
@@ -173,7 +201,7 @@ impl Scanner {
                 };
 
                 // 增量判断：从内存指纹快照比对（避免每首歌查询数据库）
-                let existing = fingerprints.get(&path_str).copied();
+                let existing = fingerprints.get(&path_key).copied();
 
                 let song: Song = match existing {
                     Some((em, es)) if em == mtime && es == size => {
@@ -209,20 +237,19 @@ impl Scanner {
                 };
 
                 progress.found += 1;
-                {
-                    let conn = self.db.conn.lock().map_err(|e| e.to_string())?;
-                    if let Err(e) = song_repo::upsert_local(&conn, &song) {
-                        errors += 1;
-                        eprintln!("[scanner] upsert failed for {}: {}", path_str, e);
-                    }
+                pending_upserts.push((song, path_str));
+                if pending_upserts.len() >= UPSERT_BATCH_SIZE {
+                    flush_batch(&mut pending_upserts, &mut errors)?;
                 }
                 on_progress(progress.clone());
             }
+            flush_batch(&mut pending_upserts, &mut errors)?;
             // 该根目录已完整遍历（未取消），允许参与后续的精确清理
             if !self.cancel.load(Ordering::SeqCst) {
                 scanned_roots.push(root.clone());
             }
         }
+        flush_batch(&mut pending_upserts, &mut errors)?;
 
         // 清理失效记录。仅在扫描完整完成（未被取消）时执行，避免误删。
         let removed = if !self.cancel.load(Ordering::SeqCst) && !roots.is_empty() {
@@ -239,7 +266,7 @@ impl Scanner {
                 let stale_ids: Vec<i64> = in_dirs
                     .into_iter()
                     .filter_map(|(id, path)| {
-                        if seen_paths.contains(&path) {
+                        if seen_paths.contains(&normalize_path_key(&path)) {
                             return None;
                         }
                         // 遍历出错的目录下的歌曲保护，避免权限/IO 抖动导致误删
@@ -249,7 +276,7 @@ impl Scanner {
                         Some(id)
                     })
                     .collect();
-                removed += song_repo::delete_songs_by_ids(&conn, &stale_ids)
+                removed += song_repo::delete_songs_and_orphans(&conn, &stale_ids)
                     .map(|n| n as u64)
                     .unwrap_or(0);
             }
@@ -274,13 +301,25 @@ impl Scanner {
     }
 }
 
+/// 归一化路径比较键：统一斜杠，Windows 下同时转小写以匹配 NTFS/FAT 大小写不敏感语义
+fn normalize_path_key(path: &str) -> String {
+    let unified = path.replace('\\', "/");
+    if cfg!(windows) {
+        unified.to_lowercase()
+    } else {
+        unified
+    }
+}
+
 /// path 是否位于 dir 目录内（带分隔符边界，避免 `C:/a` 误判 `C:/ab`）。
 fn is_under_dir(path: &str, dir: &str) -> bool {
-    let base = dir.trim_end_matches(['/', '\\']);
-    if base.is_empty() || !path.starts_with(base) || path.len() <= base.len() {
+    let p_norm = normalize_path_key(path);
+    let base = normalize_path_key(dir);
+    let base = base.trim_end_matches('/');
+    if base.is_empty() || !p_norm.starts_with(base) || p_norm.len() <= base.len() {
         return false;
     }
-    matches!(path.as_bytes()[base.len()], b'/' | b'\\')
+    p_norm.as_bytes()[base.len()] == b'/'
 }
 
 #[cfg(test)]

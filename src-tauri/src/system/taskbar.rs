@@ -186,10 +186,7 @@ fn rebuild(hwnd: HWND) -> bool {
         if let Ok(mut slot) = STATE.lock() {
             *slot = Some(state);
         }
-        if !added {
-            return false;
-        }
-        true
+        added
     }
 }
 
@@ -208,13 +205,15 @@ unsafe fn add_buttons(state: &TaskbarState) -> windows::core::Result<()> {
 }
 
 fn make_button(id: u32, icon: HICON, tip: &str, enabled: bool) -> THUMBBUTTON {
-    let mut button = THUMBBUTTON::default();
-    button.dwMask = THB_ICON | THB_TOOLTIP | THB_FLAGS;
-    button.iId = id;
-    button.hIcon = icon;
-    button.dwFlags = if enabled { THBF_ENABLED } else { THBF_DISABLED };
     let mut tip_utf16: Vec<u16> = tip.encode_utf16().take(259).collect();
     tip_utf16.resize(260, 0);
+    let mut button = THUMBBUTTON {
+        dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
+        iId: id,
+        hIcon: icon,
+        dwFlags: if enabled { THBF_ENABLED } else { THBF_DISABLED },
+        ..Default::default()
+    };
     button.szTip.copy_from_slice(&tip_utf16);
     button
 }

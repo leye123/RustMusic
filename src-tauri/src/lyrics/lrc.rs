@@ -364,7 +364,7 @@ pub fn parse(text: &str) -> Lyrics {
     // 合并常见同时间戳双语 LRC（同一毫秒连续两行，前行为原文、后行为翻译）
     let mut merged: Vec<LyricLine> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let should_attach_translation = merged.last().map_or(false, |prev| {
+        let should_attach_translation = merged.last().is_some_and(|prev| {
             prev.time_ms == entry.time_ms
                 && !prev.text.is_empty()
                 && !entry.text.is_empty()

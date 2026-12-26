@@ -314,8 +314,7 @@ impl<'a> XmlCursor<'a> {
                         break;
                     }
                 }
-                if rest.starts_with("<![CDATA[") {
-                    let after = &rest[9..];
+                if let Some(after) = rest.strip_prefix("<![CDATA[") {
                     if let Some(end) = after.find("]]>") {
                         children.push(XmlNode::Text(after[..end].to_string()));
                         self.pos += 9 + end + 3;

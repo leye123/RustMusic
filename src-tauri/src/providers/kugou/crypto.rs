@@ -65,7 +65,7 @@ fn derive_key_iv(key: Option<&str>, iv: Option<&str>) -> (Vec<u8>, Vec<u8>, Opti
             let md5_key = md5_hex(&temp); // 32 位 hex，作为 32 字节 UTF-8 密钥（AES-256）
             (
                 md5_key.as_bytes().to_vec(),
-                md5_key[16..].as_bytes().to_vec(),
+                md5_key.as_bytes()[16..].to_vec(),
                 Some(temp),
             )
         }

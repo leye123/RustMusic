@@ -103,13 +103,28 @@ fn desired_dirs(app: &AppHandle) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// 判断文件系统事件是否涉及音频文件或子目录结构变动：
+/// 过滤掉 `.lrc`/`.krc`/`.jpg`/`desktop.ini`/`Thumbs.db` 等非音频伴随文件写入，
+/// 避免用户导出/自动缓存同目录歌词时无谓触发全库递归重扫。
+fn event_affects_audio_library(event: &notify::Event) -> bool {
+    if !(event.kind.is_create() || event.kind.is_modify() || event.kind.is_remove()) {
+        return false;
+    }
+    if event.paths.is_empty() {
+        return true;
+    }
+    event.paths.iter().any(|p| {
+        super::metadata::is_supported(p) || p.extension().is_none() || p.is_dir()
+    })
+}
+
 fn run(app: AppHandle) {
     let (tx, rx) = mpsc::channel::<()>();
     let mut watcher = match notify::recommended_watcher(
         move |res: notify::Result<notify::Event>| {
-            // 只关心文件层面的增删改；访问/元数据噪声一律忽略
+            // 只关心音频文件或目录层面的增删改；歌词/封面伴随文件与元数据噪声一律忽略
             if let Ok(event) = res {
-                if event.kind.is_create() || event.kind.is_modify() || event.kind.is_remove() {
+                if event_affects_audio_library(&event) {
                     let _ = tx.send(());
                 }
             }
@@ -264,5 +279,21 @@ mod tests {
         let got = rx.recv_timeout(Duration::from_secs(10)).is_ok();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got, "写入文件后应收到监听事件");
+    }
+
+    #[test]
+    fn event_filter_ignores_lyrics_and_images_but_keeps_audio_and_dirs() {
+        use notify::event::{CreateKind, EventKind};
+
+        let mk = |path: &str| {
+            notify::Event::new(EventKind::Create(CreateKind::File)).add_path(PathBuf::from(path))
+        };
+        assert!(event_affects_audio_library(&mk("C:/Music/track.flac")));
+        assert!(event_affects_audio_library(&mk("C:/Music/track.MP3")));
+        assert!(event_affects_audio_library(&mk("C:/Music/NewAlbumFolder")));
+        assert!(!event_affects_audio_library(&mk("C:/Music/track.krc")));
+        assert!(!event_affects_audio_library(&mk("C:/Music/track.lrc")));
+        assert!(!event_affects_audio_library(&mk("C:/Music/cover.jpg")));
+        assert!(!event_affects_audio_library(&mk("C:/Music/Thumbs.db")));
     }
 }

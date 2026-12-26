@@ -154,10 +154,10 @@ fn low_memory_flag_paths() -> Vec<std::path::PathBuf> {
 /// - 未配置/缺失标记文件时**默认返回 `true`（默认关闭 GPU 硬件加速，低内存优先）**；
 /// - 仅当用户显式开启 GPU 硬件加速写入 `"0"` / `"false"` 时返回 `false`。
 pub(crate) fn parse_low_memory_flag_content(content: Option<&str>) -> bool {
-    match content.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(ref v) if v == "0" || v == "false" => false,
-        _ => true,
-    }
+    !matches!(
+        content.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false")
+    )
 }
 
 /// 在创建首个 WebView2 窗口前调用：读取低内存标记并注入 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`

@@ -245,7 +245,10 @@
   );
 
   // ---- 收藏 / 加入歌单 / 一键导出 ----
+  let isFav = $state(false);
+  let favBusy = $state(false);
   let favDone = $state(false);
+  let favLookupSeq = 0;
   let exporting = $state(false);
   let pickerSongs = $state<Song[] | null>(null);
   let barToast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -265,33 +268,73 @@
     }
   }
 
+  function providerDisplayName(providerId?: string | null): string {
+    if (providerId === 'netease') return '网易云音乐';
+    if (providerId === 'kugou') return '酷狗音乐';
+    return '对应云音乐';
+  }
+
+  $effect(() => {
+    const id = ps.currentSongId;
+    const seq = ++favLookupSeq;
+    if (id === null || id <= 0) {
+      isFav = false;
+      return;
+    }
+    void (async () => {
+      try {
+        const song = await playerApi.getCurrentSong();
+        if (seq !== favLookupSeq) return;
+        if (!song || song.sourceType !== 'local') {
+          isFav = false;
+          return;
+        }
+        const liked = await manageApi.isFavorite(id);
+        if (seq === favLookupSeq) isFav = liked;
+      } catch {
+        if (seq === favLookupSeq) isFav = false;
+      }
+    })();
+  });
+
   async function addFavorite() {
+    if (favBusy) return;
     const song = await currentSong();
     if (!song) {
       notify('err', '当前没有可收藏的歌曲');
       return;
     }
     if (song.sourceType === 'remote') {
-      notify('err', '云端歌曲请在酷狗客户端收藏；可用右侧按钮「收藏到歌单」');
+      const platform = providerDisplayName(song.providerId);
+      notify('err', `云端歌曲请在${platform}客户端收藏；可用右侧按钮「加入歌单」保存到本地`);
       return;
     }
+    favBusy = true;
     try {
-      const res = await manageApi.favoriteSongs([song]);
-      if (res.added > 0) {
-        favDone = true;
-        if (favTimer) clearTimeout(favTimer);
-        favTimer = setTimeout(() => {
-          favDone = false;
-          favTimer = null;
-        }, 1600);
-        notify('ok', `已收藏：${song.title}`);
-      } else if (res.skipped > 0) {
-        notify('ok', `已在收藏中：${song.title}`);
+      if (isFav) {
+        await manageApi.removeFavorite(song.id);
+        isFav = false;
+        favDone = false;
+        notify('ok', `已取消本地收藏：${song.title}`);
       } else {
-        notify('err', `收藏失败：${song.title}`);
+        const res = await manageApi.favoriteSongs([song]);
+        isFav = true;
+        if (res.added > 0) {
+          favDone = true;
+          if (favTimer) clearTimeout(favTimer);
+          favTimer = setTimeout(() => {
+            favDone = false;
+            favTimer = null;
+          }, 1600);
+          notify('ok', `已收藏：${song.title}`);
+        } else {
+          notify('ok', `已在收藏中：${song.title}`);
+        }
       }
     } catch (e) {
-      notify('err', `收藏失败：${String(e)}`);
+      notify('err', `收藏操作失败：${String(e)}`);
+    } finally {
+      favBusy = false;
     }
   }
 
@@ -540,13 +583,13 @@
     <div class="track-ops">
       <button
         class="icon-btn fav-btn"
-        class:is-active={favDone}
+        class:is-active={isFav || favDone}
         onclick={addFavorite}
-        disabled={ps.currentSongId === null}
-        title={favDone ? '已加入收藏' : '添加到收藏'}
-        aria-label="添加到收藏"
+        disabled={ps.currentSongId === null || favBusy}
+        title={isFav ? '取消本地收藏' : '添加到本地收藏'}
+        aria-label={isFav ? '取消本地收藏' : '添加到本地收藏'}
       >
-        {#if favDone}<Check size={16} />{:else}<Heart size={16} />{/if}
+        {#if favDone}<Check size={16} />{:else}<Heart size={16} fill={isFav ? 'currentColor' : 'none'} />{/if}
       </button>
       <button
         class="icon-btn"

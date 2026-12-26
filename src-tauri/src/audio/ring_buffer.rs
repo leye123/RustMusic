@@ -55,9 +55,9 @@ impl PcmRingBuffer {
         let read = self.read_seq.load(Ordering::Acquire);
         let free = self.capacity() - write.saturating_sub(read);
         let n = free.min(data.len());
-        for i in 0..n {
+        for (i, &sample) in data.iter().take(n).enumerate() {
             let idx = (write + i) & self.mask;
-            self.slots[idx].store(data[i].to_bits(), Ordering::Relaxed);
+            self.slots[idx].store(sample.to_bits(), Ordering::Relaxed);
         }
         if n > 0 {
             // Release 保证槽位写入对消费者可见
@@ -78,10 +78,10 @@ impl PcmRingBuffer {
         let write = self.write_seq.load(Ordering::Acquire);
         let available = write.saturating_sub(read);
         let n = available.min(out.len());
-        for i in 0..n {
+        for (i, slot) in out.iter_mut().take(n).enumerate() {
             let idx = (read + i) & self.mask;
             let bits = self.slots[idx].load(Ordering::Relaxed);
-            out[i] = f32::from_bits(bits);
+            *slot = f32::from_bits(bits);
         }
         if n > 0 {
             if self

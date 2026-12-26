@@ -32,8 +32,10 @@ const DOWNLOAD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 const MIN_AUDIO_BYTES: u64 = 1024;
 /// 单首曲目下载上限：防止异常地址（或被劫持的响应）把内存与磁盘撑爆
 const MAX_AUDIO_BYTES: u64 = 200 * 1024 * 1024;
-/// 音频缓存总容量上限：超出后按修改时间从旧到新淘汰
+/// 音频缓存总容量上限：超出后按最近访问/修改时间从旧到新淘汰（2 GiB）
 pub(crate) const MAX_AUDIO_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 云端封面缓存总容量上限：超出后自动按修改时间淘汰最旧封面（512 MiB）
+const MAX_COVER_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 /// `.part` 残留超过这个时间就视为死文件（正在下载的 `.part` 不会被误删）
 const STALE_PART_SECS: u64 = 24 * 60 * 60;
 
@@ -101,6 +103,14 @@ pub(crate) fn cached_audio_is_decodable(path: &Path) -> bool {
 /// 响应体开头是否是错误页（HTML / JSON），而不是音频数据
 fn looks_like_error_page(head: &[u8]) -> bool {
     head.starts_with(b"<") || head.starts_with(b"<!DOCTYPE") || head.starts_with(b"{")
+}
+
+/// 命中缓存时刷新文件修改时间，使 `enforce_audio_cache_limit` 按真实最近播放（真 LRU）淘汰，
+/// 避免高频常听的老缓存因最初下载时间早而被优先误删。
+pub(crate) fn touch_cached_file(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
 }
 
 /// 取出某个 hash 已缓存的有效音频；顺带删除同名但无效的文件。
@@ -1124,6 +1134,7 @@ pub async fn ensure_cached_audio_with_quality_async(
     // 先查本地缓存（按目标音质隔离）：命中就不发任何网络请求。
     if let Some(hit) = take_valid_cached_audio(cache_root, &stem) {
         if cached_audio_is_decodable(&hit) {
+            touch_cached_file(&hit);
             return Ok(hit);
         }
         eprintln!(
@@ -1237,13 +1248,27 @@ pub async fn download_cover(url: &str, file: &Path) -> Result<()> {
     if bytes.len() < 256 {
         return Err(ProviderError::Other("封面数据为空".into()));
     }
-    let part = file.with_extension("part");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COVER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = COVER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("cover");
+    let part = file.with_file_name(format!("{}.{}.part", stem, seq));
     tokio::fs::write(&part, &bytes)
         .await
         .map_err(|e| ProviderError::Other(format!("写入封面缓存失败: {}", e)))?;
-    tokio::fs::rename(&part, file)
-        .await
-        .map_err(|e| ProviderError::Other(format!("保存封面缓存失败: {}", e)))?;
+    if let Err(e) = tokio::fs::rename(&part, file).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        if !std::fs::metadata(file).map(|m| m.len() > 0).unwrap_or(false) {
+            return Err(ProviderError::Other(format!("保存封面缓存失败: {}", e)));
+        }
+    }
+    // 每新下载 32 张封面触发一次容量巡检，避免封面目录无限膨胀且保持日常零开销
+    if seq % 32 == 0 {
+        if let Some(parent) = file.parent() {
+            enforce_audio_cache_limit(parent, file, MAX_COVER_CACHE_BYTES);
+        }
+    }
     Ok(())
 }
 

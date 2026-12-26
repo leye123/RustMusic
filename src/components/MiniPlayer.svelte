@@ -52,8 +52,9 @@
   // ---- 桌面固定状态 ----
   let pinned = $state(false);
 
-  // ---- 本地收藏快捷状态 ----
+  // ---- 本地收藏快捷状态（仅针对纯本地音频启用，排除已物化进歌单的云端曲目） ----
   let isFav = $state(false);
+  let isLocalSong = $state(false);
   let favBusy = $state(false);
   let favSeq = 0;
 
@@ -61,22 +62,34 @@
     const id = ps.currentSongId;
     const seq = ++favSeq;
     if (id === null || id <= 0) {
+      isLocalSong = false;
       isFav = false;
       return;
     }
-    manageApi
-      .isFavorite(id)
-      .then((res) => {
+    void (async () => {
+      try {
+        const song = await playerApi.getCurrentSong();
+        if (seq !== favSeq) return;
+        if (!song || song.sourceType !== 'local') {
+          isLocalSong = false;
+          isFav = false;
+          return;
+        }
+        isLocalSong = true;
+        const res = await manageApi.isFavorite(id);
         if (seq === favSeq) isFav = res;
-      })
-      .catch(() => {
-        if (seq === favSeq) isFav = false;
-      });
+      } catch {
+        if (seq === favSeq) {
+          isLocalSong = false;
+          isFav = false;
+        }
+      }
+    })();
   });
 
   async function toggleFavorite() {
     const id = ps.currentSongId;
-    if (id === null || id <= 0 || favBusy) return;
+    if (id === null || id <= 0 || !isLocalSong || favBusy) return;
     favBusy = true;
     const next = !isFav;
     isFav = next;
@@ -204,7 +217,7 @@
   }
 
   // ---- 播放模式 ----
-  const MODE_ORDER: PlayMode[] = ['listLoop', 'singleLoop', 'shuffle', 'sequential'];
+  const MODE_ORDER: PlayMode[] = ['listLoop', 'sequential', 'singleLoop', 'shuffle'];
   const MODE_ICON = { sequential: ArrowRightLeft, listLoop: Repeat, singleLoop: Repeat1, shuffle: Shuffle };
   const MODE_LABEL: Record<PlayMode, string> = {
     sequential: '顺序播放',
@@ -303,7 +316,7 @@
   const barPct = $derived(durationSec > 0 ? Math.min(100, (barVal / barMax) * 100) : 0);
   const volDisplay = $derived(volDragging ? volValue : ps.muted ? 0 : ps.volume);
   const isHiRes = $derived(ps.sampleRate >= 48000 || ps.bitsPerSample >= 24);
-  const canFavorite = $derived(ps.currentSongId !== null && ps.currentSongId > 0);
+  const canFavorite = $derived(isLocalSong && ps.currentSongId !== null && ps.currentSongId > 0);
   const hasTrack = $derived(ps.currentSongId !== null);
 
   onMount(() => {

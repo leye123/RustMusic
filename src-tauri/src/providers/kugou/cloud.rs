@@ -222,7 +222,7 @@ fn push_new(
 
 /// 按平台 sort 还原歌单顺序（接口返回的是轮转顺序，不能直接当顺序用）。
 /// 没有 sort 的条目保持相对顺序排在后面。
-fn sort_by_platform_order(out: &mut Vec<(Option<i64>, RemoteTrack)>) {
+fn sort_by_platform_order(out: &mut [(Option<i64>, RemoteTrack)]) {
     let with_sort = out.iter().filter(|(s, _)| s.is_some()).count();
     if with_sort * 2 < out.len() {
         return; // sort 字段基本缺失：保持接口顺序
@@ -1448,8 +1448,10 @@ mod tests {
     #[test]
     fn playlist_cap_is_only_a_safety_net() {
         // 实测账号已有 60 个歌单：上限必须远高于真实规模，不能再出现静默截断
-        assert!(MAX_PLAYLISTS >= 100, "歌单安全上限过低，会遗漏歌单");
-        assert!(MAX_PLAYLIST_PAGES * PLAYLIST_PAGE_SIZE >= 1000);
+        const _: () = {
+            assert!(MAX_PLAYLISTS >= 100, "歌单安全上限过低，会遗漏歌单");
+            assert!(MAX_PLAYLIST_PAGES * PLAYLIST_PAGE_SIZE >= 1000);
+        };
     }
 
     #[test]

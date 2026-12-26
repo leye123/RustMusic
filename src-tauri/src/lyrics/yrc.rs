@@ -27,16 +27,9 @@ pub trait YrcVariantAdapter: Send + Sync {
     fn parse(&self, content: &str) -> Result<Lyrics, LyricParseError>;
 }
 
+#[derive(Default)]
 pub struct YrcParser {
     adapters: Vec<Arc<dyn YrcVariantAdapter>>,
-}
-
-impl Default for YrcParser {
-    fn default() -> Self {
-        Self {
-            adapters: Vec::new(),
-        }
-    }
 }
 
 impl YrcParser {
@@ -239,10 +232,11 @@ pub fn parse_netease_yrc(content: &str) -> Result<Lyrics, LyricParseError> {
         }
         total_non_empty += 1;
 
-        if line.starts_with('{') && line.ends_with('}') {
-            if parse_yrc_json_meta_line(line, &mut lyrics)? {
-                continue;
-            }
+        if line.starts_with('{')
+            && line.ends_with('}')
+            && parse_yrc_json_meta_line(line, &mut lyrics)?
+        {
+            continue;
         }
 
         if let Some((start_ms, dur_ms, rest)) = parse_yrc_line_header(line) {

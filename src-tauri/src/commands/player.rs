@@ -8,15 +8,18 @@ use crate::domain::song::{Song, SourceType};
 use crate::providers::kugou::playback;
 use crate::state::AppState;
 
-/// 推送播放状态：主窗口可见就广播（两个窗口都收到）；
-/// 主窗口隐藏但迷你面板正显示，就只推给面板——否则面板的进度/歌名会完全停更。
-/// 隐藏的主窗口一律不推：4Hz 的 IPC 在隐藏页里会堆成队列，恢复可见时一次性
-/// 冲刷，正是「隐藏十几分钟后回来卡死」的成因。
+/// 定向推送播放状态：只发给当前真正可见的窗口（主窗口 / 迷你播放器 / 桌面悬浮歌词）。
+/// 既保证主窗口隐藏在托盘时桌面悬浮歌词与灵动岛仍能毫秒级响应播放/暂停/跳转，
+/// 又绝不唤醒处于低内存态的隐藏窗口。
 fn emit_player_state(app: &AppHandle, ps: PlayerState) {
     if crate::system::lifecycle::main_window_visible() {
-        let _ = app.emit("player-state", ps);
-    } else if crate::system::mini::is_visible(app) {
-        let _ = app.emit_to(crate::system::mini::LABEL, "player-state", ps);
+        let _ = app.emit_to(crate::system::lifecycle::MAIN, "player-state", ps.clone());
+    }
+    if crate::system::mini::is_visible(app) {
+        let _ = app.emit_to(crate::system::mini::LABEL, "player-state", ps.clone());
+    }
+    if crate::system::desktop_lyrics::is_visible() {
+        let _ = app.emit_to(crate::system::desktop_lyrics::LABEL, "player-state", ps);
     }
 }
 
@@ -24,16 +27,24 @@ fn emit_state(app: &AppHandle, state: &AppState) {
     emit_player_state(app, state.player_state());
 }
 
-/// 播放全部歌曲（从第一首开始）
+/// 播放全部本地歌曲（从第一首开始，异步下发避免阻塞 UI 主线程）
 #[tauri::command]
-pub fn play_all(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
+pub async fn play_all(app: AppHandle, state: State<'_, AppState>) -> Result<PlayerState, String> {
     let songs = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        // 一次加载全部歌曲 id 用于队列（10000 首规模下 id+path 内存可控）
-        song_repo::query_songs(&conn, None, 10000, 0).map_err(|e| e.to_string())?
+        song_repo::list_all_local_songs(&conn).map_err(|e| e.to_string())?
     };
-    state.set_queue(songs.clone());
-    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: 0 })?;
+    if songs.is_empty() {
+        return Err("本地音乐库还没有歌曲".to_string());
+    }
+    let app_for_audio = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_audio.state::<AppState>();
+        st.set_queue(songs.clone());
+        st.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: 0 })
+    })
+    .await
+    .map_err(|e| format!("下发播放命令失败：{}", e))??;
     let ps = state.player_state();
     emit_state(&app, &state);
     Ok(ps)
@@ -75,24 +86,40 @@ fn restore_position(state: &AppState, song: &Song) {
     let _ = state.send_audio(PlayerCommand::Seek(position_ms as f64 / 1000.0));
 }
 
-/// 播放指定歌曲（在给定歌曲列表中定位）
+/// 播放指定歌曲（优先在完整本地音乐库中定位；若为物化云端曲目则单曲入队，异步下发防卡顿）
 #[tauri::command]
-pub fn play_song(
+pub async fn play_song(
     app: AppHandle,
     state: State<'_, AppState>,
     song_id: i64,
 ) -> Result<PlayerState, String> {
-    let songs = {
+    let (songs, start) = {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        song_repo::query_songs(&conn, None, 10000, 0).map_err(|e| e.to_string())?
-    };
-    // 找不到就报错：静默从第 0 首开始会让用户"点 A 放 B"
-    let Some(start) = songs.iter().position(|s| s.id == song_id) else {
-        return Err("该歌曲已不在音乐库中，请刷新列表后重试".to_string());
+        let locals = song_repo::list_all_local_songs(&conn).map_err(|e| e.to_string())?;
+        if let Some(idx) = locals.iter().position(|s| s.id == song_id) {
+            (locals, idx)
+        } else {
+            let single = song_repo::get_by_ids(&conn, &[song_id]).map_err(|e| e.to_string())?;
+            if single.is_empty() {
+                return Err("该歌曲已不在音乐库中，请刷新列表后重试".to_string());
+            }
+            (single, 0)
+        }
     };
     let target = songs.get(start).cloned();
-    state.set_queue(songs.clone());
-    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
+    if let Some(ref s) = target {
+        if let (Some(pid), Some(rid)) = (s.provider_id.as_deref(), s.remote_id.as_deref()) {
+            state.clear_failed_for(pid, rid);
+        }
+    }
+    let app_for_audio = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_audio.state::<AppState>();
+        st.set_queue(songs.clone());
+        st.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })
+    })
+    .await
+    .map_err(|e| format!("下发播放命令失败：{}", e))??;
     if let Some(song) = &target {
         restore_position(&state, song);
     }
@@ -252,7 +279,7 @@ pub fn get_recently_played(state: State<'_, AppState>, limit: i64) -> Result<Vec
         }
         Err(e) => eprintln!("[recent] 读取云端播放历史失败: {}", e),
     }
-    merged.sort_by(|a, b| b.0.cmp(&a.0));
+    merged.sort_by_key(|b| std::cmp::Reverse(b.0));
     merged.truncate(limit as usize);
     Ok(merged.into_iter().map(|(_, s)| s).collect())
 }
@@ -365,7 +392,7 @@ fn remote_song_id(t: &crate::domain::RemoteTrack) -> i64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in t.remote_id.bytes() {
         h ^= b as u64;
-        h = h.wrapping_mul(0x1_0000_0001_b3);
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     -2_000_000 - (h % 900_000_000) as i64
 }
@@ -390,9 +417,9 @@ pub(crate) fn remote_track_to_song(t: &crate::domain::RemoteTrack) -> Song {
     }
 }
 
-/// 播放整个（本地）歌单：把歌单里的歌曲按顺序入队
+/// 播放整个（本地）歌单：把歌单里的歌曲按顺序入队（支持含物化云端歌曲的混合歌单，异步下发避免主线程冻结）
 #[tauri::command]
-pub fn play_playlist(
+pub async fn play_playlist(
     app: AppHandle,
     state: State<'_, AppState>,
     playlist_id: i64,
@@ -415,8 +442,19 @@ pub fn play_playlist(
         None => 0,
     };
     let target = songs.get(start).cloned();
-    state.set_queue(songs.clone());
-    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })?;
+    if let Some(ref s) = target {
+        if let (Some(pid), Some(rid)) = (s.provider_id.as_deref(), s.remote_id.as_deref()) {
+            state.clear_failed_for(pid, rid);
+        }
+    }
+    let app_for_audio = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_audio.state::<AppState>();
+        st.set_queue(songs.clone());
+        st.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: start })
+    })
+    .await
+    .map_err(|e| format!("下发歌单播放命令失败：{}", e))??;
     if let Some(song) = &target {
         restore_position(&state, song);
     }
@@ -425,9 +463,9 @@ pub fn play_playlist(
     Ok(ps)
 }
 
-/// 批量播放本地歌曲（按传入顺序入队）
+/// 批量播放本地歌曲（按传入顺序入队，异步下发避免主线程阻塞）
 #[tauri::command]
-pub fn play_local_ids(
+pub async fn play_local_ids(
     app: AppHandle,
     state: State<'_, AppState>,
     song_ids: Vec<i64>,
@@ -440,8 +478,19 @@ pub fn play_local_ids(
         return Err("没有可播放的歌曲".to_string());
     }
     let target = songs.first().cloned();
-    state.set_queue(songs.clone());
-    state.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: 0 })?;
+    if let Some(ref s) = target {
+        if let (Some(pid), Some(rid)) = (s.provider_id.as_deref(), s.remote_id.as_deref()) {
+            state.clear_failed_for(pid, rid);
+        }
+    }
+    let app_for_audio = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_audio.state::<AppState>();
+        st.set_queue(songs.clone());
+        st.send_audio_sync(PlayerCommand::PlayQueue { songs, start_index: 0 })
+    })
+    .await
+    .map_err(|e| format!("下发播放命令失败：{}", e))??;
     if let Some(song) = &target {
         restore_position(&state, song);
     }

@@ -12,11 +12,26 @@ use std::path::{Path, PathBuf};
 /// 指针文件名（始终放在默认应用数据目录下）
 pub const POINTER_FILE: &str = "storage.json";
 
-/// 会被迁移/统计的子目录
-pub const DATA_SUBDIRS: [&str; 4] = ["covers", "remote_audio", "remote_covers", "remote_lyrics"];
+/// 会被清理的纯缓存子目录（删除后可随时重新提取或下载，不含用户主动导入的资源）
+pub const CACHE_SUBDIRS: [&str; 4] = ["covers", "remote_audio", "remote_covers", "remote_lyrics"];
 
-/// 会被迁移/统计的零散文件
-pub const DATA_FILES: [&str; 2] = ["rustmusic.db", "kugou_session.json"];
+/// 会随数据目录迁移一并复制的子目录（含缓存目录 + 自定义背景 + 用户导入绑定歌词）
+pub const DATA_SUBDIRS: [&str; 6] = [
+    "covers",
+    "remote_audio",
+    "remote_covers",
+    "remote_lyrics",
+    "backgrounds",
+    "imported_lyrics",
+];
+
+/// 会随数据目录迁移一并复制的顶层数据与加密会话文件
+pub const DATA_FILES: [&str; 4] = [
+    "rustmusic.db",
+    "kugou_session.bin",
+    "kugou_session.json",
+    "netease_session.json",
+];
 
 /// 解析真实数据目录：有指针且有效则用指针，否则用默认目录。
 pub fn resolve_data_dir(base: &Path) -> PathBuf {

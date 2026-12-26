@@ -3,7 +3,7 @@
 本文档记录 RustMusic 从初版到当前版本的功能演进、关键实现决策与已知限制。
 接口细节、UI 规范、依赖清单等零散文档已合并到此，项目只维护这一份更新记录。
 
-- 当前版本：**0.8.0**
+- 当前版本：**0.8.1**
 - 技术栈：Rust（Tauri 2）+ Svelte 5（runes）+ TypeScript + Vite 8 + Tailwind CSS v4 + CPAL/Symphonia
 - 支持平台：Windows 10 / 11（x64）
 
@@ -34,10 +34,30 @@
 | 0.7.5 | 跨平台云端随机播放 | 跨多云平台（酷狗/网易云）自定义数量随机抽歌、均衡/比例配比、跳过 VIP 与同名去重、实时预览换一批、一键播队列/存歌单播放、本地歌单云曲目歌词封面补齐、数据库诊断增强 |
 | 0.7.6 | 一键导出歌词与 MP3 | 沉浸页/底栏/全局右键菜单/歌单行一键导出 MP3、`.lrc` 歌词或打包导出、纯文本歌词一键复制、真实容器魔数校验、偏移量同步导出与资源管理器高亮定位 |
 | 0.8.0 | 歌词生态、桌面悬浮歌词、灵动岛迷你播放器与深度内存优化 | 统一多格式逐字歌词（LRC/ELRC/TTML/YRC/KRC）与平台优先缓存、5 种双语与 3 种逐字动效、独立透明置顶桌面悬浮歌词、顶部灵动岛迷你播放器（默认关闭零常驻内存）、8 方向自由缩放与响应式布局、云平台 3 天静默续期与 Cookie 轮换、默认低内存模式（关 GPU）与零闪屏恢复 |
+| 0.8.1 | 存储迁移完整性、多窗口同步、安全与架构加固 | 存储迁移补齐背景/导入歌词/DPAPI 会话与路径自愈、分块删歌与歌词孤儿清理、播放全异步与三窗独立定向广播、桌面歌词拖拽去抖与灵动岛锚点防抖、真 LRU 音频缓存与 512 MiB 封面配额、SQLite 复合索引与分批扫描/音频后缀监听过滤、三窗收藏与平台提示统一、`services/export.rs` 解耦、严格 `script-src 'self'` CSP 与只读目录回退、全仓零 Clippy 警告与 CI 恢复 |
 
 ---
 
-## 近期版本记录（0.6.9 – 0.8.0）
+## 近期版本记录（0.6.9 – 0.8.1）
+
+### 0.8.1：存储迁移完整性、多窗口同步、缓存/数据库性能、安全加固与零警告工程治理
+
+1. **存储迁移闭环、导入歌词路径自愈与分块孤儿清理（`storage.rs` / `commands/storage.rs` / `lyrics/manager.rs` / `song_repo.rs`）**
+   - `storage.rs` 明确分离 `CACHE_SUBDIRS`（4 类缓存目录）与 `DATA_SUBDIRS`（6 类完整数据子目录：新增 `backgrounds/` 与 `imported_lyrics/`），并将 `DATA_FILES` 扩充至 `rustmusic.db`、`kugou_session.bin`、`kugou_session.json`、`netease_session.json`；执行「设置 → 存储位置」迁移后，自定义背景、用户手动导入歌词与双平台 DPAPI 登录会话均完整保留，`clear_storage_cache` 仅清理 `CACHE_SUBDIRS` 绝不误删用户导入资产，且完整兼容 `RUSTMUSIC_DATA_DIR` 覆盖。
+   - `lyrics/manager.rs` 新增 `resolve_managed_lyric_path`（自动识别历史绝对路径中的 `imported_lyrics/<文件名>` 并重映射至当前数据目录）与 `read_validated_lyric_file`（扩展名白名单 + 2 MiB 体积上限校验），彻底修复数据目录迁移后已绑定导入歌词失效的问题并加固直接路径导入边界。
+   - `song_repo.rs` 为 `delete_songs_by_ids` 与 `delete_songs_and_orphans` 引入 500 参数分块事务（规避 SQLite 绑定参数上限），删歌时同步清理 `lyric_bindings` 与 `lyric_translations` 孤儿记录；新增 `list_all_local_songs` 无截断纯本地歌曲查询。
+2. **播放异步调度、三窗独立状态广播与副窗口交互竞态修复（`commands/player.rs` / `commands/lyrics.rs` / `system/desktop_lyrics.rs` / `system/mini.rs`）**
+   - `commands/player.rs` 将 `play_all`、`play_song`、`play_playlist`、`play_local_ids` 全部升级为 `async` + `spawn_blocking`（并切换至 `list_all_local_songs`，消除 10,000 首上限截断及本地歌单物化云曲目混入「播放全部本地音乐」的问题）；`commands/lyrics.rs` 将 `search_local_lyric_files` 移入 `spawn_blocking`，消除磁盘遍历对主 IPC 线程的阻塞。
+   - 重构 `emit_player_state`：由「主窗隐藏即跳过发送」改为按 `main`、`mini`、`desktop-lyrics` 各自实际可见状态独立 `emit_to` 定向投递，修复主窗口隐藏至托盘后桌面悬浮歌词无法及时收到暂停/拖动进度/模式变更的失步问题。
+   - `system/desktop_lyrics.rs` 对 `Moved` / `Resized` 事件引入 360ms 后台去抖落盘（`schedule_save_geometry`），内存态实时更新而避免拖拽期间每像素高频写 SQLite；`system/mini.rs` 将灵动岛展开/收起的瞬时布尔标志升级为 160ms 单调时间窗（`SUPPRESS_MOVE_UNTIL_MS`），彻底消除异步 Win32 `WM_MOVE` 覆盖用户拖动锚点的竞态。
+3. **真 LRU 缓存配额、SQLite 索引补强与本地扫描/监听提速（`providers/*/playback.rs` / `database/migrations.rs` / `library/scanner.rs` / `library/watcher.rs`）**
+   - 酷狗与网易云 `playback.rs` 在音频缓存命中时调用 `touch_cached_file` 刷新修改时间，使 2 GiB 缓存淘汰从 FIFO 升级为**真 LRU**（高频常听曲目不被新歌挤出）；`download_cover` 统一改用含时间戳与线程号的唯一 `.part` 临时文件原子重命名，并新增 512 MiB 云封面缓存配额（`MAX_COVER_CACHE_BYTES`）。
+   - `database/migrations.rs` 新增 `idx_songs_local_album_artist`、`idx_remote_playlist_tracks_track`、`idx_remote_favorites_track` 3 个复合/关联索引（显式索引增至 14 个）；`library/scanner.rs` 将逐首独立写入合并为 200 首一批事务提交，并对 Windows 路径做大小写不敏感归一化（`normalize_path_key`）防止盘符大小写差异产生重复记录；`library/watcher.rs` 新增 `event_affects_audio_library` 过滤器，自动忽略音乐目录内导出 `.lrc`、下载封面 `.jpg` 或 `Thumbs.db` 等非音频变更引发的无效重扫。
+4. **架构解耦、三窗收藏一致性与安全/工程门禁加固（`services/export.rs` / `src/components/*` / `tauri.conf.json` / `.github/workflows/ci.yml`）**
+   - 将原 `commands/media.rs`（1,184 行）中的 MP3/LRC 导出、容器魔数检测、LRC 时间轴偏移重写与 Win32 `SHOpenFolderAndSelectItems` 资源管理器定位完整抽离至 `services/export.rs`（685 行），使 `commands/media.rs` 精简为 363 行纯 IPC 边界层。
+   - 统一 `PlayerBar.svelte`、`LyricsPanel.svelte` 与 `MiniPlayer.svelte` 三处收藏按钮的本地收藏状态实时回显/切换、播放模式循环顺序及多平台提示文案，修复 `SongRow.svelte` 网易云 VIP 曲目悬浮误显示「酷狗 VIP」的问题。
+   - 抽离 `public/theme-init.js` 移除 `index.html` 内联脚本，在 `tauri.conf.json` 启用严格 `script-src 'self'` CSP；`lib.rs` 在设置便携 `exe_dir/webview-data` 前新增可写探针，遇到 `Program Files` 等只读安装目录自动回退至 `%LOCALAPPDATA%\com.rustmusic.app\webview-data`；清理全仓 26 处 Clippy 告警达成 `cargo clippy --all-targets -- -D warnings` 零警告，并恢复 GitHub Actions CI 工作流。
+   - 验证：`pnpm run check` 0 error / 0 warning；`pnpm build`（3 入口）通过；`cargo clippy --all-targets --offline -- -D warnings` 0 warnings；`cargo test --lib --offline` **334 passed, 0 failed, 3 ignored**；`cargo test --test local_library_integration --offline` **2 passed, 0 failed**。
 
 ### 0.8.0：逐字双语歌词与标签生态、独立桌面悬浮歌词与 WebView2 深度内存优化
 

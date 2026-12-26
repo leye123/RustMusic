@@ -499,10 +499,10 @@ impl NeteaseAuth {
                 } else if ht.contains(&t_low) || t_low.contains(&ht) {
                     score += 30;
                 }
-                if !a_low.is_empty() {
-                    if ha == a_low || ha.contains(&a_low) || a_low.contains(&ha) {
-                        score += 35;
-                    }
+                if !a_low.is_empty()
+                    && (ha == a_low || ha.contains(&a_low) || a_low.contains(&ha))
+                {
+                    score += 35;
                 }
                 if duration_secs > 0 && track.duration > 0 {
                     let diff = track.duration.abs_diff(duration_secs);

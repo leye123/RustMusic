@@ -65,8 +65,21 @@ static HOVER_ENABLED: AtomicBool = AtomicBool::new(false);
 static HIDE_GEN: AtomicU64 = AtomicU64::new(0);
 /// 记住用户在灵动岛模式下拖动后的锚点 `(center_x_phys, top_y_phys)`
 static ISLAND_ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-/// 内部程序化调整尺寸/位置期间屏蔽 Moved 事件覆写锚点
-static SUPPRESS_MOVE_TRACK: AtomicBool = AtomicBool::new(false);
+/// 最近一次程序化设置窗口几何位置的截止时刻（毫秒）：覆盖跨线程异步派发的 Win32 `WM_MOVE`，防止误覆写用户锚点
+static SUPPRESS_MOVE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn suppress_programmatic_move_for(ms: u64) {
+    SUPPRESS_MOVE_UNTIL_MS.store(monotonic_ms().saturating_add(ms), Ordering::Release);
+}
+
+fn is_programmatic_move_suppressed() -> bool {
+    monotonic_ms() <= SUPPRESS_MOVE_UNTIL_MS.load(Ordering::Acquire)
+}
 
 /// 启动时从设置表加载「托盘悬停弹出迷你窗」开关（默认关闭）
 pub fn load_from_settings(app: &AppHandle) {
@@ -158,7 +171,7 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
     let win_ev = win.clone();
     win.on_window_event(move |event| {
         if let tauri::WindowEvent::Moved(_) = event {
-            if SUPPRESS_MOVE_TRACK.load(Ordering::Relaxed) {
+            if is_programmatic_move_suppressed() {
                 return;
             }
             if !is_island_mode(&app_ev) {
@@ -212,6 +225,7 @@ fn apply_toolwindow_style(win: &tauri::WebviewWindow) {
 }
 
 /// 计算以 `(center_x, top_y)` 为顶部中心锚点的窗口物理左上角坐标，并夹紧到所在显示器内
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_anchored_position(
     center_x: i32,
     top_y: i32,
@@ -298,10 +312,9 @@ fn apply_island_geometry(app: &AppHandle, win: &tauri::WebviewWindow, expanded: 
         (cx - phys_w / 2, ty)
     };
 
-    SUPPRESS_MOVE_TRACK.store(true, Ordering::Relaxed);
+    suppress_programmatic_move_for(160);
     let _ = win.set_size(LogicalSize::new(lw, lh));
     let _ = win.set_position(PhysicalPosition::new(x, y));
-    SUPPRESS_MOVE_TRACK.store(false, Ordering::Relaxed);
 }
 
 fn emit_sync_to_mini(app: &AppHandle) {

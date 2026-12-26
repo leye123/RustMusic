@@ -1,7 +1,7 @@
 //! 歌词生态与桌面悬浮歌词 Tauri IPC 命令集合。
 
 use serde::Deserialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::lyrics::manager::{
     clear_binding_for_song, import_lyric_for_song, import_translation_for_song,
@@ -144,14 +144,20 @@ pub async fn read_song_audio_tags(
     .map(Some)
 }
 
-/// 搜索已配置本地音乐目录与导入目录下的本地歌词文件（`.lrc`/`.elrc`/`.ttml`/`.yrc`）
+/// 搜索已配置本地音乐目录与导入目录下的本地歌词文件（`.lrc`/`.elrc`/`.ttml`/`.yrc`/`.krc`）
 #[tauri::command]
 pub async fn search_local_lyrics(
-    state: State<'_, AppState>,
+    app: AppHandle,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<LocalLyricCandidate>, String> {
-    search_local_lyric_files(&state, &query, limit.unwrap_or(40))
+    let lim = limit.unwrap_or(40);
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        search_local_lyric_files(&st, &query, lim)
+    })
+    .await
+    .map_err(|e| format!("搜索本地歌词任务异常：{}", e))?
 }
 
 /// 读取应用内歌词展示设置（双语模式、字体、配色、逐字动效）

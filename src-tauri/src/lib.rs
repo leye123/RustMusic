@@ -54,13 +54,22 @@ fn get_app_info() -> AppInfo {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Windows 上 WebView2 需要一个可写的 User Data Folder。
+    // Windows 上 WebView2 需要一个确保可写的 User Data Folder：
+    // 优先使用便携同级目录（前提是确实可写）；若程序被置于受保护只读目录（如 Program Files），
+    // 自动回退到当前用户 `%LOCALAPPDATA%\com.rustmusic.app\webview-data`，彻底防止启动失败。
     #[cfg(windows)]
     {
         if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
-            if let Some(mut dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
-                dir.push("webview-data");
-                let _ = std::fs::create_dir_all(&dir);
+            let exe_candidate = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("webview-data")))
+                .filter(|dir| crate::storage::ensure_writable(dir).is_ok());
+            let local_fallback = std::env::var_os("LOCALAPPDATA")
+                .or_else(|| std::env::var_os("APPDATA"))
+                .filter(|v| !v.is_empty())
+                .map(|p| std::path::PathBuf::from(p).join("com.rustmusic.app").join("webview-data"))
+                .filter(|dir| crate::storage::ensure_writable(dir).is_ok());
+            if let Some(dir) = exe_candidate.or(local_fallback) {
                 std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
             }
         }

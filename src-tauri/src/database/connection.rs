@@ -48,6 +48,7 @@ pub fn diagnose_open_error(db_path: &Path) -> String {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(db_path)
     {
         Ok(_) => "文件本身可读写，可能是 WAL/SHM 伴随文件被拦截或锁定".to_string(),

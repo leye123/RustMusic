@@ -35,6 +35,9 @@ static VISIBLE: AtomicBool = AtomicBool::new(false);
 static CREATING: Mutex<bool> = Mutex::new(false);
 /// 隐藏/关闭代际号：短时间内重新打开时自动取消 60 秒后的窗口销毁任务
 static HIDE_GEN: AtomicU64 = AtomicU64::new(0);
+/// 窗口拖动/缩放位置保存去抖代际号：避免拖拽过程中每一像素移动都同步加锁读写 SQLite
+static GEOM_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+const GEOM_SAVE_DEBOUNCE: Duration = Duration::from_millis(360);
 /// 桌面悬浮歌词隐藏后自动释放独立 WebView 进程的宽限时间
 const AUTO_DESTROY_AFTER_HIDE: Duration = Duration::from_secs(60);
 
@@ -422,9 +425,7 @@ fn ensure_window(app: &AppHandle, cfg: &DesktopLyricsConfig) -> Result<tauri::We
             if !VISIBLE.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some(state) = app_handle.try_state::<AppState>() {
-                save_geometry_from_window(&win_clone, &state);
-            }
+            schedule_save_geometry(&app_handle, &win_clone);
         }
         tauri::WindowEvent::CloseRequested { api, .. } => {
             // 隐藏并标记关闭，避免销毁重建开销同时停止 4Hz 事件推送
@@ -438,6 +439,25 @@ fn ensure_window(app: &AppHandle, cfg: &DesktopLyricsConfig) -> Result<tauri::We
     });
 
     Ok(win)
+}
+
+/// 拖拽/缩放窗口时的去抖落盘：停手 360ms 后在阻塞线程池写入一次 SQLite，消除 UI 线程高频写库卡顿
+fn schedule_save_geometry(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let gen = GEOM_SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let app_bg = app.clone();
+    let win_bg = win.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(GEOM_SAVE_DEBOUNCE).await;
+        if GEOM_SAVE_GEN.load(Ordering::Acquire) != gen || !VISIBLE.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if let Some(state) = app_bg.try_state::<AppState>() {
+                save_geometry_from_window(&win_bg, &state);
+            }
+        })
+        .await;
+    });
 }
 
 pub fn save_geometry_from_window(win: &tauri::WebviewWindow, state: &AppState) {

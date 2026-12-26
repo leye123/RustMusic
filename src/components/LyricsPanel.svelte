@@ -32,8 +32,9 @@
   import type { SpectrumMode } from '../types/visualizer';
   import { playerApi } from '../services/player';
   import { manageApi } from '../services/manage';
+  import { noticeStore } from '../stores/notice.svelte';
   import { playerStore } from '../stores/player.svelte';
-  import { formatDuration, type Lyrics, type PlayMode } from '../types/music';
+  import { formatDuration, type Lyrics, type PlayMode, type Song } from '../types/music';
 
   interface Props {
     onclose: () => void;
@@ -328,7 +329,7 @@
     void reloadSignal;
     const id = ps.currentSongId;
     if (id === loadedFor) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if ((typeof document !== 'undefined' && document.hidden) || !winVisible) return;
     loadedFor = id;
     const seq = ++lyricsSeq;
     if (id === null || id === undefined) {
@@ -465,6 +466,8 @@
       : '列表循环',
   );
 
+  let isFav = $state(false);
+  let favBusy = $state(false);
   let favDone = $state(false);
   let favTimer: ReturnType<typeof setTimeout> | null = null;
   let songSeq = 0;
@@ -476,22 +479,33 @@
     lineEls.length = 0;
   });
 
-  let currentSong = $state<{ localPath: string | null; sourceType: string } | null>(null);
+  let currentSong = $state<Song | null>(null);
   $effect(() => {
     const id = ps.currentSongId;
     const seq = ++songSeq;
     if (id === null || id === undefined) {
       currentSong = null;
+      isFav = false;
       return;
     }
-    playerApi
-      .getCurrentSong()
-      .then((s) => {
-        if (seq === songSeq) currentSong = s;
-      })
-      .catch(() => {
-        if (seq === songSeq) currentSong = null;
-      });
+    void (async () => {
+      try {
+        const s = await playerApi.getCurrentSong();
+        if (seq !== songSeq) return;
+        currentSong = s;
+        if (s && s.sourceType === 'local' && s.id > 0) {
+          const liked = await manageApi.isFavorite(s.id);
+          if (seq === songSeq) isFav = liked;
+        } else {
+          isFav = false;
+        }
+      } catch {
+        if (seq === songSeq) {
+          currentSong = null;
+          isFav = false;
+        }
+      }
+    })();
   });
 
   const specLabels = $derived.by(() => {
@@ -509,21 +523,45 @@
   });
 
   async function addFavorite() {
-    if (ps.currentSongId === null) return;
-    const song = await playerApi.getCurrentSong().catch(() => null);
-    if (!song || song.sourceType === 'remote') return;
+    if (ps.currentSongId === null || favBusy) return;
+    const song = currentSong ?? (await playerApi.getCurrentSong().catch(() => null));
+    if (!song) return;
+    if (song.sourceType === 'remote') {
+      const platform =
+        song.providerId === 'netease'
+          ? '网易云音乐'
+          : song.providerId === 'kugou'
+            ? '酷狗音乐'
+            : '对应云音乐';
+      noticeStore.show(`云端歌曲请在${platform}客户端收藏，或在底部播放栏点击「加入歌单」保存到本地`, 3800);
+      return;
+    }
+    favBusy = true;
     try {
-      const res = await manageApi.favoriteSongs([song]);
-      if (res.added > 0) {
-        favDone = true;
-        if (favTimer) clearTimeout(favTimer);
-        favTimer = setTimeout(() => {
-          favDone = false;
-          favTimer = null;
-        }, 1600);
+      if (isFav) {
+        await manageApi.removeFavorite(song.id);
+        isFav = false;
+        favDone = false;
+        noticeStore.show(`已取消本地收藏：${song.title}`, 2600);
+      } else {
+        const res = await manageApi.favoriteSongs([song]);
+        isFav = true;
+        if (res.added > 0) {
+          favDone = true;
+          if (favTimer) clearTimeout(favTimer);
+          favTimer = setTimeout(() => {
+            favDone = false;
+            favTimer = null;
+          }, 1600);
+          noticeStore.show(`已收藏：${song.title}`, 2600);
+        } else {
+          noticeStore.show(`已在收藏中：${song.title}`, 2600);
+        }
       }
     } catch (e) {
-      console.error(e);
+      noticeStore.show(`收藏操作失败：${String(e)}`, 3600);
+    } finally {
+      favBusy = false;
     }
   }
 </script>
@@ -931,13 +969,13 @@
         </button>
         <button
           class="ctl-btn"
-          class:is-active={favDone}
+          class:is-active={isFav || favDone}
           onclick={addFavorite}
-          disabled={ps.currentSongId === null}
-          title={favDone ? '已加入收藏' : '添加到收藏'}
-          aria-label="添加到收藏"
+          disabled={ps.currentSongId === null || favBusy}
+          title={isFav ? '取消本地收藏' : '添加到本地收藏'}
+          aria-label={isFav ? '取消本地收藏' : '添加到本地收藏'}
         >
-          {#if favDone}<Check size={17} />{:else}<Heart size={17} />{/if}
+          {#if favDone}<Check size={17} />{:else}<Heart size={17} fill={isFav ? 'currentColor' : 'none'} />{/if}
         </button>
       </div>
     </footer>

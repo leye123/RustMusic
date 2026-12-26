@@ -99,7 +99,14 @@
       <div class="song-title-line">
         <span class="song-title" title={song.title}>{song.title}</span>
         {#if song.sourceType === 'remote' && song.feeType === 'vip'}
-          <span class="fee-tag vip" title="酷狗 VIP 专享曲目">VIP</span>
+          <span
+            class="fee-tag vip"
+            title={song.providerId === 'netease'
+              ? '网易云黑胶 VIP 专享曲目'
+              : song.providerId === 'kugou'
+                ? '酷狗 VIP 专享曲目'
+                : '平台 VIP 专享曲目'}
+          >VIP</span>
         {:else if song.sourceType === 'remote' && song.feeType === 'paid'}
           <span class="fee-tag paid" title="数字专辑或单曲单独付费">付费</span>
         {:else if song.sourceType === 'remote' && song.feeType === 'free'}

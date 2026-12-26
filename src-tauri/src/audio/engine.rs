@@ -246,6 +246,10 @@ pub type StateCallback = Box<dyn Fn(PlayerState) + Send + Sync>;
 /// 播放错误回调（例如某首歌因版权限制无法播放）
 pub type ErrorCallback = Box<dyn Fn(String) + Send + Sync>;
 
+/// 播放曲目元数据槽位：(歌名, 歌手, 队列长度, 当前歌曲 ID)
+type TrackMeta = std::sync::Mutex<(String, String, usize, Option<i64>)>;
+type SharedTrackMeta = Arc<TrackMeta>;
+
 /// 云端歌曲解析器：给定 (provider_id, remote_id)，返回可直接解码的本地文件路径。
 /// 失败时返回结构化原因（版权 / 会员 / 频控 / 登录 / 加密格式），
 /// 引擎据此决定"跳过下一首"还是"停下来提示用户"。
@@ -261,7 +265,7 @@ pub struct AudioEngine {
     state: Arc<PlayerStateInner>,
     cmd_tx: Sender<CommandEnvelope>,
     /// 保存标题/艺术家（非原子，用 Mutex；仅低频访问，不在音频回调中）
-    meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
+    meta: SharedTrackMeta,
     /// 播放错误回调（由上层注入，用于向 UI 推送"某首歌无法播放"）
     error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
     /// 输出流：换设备时整体替换，所以放在 Mutex 里
@@ -1027,7 +1031,7 @@ fn control_loop(
     rx: Receiver<CommandEnvelope>,
     ring: Arc<PcmRingBuffer>,
     state: Arc<PlayerStateInner>,
-    meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
+    meta: SharedTrackMeta,
     resolver: Option<RemoteResolver>,
     error_cb: Arc<std::sync::Mutex<Option<ErrorCallback>>>,
     cancel: Arc<PlaybackCancel>,
@@ -1122,7 +1126,7 @@ fn control_loop(
                             &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
                         ) {
                             OpenWithSkipOutcome::Opened(src) => {
-                                source = Some(src);
+                                source = Some(*src);
                                 state.playing.store(true, Ordering::Relaxed);
                             }
                             OpenWithSkipOutcome::Failed => {
@@ -1155,7 +1159,7 @@ fn control_loop(
                                 &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
                             ) {
                                 OpenWithSkipOutcome::Opened(src) => {
-                                    source = Some(src);
+                                    source = Some(*src);
                                     last_position_ms = 0;
                                 }
                                 OpenWithSkipOutcome::Failed => {
@@ -1238,7 +1242,7 @@ fn control_loop(
                                 &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
                             ) {
                                 OpenWithSkipOutcome::Opened(src) => {
-                                    source = Some(src);
+                                    source = Some(*src);
                                     state.playing.store(true, Ordering::Relaxed);
                                     state.position_ms.store(0, Ordering::Relaxed);
                                     last_position_ms = 0;
@@ -1290,7 +1294,7 @@ fn control_loop(
                                 &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
                             ) {
                                 OpenWithSkipOutcome::Opened(src) => {
-                                    source = Some(src);
+                                    source = Some(*src);
                                     state.playing.store(true, Ordering::Relaxed);
                                 }
                                 OpenWithSkipOutcome::Failed => {
@@ -1320,7 +1324,7 @@ fn control_loop(
                                 &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
                             ) {
                                 OpenWithSkipOutcome::Opened(src) => {
-                                    source = Some(src);
+                                    source = Some(*src);
                                     state.playing.store(true, Ordering::Relaxed);
                                 }
                                 OpenWithSkipOutcome::Failed => {
@@ -1350,7 +1354,7 @@ fn control_loop(
                                 &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, cmd_gen,
                             ) {
                                 OpenWithSkipOutcome::Opened(src) => {
-                                    source = Some(src);
+                                    source = Some(*src);
                                     state.playing.store(true, Ordering::Relaxed);
                                 }
                                 OpenWithSkipOutcome::Failed => {
@@ -1518,7 +1522,7 @@ fn control_loop(
                                 &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, auto_gen,
                             ) {
                                 OpenWithSkipOutcome::Opened(src) => {
-                                    source = Some(src);
+                                    source = Some(*src);
                                     last_position_ms = 0;
                                 }
                                 OpenWithSkipOutcome::Failed => {
@@ -1585,7 +1589,7 @@ fn control_loop(
                                     &mut queue, &ring, &state, &meta, &resolver, &error_cb, target, &cancel, auto_gen,
                                 ) {
                                     OpenWithSkipOutcome::Opened(src) => {
-                                        source = Some(src);
+                                        source = Some(*src);
                                         last_position_ms = 0;
                                     }
                                     OpenWithSkipOutcome::Failed => {
@@ -1634,7 +1638,7 @@ fn control_loop(
 
 /// `open_with_skip` 结果：区分正常打开、确定失败暂停与被新用户操作抢占取消
 enum OpenWithSkipOutcome {
-    Opened(PlaybackSource),
+    Opened(Box<PlaybackSource>),
     Failed,
     Cancelled,
 }
@@ -1655,7 +1659,7 @@ fn open_with_skip(
     queue: &mut PlayQueue,
     ring: &PcmRingBuffer,
     state: &PlayerStateInner,
-    meta: &std::sync::Mutex<(String, String, usize, Option<i64>)>,
+    meta: &TrackMeta,
     resolver: &Option<RemoteResolver>,
     error_cb: &Arc<std::sync::Mutex<Option<ErrorCallback>>>,
     target: TargetFormat,
@@ -1797,7 +1801,7 @@ fn open_with_skip(
 
 /// 打开当前曲目的结果：成功返回解码器；失败时尽量带上结构化原因
 enum OpenOutcome {
-    Opened(PlaybackSource),
+    Opened(Box<PlaybackSource>),
     Failed(Option<PlaybackBlock>),
 }
 
@@ -1806,7 +1810,7 @@ fn open_current(
     queue: &mut PlayQueue,
     ring: &PcmRingBuffer,
     state: &PlayerStateInner,
-    meta: &std::sync::Mutex<(String, String, usize, Option<i64>)>,
+    meta: &TrackMeta,
     resolver: &Option<RemoteResolver>,
     target: TargetFormat,
 ) -> OpenOutcome {
@@ -1841,7 +1845,7 @@ fn open_current(
     }
 
     let mut resolved_now = false;
-    let resolve_remote = |q: &mut PlayQueue| -> Result<String, OpenOutcome> {
+    let resolve_remote = |q: &mut PlayQueue| -> Result<String, Option<PlaybackBlock>> {
         let provider = q.current_song().and_then(|s| s.provider_id.clone());
         let remote_id = q.current_song().and_then(|s| s.remote_id.clone());
         match (resolver, provider, remote_id) {
@@ -1860,10 +1864,10 @@ fn open_current(
                             rid, block.reason, block.detail
                         );
                     }
-                    Err(OpenOutcome::Failed(Some(block)))
+                    Err(Some(block))
                 }
             },
-            _ => Err(OpenOutcome::Failed(None)),
+            _ => Err(None),
         }
     };
 
@@ -1875,7 +1879,7 @@ fn open_current(
                 resolved_now = true;
                 p
             }
-            Err(outcome) => return outcome,
+            Err(block) => return OpenOutcome::Failed(block),
         },
     };
 
@@ -1905,7 +1909,7 @@ fn open_current(
                         }
                     }
                 }
-                Err(outcome) => return outcome,
+                Err(block) => return OpenOutcome::Failed(block),
             }
         }
         Err(e) => {
@@ -1939,7 +1943,7 @@ fn open_current(
         g.3 = Some(id);
     }
     // 重采样器与解码器一起构造：目标格式用设备配置，源格式用解码器当前值
-    OpenOutcome::Opened(PlaybackSource {
+    OpenOutcome::Opened(Box::new(PlaybackSource {
         resampler: Resampler::new(
             dec.sample_rate,
             target.sample_rate,
@@ -1947,7 +1951,7 @@ fn open_current(
             target.channels,
         ),
         decoder: dec,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -2220,7 +2224,7 @@ mod tests {
     struct LoopHarness {
         tx: Sender<CommandEnvelope>,
         state: Arc<PlayerStateInner>,
-        meta: Arc<std::sync::Mutex<(String, String, usize, Option<i64>)>>,
+        meta: SharedTrackMeta,
         cancel: Arc<PlaybackCancel>,
     }
 

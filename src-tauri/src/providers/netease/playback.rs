@@ -211,6 +211,7 @@ pub async fn ensure_cached_audio_with_quality_async(
 
     if let Some(hit) = shared_cache::take_valid_cached_audio(cache_root, &stem) {
         if shared_cache::cached_audio_is_decodable(&hit) {
+            shared_cache::touch_cached_file(&hit);
             return Ok(hit);
         }
         let _ = std::fs::remove_file(&hit);

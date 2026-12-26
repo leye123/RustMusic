@@ -155,6 +155,17 @@ fn query_songs_scoped(
     }
 }
 
+/// 查询全部本地歌曲（按入库倒序，无硬编码 10000 截断，排除物化进 songs 表的云端行）
+pub fn list_all_local_songs(conn: &Connection) -> rusqlite::Result<Vec<Song>> {
+    let sql = format!(
+        "SELECT {} FROM songs WHERE source_type='local' ORDER BY created_at DESC, id DESC",
+        SONG_COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], row_to_song)?.collect();
+    rows
+}
+
 /// 统计歌曲总数（可按查询过滤）
 /// 单条 SQL 的绑定参数上限（老版本 SQLite 是 999），批量查询按 500 分块。
 const PARAM_CHUNK: usize = 500;
@@ -319,38 +330,88 @@ pub fn list_local_paths_in_dirs(
     Ok(result)
 }
 
-/// 删除歌曲并清理没有外键约束的附属表（续播位置、歌词偏移）。
+/// 删除歌曲并清理没有外键约束的附属表（续播位置、歌词偏移、自定义歌词绑定与手改译文）。
 ///
 /// 歌单/收藏/播放历史由外键 ON DELETE CASCADE 自动清掉；
-/// 这两张表是后加的、没有外键，必须显式删，否则会随删除次数累积垃圾行。
+/// 后加的附属表没有外键，必须显式分块删，否则会随删除次数累积孤儿垃圾行或撞上 SQLite 变量上限。
 pub fn delete_songs_and_orphans(conn: &Connection, ids: &[i64]) -> rusqlite::Result<usize> {
-    let removed = delete_songs_by_ids(conn, ids)?;
     if ids.is_empty() {
-        return Ok(removed);
+        return Ok(0);
     }
-    let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
-    let in_clause = placeholders.join(",");
-    let refs: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
-    conn.execute(
-        &format!("DELETE FROM track_positions WHERE song_id IN ({in_clause})"),
-        refs.as_slice(),
-    )?;
-    conn.execute(
-        &format!("DELETE FROM lyric_offsets WHERE song_id IN ({in_clause})"),
-        refs.as_slice(),
-    )?;
+
+    let mut song_keys: Vec<String> = get_by_ids(conn, ids)?
+        .iter()
+        .map(crate::lyrics::finder::compute_song_key)
+        .collect();
+    for chunk in ids.chunks(PARAM_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT song_key FROM lyric_bindings WHERE song_id IN ({})",
+            placeholders
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(refs.as_slice(), |r| r.get::<_, String>(0))?;
+        for r in rows {
+            let k = r?;
+            if !song_keys.contains(&k) {
+                song_keys.push(k);
+            }
+        }
+    }
+
+    let removed = delete_songs_by_ids(conn, ids)?;
+
+    for chunk in ids.chunks(PARAM_CHUNK) {
+        let in_clause = vec!["?"; chunk.len()].join(",");
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
+        conn.execute(
+            &format!("DELETE FROM track_positions WHERE song_id IN ({in_clause})"),
+            refs.as_slice(),
+        )?;
+        conn.execute(
+            &format!("DELETE FROM lyric_offsets WHERE song_id IN ({in_clause})"),
+            refs.as_slice(),
+        )?;
+        conn.execute(
+            &format!("DELETE FROM lyric_bindings WHERE song_id IN ({in_clause})"),
+            refs.as_slice(),
+        )?;
+    }
+
+    for chunk in song_keys.chunks(PARAM_CHUNK) {
+        let in_clause = vec!["?"; chunk.len()].join(",");
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
+        conn.execute(
+            &format!("DELETE FROM lyric_bindings WHERE song_key IN ({in_clause})"),
+            refs.as_slice(),
+        )?;
+        conn.execute(
+            &format!("DELETE FROM lyric_translations WHERE song_key IN ({in_clause})"),
+            refs.as_slice(),
+        )?;
+    }
+
     Ok(removed)
 }
 
-/// 按 id 批量删除歌曲
+/// 按 id 批量分块删除歌曲（避免超过 SQLite 单条语句变量数上限）
 pub fn delete_songs_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
-    let sql = format!("DELETE FROM songs WHERE id IN ({})", placeholders.join(","));
-    let refs: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
-    conn.execute(&sql, refs.as_slice())
+    let mut total_removed = 0usize;
+    for chunk in ids.chunks(PARAM_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("DELETE FROM songs WHERE id IN ({})", placeholders);
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
+        total_removed += conn.execute(&sql, refs.as_slice())?;
+    }
+    Ok(total_removed)
 }
 
 /// 按平台标识查找已物化的云端歌曲行。
@@ -685,6 +746,48 @@ mod tests {
         let n = delete_local_not_in_dirs(&conn, &["C:/keep".into()]).unwrap();
         assert_eq!(n, 1);
         assert_eq!(count_songs(&conn, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn delete_songs_and_orphans_chunks_and_cleans_lyric_tables() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let mut ids = Vec::new();
+        for i in 0..620 {
+            let s = sample(&format!("C:/music/chunk_{}.mp3", i));
+            let id = upsert_local(&conn, &s).unwrap();
+            if i == 0 {
+                let key = crate::lyrics::finder::compute_song_key(&s);
+                conn.execute(
+                    "INSERT INTO track_positions (song_id, position_ms, updated_at) VALUES (?1, 45000, 1)",
+                    params![id],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO lyric_offsets (song_id, offset_ms) VALUES (?1, 500)",
+                    params![id],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO lyric_bindings (song_key, song_id, title, artist, album, source, updated_at)
+                     VALUES (?1, ?2, 't', 'a', 'al', 'userImported', 1)",
+                    params![key, id],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO lyric_translations (song_key, line_index, time_ms, lang, text, source, updated_at)
+                     VALUES (?1, 0, 1000, 'zh', '译文', 'manual', 1)",
+                    params![key],
+                ).unwrap();
+            }
+            ids.push(id);
+        }
+
+        let removed = delete_songs_and_orphans(&conn, &ids).unwrap();
+        assert_eq!(removed, 620);
+        assert_eq!(count_songs(&conn, None).unwrap(), 0);
+        let pos_left: i64 = conn.query_row("SELECT COUNT(*) FROM track_positions", [], |r| r.get(0)).unwrap();
+        let off_left: i64 = conn.query_row("SELECT COUNT(*) FROM lyric_offsets", [], |r| r.get(0)).unwrap();
+        let bind_left: i64 = conn.query_row("SELECT COUNT(*) FROM lyric_bindings", [], |r| r.get(0)).unwrap();
+        let tr_left: i64 = conn.query_row("SELECT COUNT(*) FROM lyric_translations", [], |r| r.get(0)).unwrap();
+        assert_eq!((pos_left, off_left, bind_left, tr_left), (0, 0, 0, 0));
     }
 }
 

@@ -130,6 +130,7 @@ impl PlayQueue {
     }
 
     /// 用户主动下一首
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<usize> {
         if self.songs.is_empty() {
             return None;

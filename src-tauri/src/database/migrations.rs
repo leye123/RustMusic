@@ -30,6 +30,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_songs_source ON songs(source_type);
         CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
         CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist);
+        CREATE INDEX IF NOT EXISTS idx_songs_local_album_artist ON songs(source_type, album, artist);
         CREATE INDEX IF NOT EXISTS idx_songs_created ON songs(created_at);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_songs_local_path
             ON songs(local_path) WHERE local_path IS NOT NULL;
@@ -146,6 +147,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             FOREIGN KEY (playlist_id) REFERENCES remote_playlists(id) ON DELETE CASCADE,
             FOREIGN KEY (track_id) REFERENCES remote_tracks(id) ON DELETE CASCADE
         );
+        CREATE INDEX IF NOT EXISTS idx_remote_playlist_tracks_track
+            ON remote_playlist_tracks(track_id);
 
         CREATE TABLE IF NOT EXISTS remote_favorites (
             provider_id  TEXT NOT NULL,
@@ -156,6 +159,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             PRIMARY KEY (provider_id, track_id),
             FOREIGN KEY (track_id) REFERENCES remote_tracks(id) ON DELETE CASCADE
         );
+        CREATE INDEX IF NOT EXISTS idx_remote_favorites_track
+            ON remote_favorites(track_id);
 
         -- 云端歌曲播放历史（本地歌曲仍写 recent_plays；此处不依赖 songs 外键）
         CREATE TABLE IF NOT EXISTS remote_recent_plays (

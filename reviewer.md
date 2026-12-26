@@ -1,7 +1,7 @@
 # RustMusic Engineering Reviewer & Optimization Baseline
 
 > 本文档面向后续接手 **RustMusic** 代码审查、架构重构与性能优化的 AI Agent 与工程师。
-> 所有数据均来自仓库实测（基线版本 **`v0.8.0`**，采集日期 `2026-12-25`），严禁凭猜测修改未验证的业务逻辑或突破下述工程红线。
+> 所有数据均来自仓库实测（基线版本 **`v0.8.1`**，最新校准日期 `2026-12-26`），严禁凭猜测修改未验证的业务逻辑或突破下述工程红线。
 
 ---
 
@@ -16,13 +16,13 @@
 
 ---
 
-## 2. 项目基线快照（v0.8.0 实测）
+## 2. 项目基线快照（v0.8.1 实测）
 
 ### 2.1 运行环境与核心技术栈
 
 | 维度 | 实测版本 / 配置 |
 | --- | --- |
-| 应用版本 | `0.8.0`（`package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 三处保持同步） |
+| 应用版本 | `0.8.1`（`package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 三处保持同步） |
 | 目标平台 | Windows 10 / 11（x64），NSIS `currentUser` LZMA 安装包，Windows 专有代码以 `#[cfg(windows)]` 隔离 |
 | 前端栈 | Svelte `5.59.1`（Runes）+ TypeScript `5.x` + Vite `8.3.8` + Tailwind CSS `4.3.5` + `@lucide/svelte 1.77.0` |
 | 桌面壳 | Tauri `2`（CLI `2.12.6`，插件：`global-shortcut 2.4.1`、`single-instance 2`、`updater 2`） |
@@ -34,17 +34,17 @@
 
 | 指标 | 实测数值 |
 | --- | --- |
-| Rust 源码（`src-tauri/src/`） | **114** 个 `.rs` 文件 / **36,253** 行 |
-| 前端源码（`src/`：`.ts`/`.svelte`/`.css`） | **63** 个文件 / **25,658** 行 |
-| 源码合计 | **177** 个文件 / **61,911** 行 |
+| Rust 源码（`src-tauri/src/`） | **115** 个 `.rs` 文件 / **34,713** 行 |
+| 前端源码（`src/`：`.ts`/`.svelte`/`.css`） | **64** 个文件 / **25,645** 行（另含 `public/theme-init.js` 零内联脚本主题初始化） |
+| 源码合计 | **179** 个文件 / **60,358** 行 |
 | 已注册 `#[tauri::command]` | **177** 个（与 `lib.rs` `generate_handler![]` 一致） |
-| SQLite Schema | **v10**，共 **20** 张表、**11** 个显式索引 |
-| WebView / Vite HTML 入口 | **3** 个（`index.html`、`mini.html`、`desktop-lyrics.html`） |
+| SQLite Schema | **v10**，共 **20** 张表、**14** 个显式索引（含专辑聚合与远程关联复合索引） |
+| WebView / Vite HTML 入口 | **3** 个（`index.html`、`mini.html`、`desktop-lyrics.html`，已启用严格 `script-src 'self'` CSP） |
 | 前端静态检查（`pnpm run check`） | `svelte-check` + `tsc --noEmit`：**0 errors, 0 warnings** |
-| Rust 单元测试（`cargo test --lib --offline`） | **331 passed, 0 failed, 3 ignored**，**0 编译器警告** |
+| Rust 单元测试（`cargo test --lib --offline`） | **334 passed, 0 failed, 3 ignored**，**0 编译器与 Clippy 警告**（`cargo clippy --all-targets -- -D warnings`） |
 | 前端单元测试 | **暂无**（当前无 Vitest/Playwright，见第 7 节 P1 待办） |
 | 生产构建耗时（`pnpm build`） | 约 **4.17s** |
-| 签名 NSIS 安装包体积 | `RustMusic_0.8.0_x64-setup.exe`（**7.19 MiB**）；`.sig` = 440 B；`latest.json` ≈ 2 KB |
+| 签名 NSIS 安装包体积 | `RustMusic_0.8.1_x64-setup.exe`（约 **7.2 MiB**）；`.sig` ≈ 440 B；`latest.json` ≈ 2 KB |
 
 ### 2.3 Vite 生产包体基线（`dist/assets/`）
 
@@ -80,7 +80,7 @@
 | `database/` | 12 | SQLite 连接池管理（`connection.rs`）、顺序迁移脚本（`migrations.rs`, v10）与 9 个仓储（`song_repo`, `sync_repo`, `playlist_repo`, `lyric_binding_repo`, `directory_repo`, `hidden_path_repo`, `lyric_offset_repo`, `track_position_repo`, `settings_repo`） |
 | `lyrics/` | 12 | 统一模型 `model.rs`(360)、插件化注册表 `parser.rs`(192)、LRC/ELRC `lrc.rs`(514)、纯 Rust XML/TTML `ttml.rs`(989)、网易云 YRC `yrc.rs`(361)、酷狗 KRC 解密 `krc.rs`(361)、双语自适应对齐 `bilingual.rs`(263)、O(log n) 同步引擎 `sync.rs`(189)、Lofty 只读标签 `tags.rs`(106)、多格式本地查找 `finder.rs`(233)、平台优先缓存编排 `manager.rs`(992) |
 | `providers/` | — | 抽象 `MusicProvider` trait + `kugou/`（原生协议、二维码登录、云歌单、KRC/音频解析与缓存）+ `netease/`（AES-128-ECB `eapi`、二维码登录、`/api/song/lyric/v1`、30s 试听拦截） |
-| `services/` | — | `player_controller`、`queue_health`（跨平台队列自愈）、队列持久化、`sync_service`、`cloud_shuffle`（跨平台云随机抽选） |
+| `services/` | — | `player_controller`、`queue_health`（跨平台队列自愈）、队列持久化、`sync_service`、`cloud_shuffle`（跨平台云随机抽选）、`export`（MP3+LRC 导出、魔数检测与 Win32 Explorer 原生高亮定位） |
 | `system/` | 15 | `updater.rs`(1014)、`lifecycle.rs`(832)、`desktop_lyrics.rs`(709)、`window_shape.rs`(406)、`taskbar.rs`(403)、`state_sync.rs`(302)、`media_controls.rs`(276)、`mini.rs`(274)、`tray.rs`(202)、`sleep_timer.rs`(100)、`secure.rs`(98)、`window.rs`(67)、`hotkey.rs`(62)、`events.rs`(33) |
 | `visual/` | — | 专辑主色调提取、本地背景图片缩放与预渲染模糊（避免 WebView2 实时 `backdrop-filter` 显存暴涨） |
 | `library/` | — | 增量扫描器（`is_busy` CAS 防并发）、`notify` 3 秒去抖目录监听、Lofty 元数据读取 |
@@ -129,37 +129,37 @@
 
 | 排名 | 文件路径 | 行数 | 当前职责概况 | 优化 / 拆分方向 |
 | ---: | --- | ---: | --- | --- |
-| 1 | `src-tauri/src/audio/engine.rs` | 3,325 | 解码线程、CPAL 输出重建、队列调度、预取、取消抢占、音量/EQ/ReplayGain | **高优先拆分**：按 `playback_loop.rs` / `output_stream.rs` / `prefetch.rs` / `remote_resolver.rs` 拆解，保持 `AudioEngine` 对外 API 不变 |
-| 2 | `src-tauri/src/providers/kugou/playback.rs` | 1,979 | 音频直链解析、多音质降级、KRC 候选评分与拉取、下载缓存 | 拆出 `krc_fetch.rs` 与 `audio_cache.rs`，统一 HTTP 重试器 |
-| 3 | `src-tauri/src/providers/kugou/cloud.rs` | 1,711 | 云歌单翻页、我喜欢同步、搜索、去重与权益识别 | 提取公共分页与 DTO 映射辅助函数，减少重复解析逻辑 |
-| 4 | `src-tauri/src/providers/kugou/community_auth.rs` | 1,595 | 二维码登录协议、加密签名、DPAPI 会话读写 | 清理早期短信/密码路径的历史冗余（保留签名与会话兼容） |
-| 5 | `src-tauri/src/commands/media.rs` | 1,184 | 歌词/封面读取、MP3+LRC 导出、魔数检测、Explorer 高亮定位 | 将导出与 Win32 Shell 定位下沉至 `services/export.rs`，保持 command 薄封装 |
-| 6 | `src-tauri/src/system/updater.rs` | 1,014 | 代理节点测速、稳定性评分、Minisign 验签更新安装 | 测速策略与安装包执行拆分为独立子模块，增加纯逻辑单测覆盖 |
-| 7 | `src-tauri/src/lyrics/manager.rs` | 992 | 平台优先拉取、本地回退、导入/绑定/搜索/译文编辑编排 | 可按 `platform_fetch.rs` 与 `local_manage.rs` 拆分；优化本地搜索扫描上限 |
-| 8 | `src-tauri/src/lyrics/ttml.rs` | 989 | 零依赖 XML 分词/DOM + W3C/Apple TTML 解析与单测 | 将通用微型 XML 读取器与 TTML 语义映射分层，便于复用 |
-| 9 | `src-tauri/src/database/repositories/song_repo.rs` | 934 | 歌曲 CRUD、专辑/艺术家聚合、级联删除与搜索 | 检查 `LIKE '%...%'` 全表扫描热点，评估大曲库（>1万首）分页性能 |
-| 10 | `src-tauri/src/commands/player.rs` | 886 | 30 个播放/队列/模式/云随机相关命令 | 将 `cloud_shuffle` 相关命令拆入 `commands/cloud_shuffle.rs` |
+| 1 | `src-tauri/src/audio/engine.rs` | 3,107 | 解码线程、CPAL 输出重建、队列调度、预取、取消抢占、音量/EQ/ReplayGain | **高优先拆分**：按 `playback_loop.rs` / `output_stream.rs` / `prefetch.rs` / `remote_resolver.rs` 拆解，保持 `AudioEngine` 对外 API 不变 |
+| 2 | `src-tauri/src/providers/kugou/playback.rs` | 1,886 | 音频直链解析、多音质降级、KRC 候选评分与拉取、真 LRU 下载缓存 | 拆出 `krc_fetch.rs` 与 `audio_cache.rs`，统一 HTTP 重试器 |
+| 3 | `src-tauri/src/providers/kugou/cloud.rs` | 1,614 | 云歌单翻页、我喜欢同步、搜索、去重与权益识别 | 提取公共分页与 DTO 映射辅助函数，减少重复解析逻辑 |
+| 4 | `src-tauri/src/providers/kugou/community_auth.rs` | 1,604 | 二维码登录协议、加密签名、DPAPI 会话读写 | 清理早期短信/密码路径的历史冗余（保留签名与会话兼容） |
+| 5 | `src-tauri/src/lyrics/manager.rs` | 979 | 平台优先拉取、本地回退、导入/绑定/目录迁移路径自愈/搜索/译文编辑 | 可按 `platform_fetch.rs` 与 `local_manage.rs` 拆分；优化本地搜索扫描上限 |
+| 6 | `src-tauri/src/database/repositories/song_repo.rs` | 955 | 歌曲 CRUD、专辑/艺术家聚合、分块级联与孤儿清理、搜索 | 评估大曲库（>1万首）`LIKE '%...%'` FTS5 或前缀索引优化 |
+| 7 | `src-tauri/src/system/lifecycle.rs` | 952 | WebView2 低内存参数注入、主/副窗生命周期状态机、表面恢复 | 保持 Win11 子类化与单渲染进程降级契约稳定 |
+| 8 | `src-tauri/src/system/updater.rs` | 940 | 代理节点测速、稳定性评分、Minisign 验签更新安装 | 测速策略与安装包执行拆分为独立子模块，增加纯逻辑单测覆盖 |
+| 9 | `src-tauri/src/lyrics/ttml.rs` | 924 | 零依赖 XML 分词/DOM + W3C/Apple TTML 解析与单测 | 将通用微型 XML 读取器与 TTML 语义映射分层，便于复用 |
+| 10 | `src-tauri/src/commands/player.rs` | 877 | 30 个播放/队列/模式/云随机相关命令（已全链路异步化与三窗定向广播） | 将 `cloud_shuffle` 相关命令拆入 `commands/cloud_shuffle.rs` |
 
 ### 4.2 前端 Top 10 大文件
 
 | 排名 | 文件路径 | 行数 | 当前职责概况 | 优化 / 拆分方向 |
 | ---: | --- | ---: | --- | --- |
-| 1 | `src/pages/SettingsPage.svelte` | 1,755 | 音频/EQ/音质/外观/背景/歌词/托盘/快捷键/更新/存储全部设置 | **高优先拆分**：沿用 `LyricsSettingsCard` / `CustomBackgroundCard` 模式，继续抽出 `AudioSettingsCard`、`EqSettingsCard`、`SystemSettingsCard`、`UpdaterSettingsCard` |
-| 2 | `src/components/LyricsPanel.svelte` | 1,708 | 沉浸封面、黑胶旋转/3D 倾斜、FFT 频谱、同步歌词、双语控制、导出按钮 | 拆出 `ImmersiveCoverPane.svelte` 与 `LyricsHeaderToolbar.svelte`，缩小状态响应式依赖范围 |
-| 3 | `src/app.css` | 1,320 | 全局设计 Token、6 套皮肤明暗变量、通用组件类、透明窗豁免 | 按 `styles/tokens.css`、`styles/skins.css`、`styles/surfaces.css` 分层组织，清理未用样式类 |
-| 4 | `src/components/PlayerBar.svelte` | 1,277 | 底栏三段式播放控制、进度气泡、音量、模式、桌面歌词/导出入口 | 拆出 `SeekProgressBar.svelte` 与 `VolumeControl.svelte` |
-| 5 | `src/pages/Favorites.svelte` | 1,256 | 本地收藏 + 云端收藏分栏、批量操作、搜索过滤 | 与 `LocalMusic` / `Playlists` 提炼公共多选工具条组件 |
-| 6 | `src/components/CloudShuffleModal.svelte` | 1,248 | 跨平台云随机配置、实时预览列表、入歌单动作 | 拆分配置面板与预览列表，降低弹窗首次挂载开销 |
-| 7 | `src/components/settings/CustomBackgroundCard.svelte` | 1,166 | 渐变/本地图片/纯色自定义背景编辑器 | 拆出预设色板与图片上传预览子组件 |
-| 8 | `src/pages/LocalMusic.svelte` | 1,129 | 歌曲/专辑/艺术家三视图、目录管理、扫描进度、移除确认弹窗 | 抽出专辑/艺术家网格视图组件 |
-| 9 | `src/pages/Playlists.svelte` | 1,056 | 自建歌单管理、曲目拖拽/多选/导出 | 复用统一歌单头与多选操作栏 |
-| 10 | `src/components/MiniPlayer.svelte` | 1,018 | 托盘悬浮迷你播放器 UI 与交互 | 审视样式与交互逻辑，保持低内存占用与 `mini` chunk 轻量 |
+| 1 | `src/components/LyricsPanel.svelte` | 1,870 | 沉浸封面、黑胶旋转/3D 倾斜、FFT 频谱、同步歌词、双语控制、收藏联动、导出 | **高优先拆分**：拆出 `ImmersiveCoverPane.svelte` 与 `LyricsHeaderToolbar.svelte`，缩小状态响应式依赖范围 |
+| 2 | `src/pages/SettingsPage.svelte` | 1,748 | 音频/EQ/音质/外观/背景/歌词/托盘/快捷键/更新/存储全部设置 | **高优先拆分**：沿用 `LyricsSettingsCard` / `CustomBackgroundCard` 模式，继续抽出 `AudioSettingsCard`、`EqSettingsCard`、`SystemSettingsCard`、`UpdaterSettingsCard` |
+| 3 | `src/components/PlayerBar.svelte` | 1,324 | 底栏三段式播放控制、进度气泡、音量、模式、收藏同步、桌面歌词/导出入口 | 拆出 `SeekProgressBar.svelte` 与 `VolumeControl.svelte` |
+| 4 | `src/components/MiniPlayer.svelte` | 1,294 | 灵动岛胶囊 + 展开卡片双态迷你播放器 UI 与交互 | 审视样式与交互逻辑，保持低内存占用与 `mini` chunk 轻量 |
+| 5 | `src/app.css` | 1,275 | 全局设计 Token、6 套皮肤明暗变量、通用组件类、透明窗豁免 | 按 `styles/tokens.css`、`styles/skins.css`、`styles/surfaces.css` 分层组织，清理未用样式类 |
+| 6 | `src/components/CloudShuffleModal.svelte` | 1,188 | 跨平台云随机配置、实时预览列表、入歌单动作 | 拆分配置面板与预览列表，降低弹窗首次挂载开销 |
+| 7 | `src/pages/Favorites.svelte` | 1,181 | 本地收藏 + 云端收藏分栏、批量操作、搜索过滤 | 与 `LocalMusic` / `Playlists` 提炼公共多选工具条组件 |
+| 8 | `src/components/settings/CustomBackgroundCard.svelte` | 1,112 | 渐变/本地图片/纯色自定义背景编辑器 | 拆出预设色板与图片上传预览子组件 |
+| 9 | `src/pages/LocalMusic.svelte` | 1,066 | 歌曲/专辑/艺术家三视图、目录管理、扫描进度、移除确认弹窗 | 抽出专辑/艺术家网格视图组件 |
+| 10 | `src/pages/Playlists.svelte` | 1,017 | 自建歌单管理、曲目拖拽/多选/导出 | 复用统一歌单头与多选操作栏 |
 
 ---
 
 ## 5. 数据持久化、缓存配额与运行时性能特征
 
-### 5.1 SQLite Schema v10（20 张表 + 11 个索引）
+### 5.1 SQLite Schema v10（20 张表 + 14 个索引）
 
 - **本地库与播放**：`songs`（索引：`source_type`, `title`, `artist`, `created_at`, unique `local_path`, unique `remote_key`）、`music_directories`、`playlists`、`playlist_songs`（索引：order）、`favorites`、`recent_plays`（索引：`last_played`）、`hidden_paths`、`track_positions`。
 - **云端同步**：`platform_accounts`、`remote_tracks`（索引：`provider_id`）、`remote_playlists`、`remote_playlist_tracks`、`remote_favorites`、`remote_recent_plays`（索引：`played_at DESC`）、`sync_history`。
@@ -174,13 +174,13 @@
 | 目录 / 文件 | 用途 | 清理 / 安全策略 |
 | --- | --- | --- |
 | `rustmusic.db` | 主 SQLite 数据库 | WAL 模式 + `busy_timeout(5000ms)` |
-| `remote_audio/` | 云端音频分音质缓存 | 上限 **2 GiB**，LRU 自动淘汰；下载先写唯一 `.part` 文件校验 Symphonia 可解码后再原子改名 |
+| `remote_audio/` | 云端音频分音质缓存 | 上限 **2 GiB**，命中刷新 `mtime` 真 LRU 自动淘汰；下载先写唯一 `.part` 文件校验 Symphonia 可解码后再原子改名 |
 | `remote_lyrics/` | 平台歌词缓存（酷狗 `<hash>.krc.txt`/`.lrc`、网易云 `ne_<id>.bundle.json` v2、本地曲平台匹配 `local_<hash>.*`） | 失败查询写入 **24h 负缓存** 避免重复请求上游；换源/手动刷新会覆盖旧缓存 |
-| `imported_lyrics/` | 用户导入的 `.lrc`/`.elrc`/`.ttml`/`.yrc`/`.krc` 及伴随译文 | 通过 `lyric_bindings` 表按稳定 `song_key` 关联 |
-| `covers/` & `remote_covers/` | 本地与云端封面缓存 | 通过 Tauri `assetProtocol`（`convertFileSrc`）直读，不经 Base64 IPC |
-| `backgrounds/` | 自定义背景原图 + Rust 预渲染模糊图 | 前端仅渲染 `<img>`，**禁止全屏实时 CSS `backdrop-filter`** |
+| `imported_lyrics/` | 用户导入的 `.lrc`/`.elrc`/`.ttml`/`.yrc`/`.krc` 及伴随译文 | 通过 `lyric_bindings` 表按稳定 `song_key` 关联，目录迁移后自动自愈托管路径，清缓存时保留 |
+| `covers/` & `remote_covers/` | 本地与云端封面缓存 | 通过 Tauri `assetProtocol`（`convertFileSrc`）直读，不经 Base64 IPC；`remote_covers/` 上限 **512 MiB** LRU 淘汰且唯一 `.part` 原子落盘 |
+| `backgrounds/` | 自定义背景原图 + Rust 预渲染模糊图 | 前端仅渲染 `<img>`，**禁止全屏实时 CSS `backdrop-filter`**；清缓存时保留 |
 | `kugou_session.bin` / `netease_session.json` | 平台登录态（含 `token_refreshed_at`） | Windows **DPAPI** 加密（仅当前用户可解密）；后台每 12 小时巡检、满 3 天自动静默续期，网易云自动回写 `Set-Cookie` 轮换的新 `MUSIC_U` / `__csrf` |
-| `storage.json` | 数据目录迁移指针 | 迁移时做一致性拷贝 + 可写探针 |
+| `storage.json` | 数据目录迁移指针 | 迁移完整覆盖 6 类数据目录与 4 个核心数据库/DPAPI 会话文件，带一致性拷贝 + 可写探针 |
 
 ### 5.3 渲染、内存与音频实时性设计
 
@@ -237,20 +237,20 @@
 
 ### P0 — 架构可维护性与核心热点解耦
 
-1. **拆分 `src-tauri/src/audio/engine.rs`（3,325 行）**
+1. **拆分 `src-tauri/src/audio/engine.rs`（3,107 行）**
    - 目标：拆分为引擎核心循环、CPAL 输出流自愈模块、云端预取/解析模块、状态快照构造模块，单文件控制在 700 行以内。
-   - 验收：不改变任何公开方法签名与事件契约，323+ Rust 单测全绿。
-2. **拆分 `src/pages/SettingsPage.svelte`（1,755 行）与 `src/components/LyricsPanel.svelte`（1,708 行）**
+   - 验收：不改变任何公开方法签名与事件契约，334+ Rust 单测全绿。
+2. **拆分 `src/pages/SettingsPage.svelte`（1,748 行）与 `src/components/LyricsPanel.svelte`（1,870 行）**
    - 目标：按功能卡片抽离子组件（均衡器卡片、音频输出卡片、系统/快捷键卡片、沉浸封面区、歌词工具栏），减少单次设置修改引发的整页响应式重算，并观察 `SettingsPage` / `LyricsPanel` JS chunk 体积变化。
-3. **下沉 `src-tauri/src/commands/media.rs`（1,184 行）中的业务逻辑**
-   - 目标：将导出与 Explorer Shell 定位抽入 `services/export.rs`，让 `commands/` 回归纯参数校验与调用薄层。
+3. **[已完成] 下沉 `src-tauri/src/commands/media.rs` 中的导出与 Shell 定位业务逻辑**
+   - 现状：已拆入 `src-tauri/src/services/export.rs`（685 行），`commands/media.rs` 精简至 363 行纯 IPC 薄封装。
 
 ### P1 — 质量防线、运行时性能与存储查询优化
 
 4. **补齐前端纯逻辑单元测试（Vitest）**
    - 目标：优先覆盖 `src/services/lyricSync.ts`（二分定位、边界/空行、倍速插值、跳进度）、`src/stores/lyrics.svelte.ts`（双语模式切换、预设应用不丢坐标）和 `src/services/export.ts`；在引入测试依赖前先向用户确认联网安装。
-5. **大曲库（10,000+ 首）SQLite 查询与索引审计**
-   - 目标：对 `song_repo.rs`、`sync_repo.rs`、`cloud_shuffle.rs` 的高频查询运行 `EXPLAIN QUERY PLAN` 基准测试；评估对 `songs(album, artist)`、`remote_playlist_tracks(playlist_id)` 等加联合索引，优化 `LIKE '%kw%'` 搜索延迟。
+5. **大曲库（10,000+ 首）SQLite 搜索与查询基准压测**
+   - 目标：v0.8.1 已补齐 `idx_songs_local_album_artist`、`idx_remote_playlist_tracks_track`、`idx_remote_favorites_track` 索引；后续可对 `song_repo.rs`、`sync_repo.rs`、`cloud_shuffle.rs` 运行 `EXPLAIN QUERY PLAN` 压测，并评估 FTS5 或内存前缀索引以优化前导通配符 `LIKE '%kw%'` 搜索延迟。
 6. **大列表与歌词面板渲染压测优化**
    - 目标：审计 `SongList.svelte` 虚拟滚动（当前阈值 >80 行）的 DOM 节点回收、封面 `convertFileSrc` 并发解码峰值、以及 `app.css`（1,320 行）拆分与冗余规则清理，进一步降低主窗口与歌词页 WebView2 内存占用。
 7. **HTTP 客户端与下载重试公共抽象**
@@ -282,8 +282,8 @@ pnpm run check
 # 2. 前端三入口生产构建（目标：index.html / mini.html / desktop-lyrics.html 全部生成）
 pnpm build
 
-# 3. Rust 离线单元测试（目标：331 passed, 0 failed, 0 compiler warnings）
-Push-Location src-tauri; cargo test --lib --offline; Pop-Location
+# 3. Rust 离线单元测试与零警告 Clippy 检查（目标：334 passed, 0 failed, 0 warnings）
+Push-Location src-tauri; cargo clippy --all-targets --offline -- -D warnings; cargo test --lib --offline; Pop-Location
 ```
 
 ### 8.2 本地签名打包（NSIS + Minisign + `latest.json`）

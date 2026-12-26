@@ -10,18 +10,13 @@ use lofty::prelude::ItemKey;
 use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RgMode {
+    #[default]
     Off,
     Track,
     Album,
-}
-
-impl Default for RgMode {
-    fn default() -> Self {
-        RgMode::Off
-    }
 }
 
 impl RgMode {

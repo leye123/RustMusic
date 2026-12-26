@@ -24,6 +24,65 @@ use crate::providers::netease::cloud::NeteaseLyricBundle;
 use crate::state::AppState;
 
 const LYRICS_MISS_TTL_SECS: u64 = 24 * 60 * 60;
+/// 允许直接通过本地路径导入的最大歌词文件体积（2 MiB），防止误传超大二进制文件撑爆内存
+const MAX_IMPORT_LYRIC_BYTES: u64 = 2 * 1024 * 1024;
+const ALLOWED_LYRIC_EXTS: &[&str] = &["lrc", "elrc", "ttml", "xml", "yrc", "krc", "txt"];
+
+/// 解析 `lyric_bindings` 中记录的歌词/翻译路径：
+/// - 若绑定文件位于 `imported_lyrics/` 托管子目录下（含历史绝对路径或相对路径），优先重定向到当前
+///   `data_dir/imported_lyrics/<文件名>`，确保用户执行「数据目录迁移」并删除旧目录后自定义歌词依然无缝可用；
+/// - 若为用户外部磁盘上的独立歌词文件，则保持原路径读取。
+pub fn resolve_managed_lyric_path(data_dir: &Path, stored_path: &str) -> PathBuf {
+    let raw = Path::new(stored_path);
+    if !raw.is_absolute() {
+        return data_dir.join(raw);
+    }
+    let in_managed_subdir = raw
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("imported_lyrics"))
+        .unwrap_or(false);
+    if in_managed_subdir {
+        if let Some(fname) = raw.file_name() {
+            let candidate = data_dir.join("imported_lyrics").join(fname);
+            if candidate.is_file() || !raw.is_file() {
+                return candidate;
+            }
+        }
+    }
+    raw.to_path_buf()
+}
+
+/// 校验用户通过路径直接导入的歌词文件合法性（扩展名白名单 + 体积上限）
+fn read_validated_lyric_file(path: &Path, label: &str) -> Result<(String, Option<String>), String> {
+    if !path.is_file() {
+        return Err(format!("指定的{}不存在", label));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let allowed = ext
+        .as_deref()
+        .map(|e| ALLOWED_LYRIC_EXTS.contains(&e))
+        .unwrap_or(false);
+    if !allowed {
+        return Err(format!(
+            "不支持的{}格式（仅支持 .lrc / .elrc / .ttml / .xml / .yrc / .krc / .txt）",
+            label
+        ));
+    }
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("无法读取{}信息：{}", label, e))?
+        .len();
+    if len > MAX_IMPORT_LYRIC_BYTES {
+        return Err(format!("{}体积过大（上限 2 MB）", label));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取{}失败（请确认为 UTF-8 文本）：{}", label, e))?;
+    Ok((text, ext))
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -130,16 +189,16 @@ pub async fn load_song_lyrics(state: &AppState, song_id: i64) -> Result<Lyrics, 
         (b, m)
     };
 
-    // 1) 优先读取用户显式绑定的主歌词文件
+    // 1) 优先读取用户显式绑定的主歌词文件（支持数据目录迁移后的 imported_lyrics 自愈定位）
     let mut lyrics = if let Some(ref path_str) = binding.as_ref().and_then(|b| b.lyric_path.clone()) {
-        let p = PathBuf::from(path_str);
+        let p = resolve_managed_lyric_path(&state.data_dir, path_str);
         match std::fs::read_to_string(&p) {
             Ok(text) => {
                 let ext = p.extension().and_then(|e| e.to_str());
                 match parse_auto(&text, ext) {
                     Ok(mut parsed) => {
                         parsed.source = LyricSource::UserImported;
-                        parsed.source_path = Some(path_str.clone());
+                        parsed.source_path = Some(p.to_string_lossy().into_owned());
                         parsed
                     }
                     Err(err) => {
@@ -176,7 +235,7 @@ pub async fn load_song_lyrics(state: &AppState, song_id: i64) -> Result<Lyrics, 
 
     // 3) 若用户单独绑定了外部翻译文件，合并对齐到主歌词上
     if let Some(ref tr_path_str) = binding.as_ref().and_then(|b| b.translation_path.clone()) {
-        let tr_path = PathBuf::from(tr_path_str);
+        let tr_path = resolve_managed_lyric_path(&state.data_dir, tr_path_str);
         let lang = binding
             .as_ref()
             .and_then(|b| b.translation_lang.clone())
@@ -194,7 +253,7 @@ pub async fn load_song_lyrics(state: &AppState, song_id: i64) -> Result<Lyrics, 
                             true,
                             DEFAULT_ALIGN_TOLERANCE_MS,
                         );
-                        lyrics.translation_path = Some(tr_path_str.clone());
+                        lyrics.translation_path = Some(tr_path.to_string_lossy().into_owned());
                     }
                     Err(e) => {
                         lyrics
@@ -720,12 +779,7 @@ pub async fn import_lyric_for_song(
         (saved, raw_text, ext)
     } else if let Some(path_str) = file_path {
         let p = PathBuf::from(&path_str);
-        if !p.is_file() {
-            return Err("指定的歌词文件不存在".to_string());
-        }
-        let raw_text = std::fs::read_to_string(&p)
-            .map_err(|e| format!("读取歌词文件失败：{}", e))?;
-        let ext = p.extension().and_then(|e| e.to_str()).map(str::to_string);
+        let (raw_text, ext) = read_validated_lyric_file(&p, "歌词文件")?;
         parse_auto(&raw_text, ext.as_deref()).map_err(|e| e.to_string())?;
         (p, raw_text, ext)
     } else {
@@ -788,13 +842,8 @@ pub async fn import_translation_for_song(
         )?
     } else if let Some(path_str) = file_path {
         let p = PathBuf::from(&path_str);
-        if !p.is_file() {
-            return Err("指定的翻译歌词文件不存在".to_string());
-        }
-        let raw_text = std::fs::read_to_string(&p)
-            .map_err(|e| format!("读取翻译文件失败：{}", e))?;
-        let ext = p.extension().and_then(|e| e.to_str());
-        parse_auto(&raw_text, ext).map_err(|e| e.to_string())?;
+        let (raw_text, ext) = read_validated_lyric_file(&p, "翻译歌词文件")?;
+        parse_auto(&raw_text, ext.as_deref()).map_err(|e| e.to_string())?;
         p
     } else {
         return Err("请提供要导入的翻译歌词文件".to_string());
@@ -1010,5 +1059,24 @@ mod tests {
             Some("ha lo")
         );
         assert_eq!(lyrics.lines[1].translation.as_deref(), Some("世界"));
+    }
+
+    #[test]
+    fn resolve_managed_lyric_path_heals_migrated_imported_lyrics_dir() {
+        let new_root = std::env::temp_dir().join(format!("rm_lyric_migrated_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&new_root);
+        std::fs::create_dir_all(new_root.join("imported_lyrics")).unwrap();
+        let migrated_file = new_root.join("imported_lyrics").join("abc123_main.lrc");
+        std::fs::write(&migrated_file, "[00:01.00]migrated").unwrap();
+
+        // 数据库里存的是迁移前旧盘符下的绝对路径，应自动重定向到新 data_dir/imported_lyrics/
+        let old_stored = r"C:\OldAppData\com.rustmusic.app\imported_lyrics\abc123_main.lrc";
+        assert_eq!(resolve_managed_lyric_path(&new_root, old_stored), migrated_file);
+
+        // 用户外部独立路径（非 imported_lyrics 子目录）保持不变
+        let external = r"D:\MyMusic\Album\song.ttml";
+        assert_eq!(resolve_managed_lyric_path(&new_root, external), PathBuf::from(external));
+
+        let _ = std::fs::remove_dir_all(&new_root);
     }
 }

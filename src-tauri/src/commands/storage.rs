@@ -75,13 +75,37 @@ fn gather(base: &Path, data_dir: &Path) -> StorageInfo {
         });
     }
 
-    let session = data_dir.join("kugou_session.json");
-    if session.exists() {
-        let bytes = bytes_of_file(&session);
+    // 用户主动导入的数据资源（随数据目录迁移保留，清理缓存时绝不误删）
+    let mut extra_bytes = 0u64;
+    for (dir, label) in [
+        ("backgrounds", "自定义背景资源"),
+        ("imported_lyrics", "导入与绑定歌词"),
+    ] {
+        let path = data_dir.join(dir);
+        if path.exists() {
+            let bytes = storage::dir_size(&path);
+            extra_bytes += bytes;
+            items.push(StorageItem {
+                key: dir.into(),
+                name: label.into(),
+                path: path.to_string_lossy().into_owned(),
+                bytes,
+                kind: "user".into(),
+            });
+        }
+    }
+
+    // 酷狗会话：优先检测 DPAPI 加密的 kugou_session.bin，兼容历史遗留 kugou_session.json
+    let kg_bin = data_dir.join("kugou_session.bin");
+    let kg_legacy = data_dir.join("kugou_session.json");
+    if kg_bin.exists() || kg_legacy.exists() {
+        let primary = if kg_bin.exists() { &kg_bin } else { &kg_legacy };
+        let bytes = bytes_of_file(&kg_bin) + bytes_of_file(&kg_legacy);
+        extra_bytes += bytes;
         items.push(StorageItem {
             key: "session".into(),
             name: "酷狗登录会话".into(),
-            path: session.to_string_lossy().into_owned(),
+            path: primary.to_string_lossy().into_owned(),
             bytes,
             kind: "session".into(),
         });
@@ -90,6 +114,7 @@ fn gather(base: &Path, data_dir: &Path) -> StorageInfo {
     let ne_session = data_dir.join("netease_session.json");
     if ne_session.exists() {
         let bytes = bytes_of_file(&ne_session);
+        extra_bytes += bytes;
         items.push(StorageItem {
             key: "netease_session".into(),
             name: "网易云登录会话".into(),
@@ -105,18 +130,30 @@ fn gather(base: &Path, data_dir: &Path) -> StorageInfo {
         is_custom: data_dir != base,
         db_bytes,
         cache_bytes,
-        total_bytes: db_bytes + cache_bytes,
+        total_bytes: db_bytes + cache_bytes + extra_bytes,
         items,
     }
 }
 
+/// 解析当前生效的数据目录（优先遵循 `RUSTMUSIC_DATA_DIR` 环境变量覆盖，否则读取指针）
+fn active_data_dir(base: &Path, state: &AppState) -> PathBuf {
+    if std::env::var_os("RUSTMUSIC_DATA_DIR")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
+        state.data_dir.clone()
+    } else {
+        storage::resolve_data_dir(base)
+    }
+}
+
 #[tauri::command]
-pub fn get_storage_info(app: AppHandle) -> Result<StorageInfo, String> {
+pub fn get_storage_info(app: AppHandle, state: State<'_, AppState>) -> Result<StorageInfo, String> {
     let base = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("无法获取应用数据目录：{}", e))?;
-    let data_dir = storage::resolve_data_dir(&base);
+    let data_dir = active_data_dir(&base, &state);
     Ok(gather(&base, &data_dir))
 }
 
@@ -131,7 +168,7 @@ pub async fn migrate_storage(
         .path()
         .app_data_dir()
         .map_err(|e| format!("无法获取应用数据目录：{}", e))?;
-    let current = storage::resolve_data_dir(&base);
+    let current = active_data_dir(&base, &state);
 
     let raw = target.trim().trim_matches('"');
     if raw.is_empty() {
@@ -223,15 +260,19 @@ fn migrate_blocking(db: &Db, current: &Path, target: &Path) -> Result<(), String
 ///
 /// kind: covers / remote_audio / remote_covers / remote_lyrics / all
 #[tauri::command]
-pub async fn clear_cache(app: AppHandle, kind: String) -> Result<u64, String> {
+pub async fn clear_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<u64, String> {
     let base = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("无法获取应用数据目录：{}", e))?;
-    let data_dir = storage::resolve_data_dir(&base);
+    let data_dir = active_data_dir(&base, &state);
 
     let targets: Vec<&str> = match kind.as_str() {
-        "all" => vec!["covers", "remote_audio", "remote_covers", "remote_lyrics"],
+        "all" => storage::CACHE_SUBDIRS.to_vec(),
         "covers" => vec!["covers"],
         "remote_audio" => vec!["remote_audio"],
         "remote_covers" => vec!["remote_covers"],
@@ -276,12 +317,12 @@ fn clear_dir(dir: &Path) -> u64 {
 
 /// 在资源管理器里打开当前数据目录
 #[tauri::command]
-pub fn open_storage_dir(app: AppHandle) -> Result<(), String> {
+pub fn open_storage_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let base = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("无法获取应用数据目录：{}", e))?;
-    let data_dir = storage::resolve_data_dir(&base);
+    let data_dir = active_data_dir(&base, &state);
     let path = if data_dir.exists() { data_dir } else { base };
 
     #[cfg(target_os = "windows")]
@@ -320,8 +361,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&target);
         std::fs::create_dir_all(base.join("covers")).unwrap();
+        std::fs::create_dir_all(base.join("backgrounds")).unwrap();
+        std::fs::create_dir_all(base.join("imported_lyrics")).unwrap();
         std::fs::write(base.join("covers/a.jpg"), b"img").unwrap();
+        std::fs::write(base.join("backgrounds/bg-1.jpg"), b"bg").unwrap();
+        std::fs::write(base.join("imported_lyrics/song_main.lrc"), b"[00:01.00]hi").unwrap();
+        std::fs::write(base.join("kugou_session.bin"), b"dpapi_kg").unwrap();
         std::fs::write(base.join("kugou_session.json"), b"{\"token\":\"x\"}").unwrap();
+        std::fs::write(base.join("netease_session.json"), b"{\"v\":1,\"encrypted\":\"ne\"}").unwrap();
 
         // 在源目录建库并写一首歌
         let db = Db::open(base.join("rustmusic.db")).unwrap();
@@ -344,7 +391,11 @@ mod tests {
             assert_eq!(count, 1, "迁移后的数据库应保留歌曲");
         }
         assert!(target.join("covers/a.jpg").exists());
+        assert!(target.join("backgrounds/bg-1.jpg").exists());
+        assert!(target.join("imported_lyrics/song_main.lrc").exists());
+        assert!(target.join("kugou_session.bin").exists());
         assert!(target.join("kugou_session.json").exists());
+        assert!(target.join("netease_session.json").exists());
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&target);
