@@ -367,3 +367,52 @@ pub fn minimize_to_tray(app: tauri::AppHandle) -> Result<(), AppError> {
     }
     Ok(())
 }
+
+/// 获取全局快捷键配置及每一项在当前系统中的注册状态（是否生效 / 是否与其他软件冲突）
+#[tauri::command]
+pub fn get_global_shortcuts(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::system::hotkey::GlobalShortcutsStatus, AppError> {
+    Ok(crate::system::hotkey::current_status(&app, &state))
+}
+
+/// 切换全局快捷键总开关（立即生效并持久化）
+#[tauri::command]
+pub fn set_global_shortcuts_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<crate::system::hotkey::GlobalShortcutsStatus, AppError> {
+    crate::system::hotkey::set_enabled(&app, &state, enabled)
+}
+
+/// 修改或解绑单项全局快捷键（`accelerator` 为空串表示清空解绑），立即重注册并返回最新冲突状态
+#[tauri::command]
+pub fn update_global_shortcut(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    accelerator: String,
+) -> Result<crate::system::hotkey::GlobalShortcutsStatus, AppError> {
+    crate::system::hotkey::update_shortcut(&app, &state, &id, &accelerator)
+}
+
+/// 一键恢复默认全局快捷键并重新注册
+#[tauri::command]
+pub fn reset_global_shortcuts(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::system::hotkey::GlobalShortcutsStatus, AppError> {
+    crate::system::hotkey::reset_defaults(&app, &state)
+}
+
+/// 设置页录制新快捷键期间临时暂停/恢复系统热键捕获
+#[tauri::command]
+pub fn set_global_shortcuts_recording(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    recording: bool,
+) {
+    crate::system::hotkey::set_recording_paused(&app, &state, recording);
+}

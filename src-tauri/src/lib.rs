@@ -434,9 +434,9 @@ pub fn run() {
             // 迷你播放器窗口改为懒创建：第一次悬停托盘图标时才建（见 system::mini）。
             // 启动就建一个隐藏 WebView 等于常驻一个渲染进程，实测多约 26 MB 私有内存。
 
-            // 创建系统托盘 + 注册全局快捷键
+            // 创建系统托盘 + 注册全局快捷键（逐项注册并记录冲突状态供设置页诊断与改键）
             let _ = tray::setup_tray(app.handle());
-            let _ = hotkey::register_hotkeys(app.handle());
+            hotkey::register_hotkeys(app.handle());
 
             // 系统级控制入口：状态同步（托盘/SMTC/任务栏）、任务栏缩略图按钮、系统媒体控制
             crate::system::init(app.handle());
@@ -619,6 +619,11 @@ pub fn run() {
             system_commands::get_eq_meta,
             system_commands::get_eq_settings,
             system_commands::set_eq_settings,
+            system_commands::get_global_shortcuts,
+            system_commands::set_global_shortcuts_enabled,
+            system_commands::update_global_shortcut,
+            system_commands::reset_global_shortcuts,
+            system_commands::set_global_shortcuts_recording,
             updater_commands::get_update_settings,
             updater_commands::set_update_settings,
             updater_commands::probe_update_routes,

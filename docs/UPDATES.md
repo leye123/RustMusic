@@ -3,7 +3,7 @@
 本文档记录 RustMusic 从初版到当前版本的功能演进、关键实现决策与已知限制。
 接口细节、UI 规范、依赖清单等零散文档已合并到此，项目只维护这一份更新记录。
 
-- 当前版本：**0.8.1**
+- 当前版本：**0.8.2**
 - 技术栈：Rust（Tauri 2）+ Svelte 5（runes）+ TypeScript + Vite 8 + Tailwind CSS v4 + CPAL/Symphonia
 - 支持平台：Windows 10 / 11（x64）
 
@@ -35,10 +35,22 @@
 | 0.7.6 | 一键导出歌词与 MP3 | 沉浸页/底栏/全局右键菜单/歌单行一键导出 MP3、`.lrc` 歌词或打包导出、纯文本歌词一键复制、真实容器魔数校验、偏移量同步导出与资源管理器高亮定位 |
 | 0.8.0 | 歌词生态、桌面悬浮歌词、灵动岛迷你播放器与深度内存优化 | 统一多格式逐字歌词（LRC/ELRC/TTML/YRC/KRC）与平台优先缓存、5 种双语与 3 种逐字动效、独立透明置顶桌面悬浮歌词、顶部灵动岛迷你播放器（默认关闭零常驻内存）、8 方向自由缩放与响应式布局、云平台 3 天静默续期与 Cookie 轮换、默认低内存模式（关 GPU）与零闪屏恢复 |
 | 0.8.1 | 存储迁移完整性、多窗口同步、安全与架构加固 | 存储迁移补齐背景/导入歌词/DPAPI 会话与路径自愈、分块删歌与歌词孤儿清理、播放全异步与三窗独立定向广播、桌面歌词拖拽去抖与灵动岛锚点防抖、真 LRU 音频缓存与 512 MiB 封面配额、SQLite 复合索引与分批扫描/音频后缀监听过滤、三窗收藏与平台提示统一、`services/export.rs` 解耦、严格 `script-src 'self'` CSP 与只读目录回退、全仓零 Clippy 警告与 CI 恢复 |
+| 0.8.2 | 全局快捷键修复、冲突诊断与录制改键 | 强类型 `HotkeyAction` 闭包逐项独立注册（根治 `Shortcut::to_string()` 大小写失配与单项冲突连坐中断）、设置页实时生效/占用诊断面板、一键按键录制自定义与持久化、录制期临时挂起防误触、热键调音量异步落库与空队列播放兜底 |
 
 ---
 
-## 近期版本记录（0.6.9 – 0.8.1）
+## 近期版本记录（0.6.9 – 0.8.2）
+
+### 0.8.2：全局快捷键全面修复、冲突诊断与可视化录制自定义
+
+1. **全局快捷键失效根因修复与逐项容错注册（`src-tauri/src/system/hotkey.rs`）**
+   - **根除字符串反查失配**：`tauri-plugin-global-shortcut 2.4.1`（底层 `global-hotkey 0.8.0`）的 `Display for HotKey` 固定输出小写完整修饰键（如 `"Ctrl+Alt+Space"` 序列化为 `"control+alt+Space"`，`"Ctrl+Alt+Shift+KeyL"` 序列化为 `"shift+control+alt+KeyL"`），导致旧实现回调中按 `"Ctrl+Alt+..."` 与 `contains("Shift")` 匹配恒失败。重构为定义强类型枚举 `HotkeyAction`（7 项动作），逐条调用 `on_shortcut(shortcut, move |app, _, event| execute_action(app, action))` 在闭包内直接按值捕获动作，底层按整型 `HotKey::id()` 分发，零字符串比对开销且永不失配。
+   - **根除单项冲突连坐失败**：废弃整组 `on_shortcuts([...])?` 批量短路注册，改为逐条独立向系统 `RegisterHotKey` 注册并缓存每项的真实注册状态（`HotkeyBindingStatus`）。当某一项（如 `Ctrl+Alt+方向键` 被 Intel 核显控制中心占用，或某组合键被微信/QQ/词典抢占）返回 `ERROR_HOTKEY_ALREADY_REGISTERED` 时，仅将该项标记为冲突并生成中文诊断说明，其余未冲突热键照常注册生效。
+   - **交互与实时响应加固**：热键调节音量改为引擎原子步进 + 调大时自动解静音 + 立即向所有可见窗口推送 `player-state` + `spawn_blocking` 异步写库，彻底消除在 Win32 `WM_HOTKEY` 主线程上等待 SQLite 锁的风险；首次启动空队列时按下「播放 / 暂停」热键自动异步载入本地曲库开始播放。
+2. **设置页实时冲突诊断与交互式录制自定义（`src/components/settings/GlobalShortcutsCard.svelte` / `commands/system.rs`）**
+   - 新增 5 个系统快捷键管理命令（`get_global_shortcuts`、`set_global_shortcuts_enabled`、`update_global_shortcut`、`reset_global_shortcuts`、`set_global_shortcuts_recording`），配置以 JSON 持久化于 SQLite `settings` 表（`global_shortcuts_config`），兼容旧库零迁移成本。
+   - 从 `SettingsPage.svelte` 抽离独立设置卡片组件 `GlobalShortcutsCard.svelte`：展示每项快捷键实时状态徽标（`已生效` / `被占用` / `未绑定` / `已停用`）及占用告警横幅；支持全局总开关、点击任意按键直接录制新组合键（进入录制态时自动临时挂起系统热键捕获避免按下已注册键被系统截走，`Esc` 取消、`Backspace/Delete` 清空解绑，失焦或销毁自动恢复）、应用内重键检测、普通打字键无修饰符防呆拦截（放行 `F1–F24` 与多媒体键）及单项/全局一键恢复默认。
+   - 验证：`pnpm run check` 0 error / 0 warning；`pnpm build`（3 入口）通过；`cargo clippy --all-targets --offline -- -D warnings` 0 warnings；`cargo test --lib --offline` **338 passed, 0 failed, 3 ignored**（新增 4 项快捷键序列化往返、唯一性与防呆单测），真机 NSIS 安装验证通过。
 
 ### 0.8.1：存储迁移完整性、多窗口同步、缓存/数据库性能、安全加固与零警告工程治理
 

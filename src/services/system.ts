@@ -43,7 +43,38 @@ export interface EqMeta {
   maxGainDb: number;
 }
 
+export interface HotkeyBindingStatus {
+  id: string;
+  label: string;
+  accelerator: string;
+  displayKeys: string;
+  defaultAccelerator: string;
+  defaultDisplayKeys: string;
+  registered: boolean;
+  error: string | null;
+}
+
+export interface GlobalShortcutsStatus {
+  enabled: boolean;
+  items: HotkeyBindingStatus[];
+}
+
 export const systemApi = {
+  async getGlobalShortcuts(): Promise<GlobalShortcutsStatus> {
+    return invoke('get_global_shortcuts');
+  },
+  async setGlobalShortcutsEnabled(enabled: boolean): Promise<GlobalShortcutsStatus> {
+    return invoke('set_global_shortcuts_enabled', { enabled });
+  },
+  async updateGlobalShortcut(id: string, accelerator: string): Promise<GlobalShortcutsStatus> {
+    return invoke('update_global_shortcut', { id, accelerator });
+  },
+  async resetGlobalShortcuts(): Promise<GlobalShortcutsStatus> {
+    return invoke('reset_global_shortcuts');
+  },
+  async setGlobalShortcutsRecording(recording: boolean): Promise<void> {
+    return invoke('set_global_shortcuts_recording', { recording });
+  },
   async getEqMeta(): Promise<EqMeta> {
     return invoke('get_eq_meta');
   },

@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Palette, LogOut, Mic2, Keyboard, Check, Minus, Minimize2, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2, Download, RefreshCw, ShieldCheck, Zap, RotateCw } from '@lucide/svelte';
+  import { Palette, LogOut, Mic2, Check, Minus, Minimize2, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2, Download, RefreshCw, ShieldCheck, Zap, RotateCw } from '@lucide/svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { systemApi, DEFAULT_SHORTCUTS, type AppSettings } from '../services/system';
+  import { systemApi, type AppSettings } from '../services/system';
   import { playerApi } from '../services/player';
   import { storageApi, formatBytes, type StorageInfo } from '../services/storage';
   import { libraryApi } from '../services/library';
@@ -13,6 +13,7 @@
   import type { UpdateRouteMode } from '../services/updater';
   import CustomBackgroundCard from '../components/settings/CustomBackgroundCard.svelte';
   import LyricsSettingsCard from '../components/settings/LyricsSettingsCard.svelte';
+  import GlobalShortcutsCard from '../components/settings/GlobalShortcutsCard.svelte';
 
   let appVersion = $state('');
   let mirrorInput = $state('');
@@ -1139,18 +1140,7 @@
     </div>
   </section>
 
-  <section class="card">
-    <div class="head"><span class="head-ico tone-teal"><Keyboard size={16} /></span><h3>全局快捷键</h3></div>
-    <p class="muted">以下快捷键在应用后台时同样有效。</p>
-    <div class="shortcut-list">
-      {#each DEFAULT_SHORTCUTS as sc (sc.keys)}
-        <div class="shortcut-row">
-          <span>{sc.action}</span>
-          <kbd>{sc.keys}</kbd>
-        </div>
-      {/each}
-    </div>
-  </section>
+  <GlobalShortcutsCard onsaved={flashSaved} />
 
   <section class="card">
     <div class="head"><span class="head-ico tone-indigo"><Mic2 size={16} /></span><h3>系统媒体控制</h3></div>
@@ -1248,33 +1238,6 @@
   }
   .value {
     font-size: 12px;
-    color: var(--text-muted);
-  }
-  .shortcut-list {
-    margin-top: 14px;
-    border: 1px solid var(--border-soft);
-    border-radius: var(--r-md);
-    overflow: hidden;
-  }
-  .shortcut-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--divider);
-    font-size: 13px;
-  }
-  .shortcut-row:last-child {
-    border-bottom: none;
-  }
-  kbd {
-    padding: 3px 9px;
-    border-radius: var(--r-xs);
-    background: var(--panel-hover);
-    border: 1px solid var(--border);
-    font-size: 11px;
-    font-family: inherit;
-    font-weight: 500;
     color: var(--text-muted);
   }
   .badge {
