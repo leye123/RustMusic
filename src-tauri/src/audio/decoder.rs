@@ -3,7 +3,15 @@
 
 use std::path::Path;
 
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::audio::Channels;
+use symphonia::core::codecs::audio::{
+    AudioCodecId, AudioDecoder, AudioDecoderOptions,
+    well_known::{
+        CODEC_ID_AAC, CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_MS, CODEC_ID_ALAC, CODEC_ID_FLAC,
+        CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS,
+        CODEC_ID_WAVPACK,
+    },
+};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
@@ -28,18 +36,86 @@ pub struct StreamDecoder {
     pub channels: usize,
     /// 源音频位深（来自容器/编码参数）；0 表示未知（如部分流式容器）
     pub bits_per_sample: u32,
+    /// 源音频编解码器名称（如 `"FLAC"`, `"MP3"`, `"AAC"`, `"WAV/PCM"`）
+    pub codec_name: String,
+    /// 源音频真实声道布局描述（如 `"2.0 Stereo"`, `"5.1 Surround"`）
+    pub channel_layout: String,
+    /// 编码器起始延迟帧（LAME/Xing/iTunSMPB gapless delay）
+    pub encoder_delay: u32,
+    /// 编码器尾部填充帧（LAME/Xing/iTunSMPB gapless padding）
+    pub encoder_padding: u32,
+    /// 容器声明的不含首尾填充的有效总帧数
+    pub total_frames: Option<u64>,
+    /// 本实例是否开启了编码层无缝裁切
+    pub gapless_enabled: bool,
     /// 累积解码出的总帧数（用于 seek/进度）
     pub frames_decoded: u64,
 }
 
+fn friendly_codec_name(codec: AudioCodecId, ext_hint: Option<&str>) -> String {
+    if codec == CODEC_ID_FLAC {
+        "FLAC".to_string()
+    } else if codec == CODEC_ID_MP3 || codec == CODEC_ID_MP2 || codec == CODEC_ID_MP1 {
+        "MP3".to_string()
+    } else if codec == CODEC_ID_AAC {
+        "AAC".to_string()
+    } else if codec == CODEC_ID_ALAC {
+        "ALAC".to_string()
+    } else if codec == CODEC_ID_VORBIS {
+        "Vorbis".to_string()
+    } else if codec == CODEC_ID_OPUS {
+        "Opus".to_string()
+    } else if codec == CODEC_ID_WAVPACK {
+        "WavPack".to_string()
+    } else if codec == CODEC_ID_ADPCM_MS || codec == CODEC_ID_ADPCM_IMA_WAV {
+        "ADPCM".to_string()
+    } else {
+        let dbg = format!("{:?}", codec);
+        if dbg.contains("Pcm") || dbg.contains("PCM") {
+            "PCM / WAV".to_string()
+        } else if let Some(ext) = ext_hint {
+            ext.to_ascii_uppercase()
+        } else {
+            "PCM".to_string()
+        }
+    }
+}
+
+fn friendly_channel_layout(ch_opt: Option<&Channels>, count: usize) -> String {
+    if let Some(ch) = ch_opt {
+        let dbg = format!("{:?}", ch);
+        let has_lfe = dbg.contains("LFE");
+        match (count, has_lfe) {
+            (1, _) => return "1.0 Mono".to_string(),
+            (2, _) => return "2.0 Stereo".to_string(),
+            (3, true) => return "2.1 Stereo + LFE".to_string(),
+            (3, false) => return "3.0 L/R/C".to_string(),
+            (4, false) => return "4.0 Quadraphonic".to_string(),
+            (5, false) => return "5.0 Surround".to_string(),
+            (6, true) => return "5.1 Surround (L/R/C/LFE/Ls/Rs)".to_string(),
+            (6, false) => return "6.0 Hexagonal".to_string(),
+            (7, true) => return "6.1 Surround".to_string(),
+            (8, true) => return "7.1 Surround (L/R/C/LFE/Ls/Rs/Lrs/Rrs)".to_string(),
+            _ => {}
+        }
+    }
+    super::channel::describe_channel_count(count).to_string()
+}
+
 impl StreamDecoder {
-    /// 打开音频文件并建立解码器
+    /// 打开音频文件并建立解码器（默认启用 Gapless 首尾编码延迟/Padding 自动裁切）
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_options(path, true)
+    }
+
+    /// 按指定的 `gapless` 开关打开音频文件并解析完整源规格元数据
+    pub fn open_with_options(path: &Path, gapless: bool) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("打开文件失败: {}", e))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext_str = path.extension().and_then(|e| e.to_str());
+        if let Some(ext) = ext_str {
             hint.with_extension(ext);
         }
 
@@ -55,6 +131,9 @@ impl StreamDecoder {
             .default_track(TrackType::Audio)
             .ok_or_else(|| "未找到音频轨道".to_string())?;
         let track_id = track.id;
+        let encoder_delay = track.delay.unwrap_or(0);
+        let encoder_padding = track.padding.unwrap_or(0);
+        let total_frames = track.num_frames;
         let codec_params = track
             .codec_params
             .as_ref()
@@ -66,11 +145,16 @@ impl StreamDecoder {
 
         let sample_rate = audio_params.sample_rate.unwrap_or(44100);
         let channels = audio_params.channels.as_ref().map(|c| c.count()).unwrap_or(2);
-        // 位深不一定在容器里声明（部分编码器只写解码后的样本格式），未知时记 0
-        let bits_per_sample = audio_params.bits_per_sample.unwrap_or(0);
+        let bits_per_sample = audio_params
+            .bits_per_sample
+            .or(audio_params.bits_per_coded_sample)
+            .unwrap_or(0);
+        let codec_name = friendly_codec_name(audio_params.codec, ext_str);
+        let channel_layout = friendly_channel_layout(audio_params.channels.as_ref(), channels);
 
+        let dec_opts = AudioDecoderOptions::default().gapless(gapless);
         let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+            .make_audio_decoder(&audio_params, &dec_opts)
             .map_err(|e| format!("创建解码器失败: {}", e))?;
 
         Ok(Self {
@@ -80,6 +164,12 @@ impl StreamDecoder {
             sample_rate,
             channels,
             bits_per_sample,
+            codec_name,
+            channel_layout,
+            encoder_delay,
+            encoder_padding,
+            total_frames,
+            gapless_enabled: gapless,
             frames_decoded: 0,
         })
     }

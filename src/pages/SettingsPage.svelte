@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Palette, LogOut, Mic2, Check, Minus, Minimize2, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, SlidersHorizontal, Volume2, Download, RefreshCw, ShieldCheck, Zap, RotateCw } from '@lucide/svelte';
+  import { Palette, LogOut, Mic2, Check, Minus, Minimize2, HardDrive, FolderOpen, ArrowRightLeft, Loader2, RotateCcw, Trash2, Timer, Volume2, Download, RefreshCw, ShieldCheck, Zap, RotateCw } from '@lucide/svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { systemApi, type AppSettings } from '../services/system';
@@ -14,6 +14,7 @@
   import CustomBackgroundCard from '../components/settings/CustomBackgroundCard.svelte';
   import LyricsSettingsCard from '../components/settings/LyricsSettingsCard.svelte';
   import GlobalShortcutsCard from '../components/settings/GlobalShortcutsCard.svelte';
+  import AudioCenterCard from '../components/settings/audio/AudioCenterCard.svelte';
 
   let appVersion = $state('');
   let mirrorInput = $state('');
@@ -65,32 +66,8 @@
   let error = $state<string | null>(null);
   let saved = $state(false);
 
-  // ---- 音频输出设备 ----
-  let devices = $state<{ id: string; name: string; isDefault: boolean }[]>([]);
-  let currentDeviceId = $state('');
+  // ---- 云端播放音质错误提示 ----
   let deviceError = $state<string | null>(null);
-
-  async function loadDevices() {
-    try {
-      devices = await systemApi.listOutputDevices();
-      // 以引擎实际生效的设备为准：保存的设备可能已经不在了（回退到默认）
-      const current = await systemApi.getOutputDevice().catch(() => null);
-      currentDeviceId = current?.id ?? settings?.outputDevice ?? '';
-    } catch (e) {
-      deviceError = String(e);
-    }
-  }
-
-  async function changeReplaygain(mode: string) {
-    if (!settings) return;
-    try {
-      const actual = await systemApi.setReplaygainMode(mode);
-      settings.replaygainMode = actual;
-      flashSaved();
-    } catch (e) {
-      deviceError = String(e);
-    }
-  }
 
   const audioQualityOptions = [
     { value: '128', label: '标准 128k', desc: '体积小、加载快' },
@@ -146,18 +123,6 @@
     flashSaved();
   }
 
-  async function changeDevice(id: string) {
-    deviceError = null;
-    try {
-      const actual = await systemApi.setOutputDevice(id || null);
-      currentDeviceId = actual.id;
-      if (settings) settings.outputDevice = actual.id;
-      flashSaved();
-    } catch (e) {
-      deviceError = String(e);
-    }
-  }
-
   // ---- 已隐藏的文件（移除但保留磁盘文件）----
   let hiddenCount = $state(0);
   let restoring = $state(false);
@@ -185,55 +150,6 @@
     }
   }
 
-  // ---- 均衡器 ----
-  let eqEnabled = $state(false);
-  let eqGains = $state<number[]>(new Array(10).fill(0));
-  let eqBands = $state<number[]>([31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]);
-  let eqMax = $state(12);
-  let eqTimer: ReturnType<typeof setTimeout> | null = null;
-
-  /// 预设只是增益数组；点选时顺带打开均衡器，符合"选了就等于要用"的预期
-  const EQ_PRESETS: { name: string; gains: number[] }[] = [
-    { name: '平直', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
-    { name: '流行', gains: [-1, 0, 2, 4, 4, 2, 0, -1, -1, -2] },
-    { name: '摇滚', gains: [4, 3, 1, -1, -1, 1, 3, 4, 4, 4] },
-    { name: '古典', gains: [3, 2, 1, 0, -1, -1, 0, 2, 3, 4] },
-    { name: '爵士', gains: [3, 2, 1, 2, -1, -1, 0, 1, 2, 3] },
-    { name: '低音增强', gains: [6, 5, 4, 2, 0, 0, 0, 0, 0, 0] },
-    { name: '人声', gains: [-2, -1, 0, 2, 4, 4, 3, 1, 0, -1] },
-    { name: '电子', gains: [5, 4, 1, 0, -2, -1, 1, 3, 4, 5] },
-  ];
-
-  function formatEqFreq(hz: number): string {
-    return hz >= 1000 ? `${hz / 1000}k` : `${hz}`;
-  }
-
-  /// 拖动时只改本地状态，停手 250ms 再下发，避免每个 input 事件都跑一次滤波重算 + 写库
-  function saveEq() {
-    if (eqTimer) clearTimeout(eqTimer);
-    eqTimer = setTimeout(() => {
-      systemApi
-        .setEqSettings({ enabled: eqEnabled, gains: [...eqGains] })
-        .catch((e) => (error = String(e)));
-    }, 250);
-  }
-
-  function setEqGain(index: number, value: number) {
-    eqGains = eqGains.map((g, i) => (i === index ? value : g));
-    saveEq();
-  }
-
-  function setEqEnabled(on: boolean) {
-    eqEnabled = on;
-    saveEq();
-  }
-
-  function applyEqPreset(gains: number[]) {
-    eqGains = [...gains];
-    eqEnabled = true;
-    saveEq();
-  }
-
   // ---- 睡眠定时器 ----
   /// 剩余秒数；0 表示未启用。后端到点会暂停播放并发一条事件回来。
   let sleepRemaining = $state(0);
@@ -258,23 +174,6 @@
   onMount(() => {
     let disposed = false;
     void loadHidden();
-    void loadDevices();
-    systemApi
-      .getEqMeta()
-      .then((m) => {
-        if (disposed) return;
-        if (m.bands.length) eqBands = m.bands;
-        eqMax = m.maxGainDb;
-      })
-      .catch(() => {});
-    systemApi
-      .getEqSettings()
-      .then((s) => {
-        if (disposed) return;
-        eqEnabled = s.enabled;
-        eqGains = [...s.gains];
-      })
-      .catch(() => {});
     // 启动时可能已经有一个在跑的定时器（设置页关掉再打开）
     systemApi
       .getSleepTimer()
@@ -397,7 +296,6 @@
   }
 
   onDestroy(() => {
-    if (eqTimer) clearTimeout(eqTimer);
     if (savedTimer) clearTimeout(savedTimer);
   });
 
@@ -931,28 +829,10 @@
     </div>
   </section>
 
+  <AudioCenterCard onsaved={flashSaved} />
+
   <section class="card">
-    <div class="head"><span class="head-ico tone-indigo"><Volume2 size={16} /></span><h3>音频输出</h3></div>
-    <div class="setting-row">
-      <div>
-        <p class="row-title">输出设备</p>
-        <p class="muted">
-          切换播放会自动从原位置继续（不同设备的采样率不同，需要重开当前曲）。
-          设备被拔掉时自动回退到系统默认。
-        </p>
-      </div>
-      <select
-        class="device-select"
-        value={currentDeviceId}
-        onchange={(e) => changeDevice((e.currentTarget as HTMLSelectElement).value)}
-        aria-label="音频输出设备"
-      >
-        <option value="">系统默认</option>
-        {#each devices as device (device.id)}
-          <option value={device.id}>{device.name}{device.isDefault ? '（默认）' : ''}</option>
-        {/each}
-      </select>
-    </div>
+    <div class="head"><span class="head-ico tone-indigo"><Volume2 size={16} /></span><h3>云端流媒体音质偏好</h3></div>
     <div class="setting-row">
       <div>
         <p class="row-title">云端播放音质（酷狗曲库）</p>
@@ -987,20 +867,6 @@
             title={q.desc}
           >{q.label}</button>
         {/each}
-      </div>
-    </div>
-    <div class="setting-row">
-      <div>
-        <p class="row-title">响度归一化（ReplayGain）</p>
-        <p class="muted">
-          按标签里的 ReplayGain 增益统一不同专辑的响度，并对峰值做限制避免削波。
-          只有带 ReplayGain 标签的文件会受影响；切换立即对当前曲生效。
-        </p>
-      </div>
-      <div class="options inline">
-        <button class="option" class:active={settings?.replaygainMode === 'off'} onclick={() => changeReplaygain('off')}>关闭</button>
-        <button class="option" class:active={settings?.replaygainMode === 'track'} onclick={() => changeReplaygain('track')}>单曲</button>
-        <button class="option" class:active={settings?.replaygainMode === 'album'} onclick={() => changeReplaygain('album')}>专辑</button>
       </div>
     </div>
     {#if deviceError}<p class="err">{deviceError}</p>{/if}
@@ -1053,63 +919,6 @@
       <button class="btn" onclick={restoreHidden} disabled={restoring || hiddenCount === 0}>
         {restoring ? '恢复中…' : '恢复并重新扫描'}
       </button>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="head"><span class="head-ico tone-indigo"><SlidersHorizontal size={16} /></span><h3>均衡器</h3></div>
-    <div class="setting-row">
-      <div>
-        <p class="row-title">10 段均衡（RBJ 峰值滤波）</p>
-        <p class="muted">
-          在音频回调里逐样本滤波，零分配、零加锁。提升频段时会自动整体预衰减同等量，避免削波；
-          关闭即旁路，不参与任何运算。
-        </p>
-      </div>
-      <div class="options inline">
-        <button class="option" class:active={eqEnabled} onclick={() => setEqEnabled(true)}>启用</button>
-        <button class="option" class:active={!eqEnabled} onclick={() => setEqEnabled(false)}>旁路</button>
-      </div>
-    </div>
-    <div class="eq-presets">
-      {#each EQ_PRESETS as preset (preset.name)}
-        <button
-          class="option"
-          class:active={eqEnabled && eqGains.every((g, i) => g === preset.gains[i])}
-          onclick={() => applyEqPreset(preset.gains)}
-        >{preset.name}</button>
-      {/each}
-      <button class="option" onclick={() => applyEqPreset(new Array(10).fill(0))}>重置</button>
-    </div>
-    <div class="eq-bands" class:bypassed={!eqEnabled}>
-      {#each eqBands as band, i (band)}
-        {@const gain = eqGains[i] ?? 0}
-        {@const pct = ((gain + eqMax) / (2 * eqMax)) * 100}
-        {@const fillBottom = gain >= 0 ? 50 : pct}
-        {@const fillHeight = Math.abs(pct - 50)}
-        <div class="eq-band">
-          <span class="eq-db" class:nonzero={gain !== 0}>{gain > 0 ? '+' : ''}{gain.toFixed(0)}</span>
-          <div class="eq-slider">
-            <div class="eq-rail" aria-hidden="true">
-              <div class="eq-zero"></div>
-              <div class="eq-track">
-                <div class="eq-fill" style="bottom:{fillBottom}%;height:{fillHeight}%"></div>
-              </div>
-              <div class="eq-thumb" style="bottom:{pct}%"></div>
-            </div>
-            <input
-              type="range"
-              min={-eqMax}
-              max={eqMax}
-              step="1"
-              value={gain}
-              aria-label={`${formatEqFreq(band)} 赫兹增益`}
-              oninput={(e) => setEqGain(i, Number((e.currentTarget as HTMLInputElement).value))}
-            />
-          </div>
-          <span class="eq-freq">{formatEqFreq(band)}</span>
-        </div>
-      {/each}
     </div>
   </section>
 
@@ -1406,27 +1215,6 @@
     box-shadow: var(--shadow-md);
     animation: toast-in var(--t-base) var(--ease);
   }
-  .device-select {
-    min-width: 220px;
-    max-width: 320px;
-    height: 36px;
-    padding: 0 11px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    background: var(--input-bg);
-    color: var(--text);
-    font-size: 12.5px;
-    outline: none;
-    cursor: pointer;
-    transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
-  }
-  .device-select:hover {
-    border-color: var(--text-faint);
-  }
-  .device-select:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
 
   /* 风格皮肤卡片网格 */
   .style-section {
@@ -1514,126 +1302,6 @@
     place-items: center;
     background: var(--accent);
     color: var(--accent-contrast);
-  }
-
-  /* 均衡器：10 列精确等分网格 + 数学对齐垂直推子（彻底消除 rotate 造成的错位） */
-  .eq-presets {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin: 6px 0 14px;
-  }
-  .eq-bands {
-    display: grid;
-    grid-template-columns: repeat(10, minmax(0, 1fr));
-    gap: 6px;
-    padding: 16px 12px 14px;
-    border-radius: var(--r-md);
-    border: 1px solid var(--border-soft);
-    background: var(--bg);
-    transition: opacity var(--t-base) var(--ease);
-  }
-  .eq-bands.bypassed {
-    opacity: 0.45;
-  }
-  .eq-band {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-  .eq-db {
-    font-size: 11px;
-    font-weight: 600;
-    height: 18px;
-    line-height: 18px;
-    color: var(--text-faint);
-    font-variant-numeric: tabular-nums;
-  }
-  .eq-db.nonzero {
-    color: var(--accent);
-  }
-  .eq-freq {
-    font-size: 11px;
-    font-weight: 550;
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-  .eq-slider {
-    position: relative;
-    width: 32px;
-    height: 140px;
-    flex-shrink: 0;
-  }
-  .eq-rail {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 7.5px;
-    bottom: 7.5px;
-    pointer-events: none;
-  }
-  .eq-zero {
-    position: absolute;
-    left: 2px;
-    right: 2px;
-    top: 50%;
-    height: 1px;
-    background: var(--border);
-  }
-  .eq-track {
-    position: absolute;
-    left: 50%;
-    top: 0;
-    bottom: 0;
-    width: 4px;
-    transform: translateX(-50%);
-    border-radius: var(--r-full);
-    background: color-mix(in srgb, var(--text-faint) 24%, transparent);
-    overflow: hidden;
-  }
-  .eq-fill {
-    position: absolute;
-    left: 0;
-    right: 0;
-    border-radius: var(--r-full);
-    background: linear-gradient(180deg, var(--accent-2) 0%, var(--accent) 100%);
-  }
-  .eq-thumb {
-    position: absolute;
-    left: 50%;
-    width: 15px;
-    height: 15px;
-    border-radius: 50%;
-    background: #ffffff;
-    border: 2.5px solid var(--accent);
-    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.34);
-    transform: translate(-50%, 50%);
-    transition: transform var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
-  }
-  .eq-slider:hover .eq-thumb {
-    transform: translate(-50%, 50%) scale(1.14);
-  }
-  .eq-slider:has(input:focus-visible) .eq-thumb {
-    box-shadow: var(--focus-ring), 0 2px 7px rgba(0, 0, 0, 0.34);
-  }
-  .eq-slider input {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 140px;
-    height: 30px;
-    margin: 0;
-    transform: translate(-50%, -50%) rotate(-90deg);
-    opacity: 0;
-    cursor: pointer;
-    z-index: 2;
-  }
-  .eq-slider input::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: 15px;
-    height: 15px;
   }
 
   /* 在线更新与测速面板 */
@@ -1789,11 +1457,5 @@
     gap: 6px;
     font-size: 11px;
     color: var(--text-faint);
-  }
-  @media (max-width: 640px) {
-    .eq-bands {
-      overflow-x: auto;
-      grid-template-columns: repeat(10, 44px);
-    }
   }
 </style>

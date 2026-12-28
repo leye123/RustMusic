@@ -6,7 +6,7 @@
 支持 6 套视觉皮肤、自定义背景、主题联动沉浸封面与实时频谱，以及基于 GitHub Releases + Minisign 验签的多线路自动更新；
 提供顶部灵动岛迷你播放器（默认不启用，点击「迷你播放器」按钮一键收起主界面仅留悬浮灵动岛）、任务栏缩略图与 Windows 系统媒体控制（SMTC）三套系统级入口，隐藏主窗口后仍可完整控制播放。
 
-- 当前版本：**0.8.2**
+- 当前版本：**0.9.0**
 - 平台：Windows 10 / 11（x64）
 - 仓库：https://github.com/leye123/RustMusic
 - 许可：仅供学习与研究使用（酷狗与网易云接口均为社区协议，非官方授权）
@@ -24,20 +24,19 @@
 - 从音乐库移除：可仅删记录（保留磁盘文件，自动写入隐藏路径防止重扫回填）或连文件一起删除（删除前校验路径位于音乐目录内）
 - 最近播放（播放满 5 秒计入，兼容本地与多平台云曲目）、最近添加
 
-### 音频引擎与播放
+### 音频引擎与专业音频处理中心
 
-- Symphonia 流式解码 + CPAL 输出 + 无锁有界 PCM 环形缓冲 + 有状态多相 FIR 重采样器（64 抽头 × 128 相位，零漂移）
-- 输出设备可选（枚举系统输出设备并持久化，播放中切换自动从原位置续播）
-- 响度归一化（ReplayGain）：按标签执行单曲 / 专辑增益并带峰值保护，可随时开关
-- 10 段均衡器（31Hz–16kHz，±12dB）：8 套预设、可旁路；音频回调内逐样本零分配无锁滤波
-- 音量平方感知曲线（50 ≈ −12dB），低音量段调节更细腻
-- 播放模式：列表循环、顺序播放、单曲循环、随机播放（Fisher-Yates 洗牌）
-- 云端预取：切歌时后台预缓存队列下一首云端歌曲，减少切歌等待
-- 续播上次进度：点播单曲自动跳回上次位置（听过 30 秒以上生效，距结尾 15 秒内重头播）
-- 播放队列：查看、切歌、上移 / 下移、移除、清空；支持本地 / 酷狗 / 网易云混排队列健康校验与重启恢复（不自动播放）
-- 智能跳过：不可播曲目（版权受限、链接失效）及非 VIP 账号遇到 VIP / 付费 / 30 秒试听歌曲时，一路自动顺延至下一首可播歌曲，直到歌单结束
-- 睡眠定时器：15 / 30 / 60 / 90 分钟可选，到点自动暂停并实时显示剩余时间
-- 单实例：再次启动仅唤回已有窗口（最小化或挂起态同样恢复），不抢占音频设备
+- **统一无锁实时 DSP 处理链**：Symphonia 流式解码 → PCM 环形缓冲 → 多声道下混与格式转换 → ReplayGain（EBU R128）→ 多段参数/图形 EQ → 9 大可编排模块化 DSP 音效链 → 声道平衡与路由 → PCM 淡入淡出与双流交叉淡化 → 音量与前瞻削波保护 → 4 档多相 FIR 重采样 → CPAL 共享 / Windows WASAPI 硬件独占输出；实时音频回调全程零堆分配、零阻塞锁、零 I/O
+- **多段参数与图形均衡器**：支持 5 / 10 / 15 / 31 段与自定义 1–32 段参数 EQ，6 种 RBJ 双二阶滤波器（Peaking / Low Shelf / High Shelf / Low Pass / High Pass / Notch）、L/R 独立声道滤波、128 帧系数平滑防爆音、真实传递函数对数频响曲线交互（支持鼠标拖拽、滚轮微调、曲线对比与 JSON 导入导出）
+- **12 套内置专业音效预设与 9 大模块化 DSP 效果器**：
+  - 内置 Flat、Bass Boost、Treble Boost、Vocal、Classical、Jazz、Rock、Pop、Electronic、Acoustic、Hip-Hop、Headphone 等 12 套等响度标定预设，支持自定义预设 CRUD、导入导出及按单曲/输出设备自动切换绑定
+  - 9 大独立可开关、可拖拽排序的实时 DSP 效果器：低音谐振（Bass Boost）、ISO 226 等响度补偿、立体声扩展（带低频单声道锚定）、Bauer bs2b 耳机交叉馈送、虚拟环绕声、软拐点动态压缩器、实时 FIR 脉冲卷积（监听棚/音乐厅/电子管/木箱共鸣/外部 WAV IR）、Jezar Freeverb 立体声混响与前瞻砖墙限制器（实时汇报延迟帧数）
+- **ReplayGain 与 ITU-R BS.1770-4 / EBU R128 响度标准化**：支持 Track / Album / 关闭三模式，优先读取音频内嵌 `REPLAYGAIN_*` 标签并联动后台只读 EBU R128 积分响度 + 4× 过采样 True Peak 扫描缓存（SQLite `audio_loudness_cache`，绝不修改原始音频文件），内置防削波峰值保护与可调预放大/目标响度
+- **淡入淡出、双流 Crossfade 与 Gapless 无缝播放**：歌曲起止/暂停/恢复/手动停止均作用于真实 PCM 样本（支持 Linear / Equal Power / Exponential / Logarithmic 四种曲线）；支持播放列表连续与手动切歌双解码器同步交叉淡化；独立支持 MP3（LAME/Xing/iTunes）与无损格式 Gapless 无缝衔接
+- **声道平衡、多声道下混与实时电平遥测**：支持左右平衡、单声道、仅左/右声道、静音、左右交换、独立声道增益与自定义 2×2 声道矩阵；内置 ITU-R BS.775-3 标准 5.1 / 7.1 多声道下混算法与 L/R 实时 dBFS 峰值/RMS 电平表
+- **实时多尺度 FFT 频谱与滚动采样波形**：独立分析线程支持 FFT 2048 / 4096 / 8192、4 种窗函数（Hann / Hamming / Blackman / Blackman-Harris）、dBFS 动态范围/频率范围/灵敏度/平滑度/刷新率与渐变配色自定义；提供柱状、空心连续曲线（带峰值保持虚线与频率网格）、高饱和双层填充频谱、圆形频谱、60fps 滚动时域采样波形与 L/R 立体声镜像频谱 6 大模式，主音量滑块前分流采样（低音量依然饱满、静音归零）
+- **高质量重采样、WASAPI 独占输出与设备热插拔自愈**：提供线性 / 标准 32 抽头 / 高精度 64 抽头 / 极速 128 抽头 Kaiser 窗 4 档多相 FIR 实时重采样（覆盖 44.1k–192kHz）；支持系统音频输出设备枚举切换、按设备自动保存与切换配置档案、Windows 原生 WASAPI 共享/硬件独占模式切换（失败自动回退共享）、设备拔出重连自愈与全链路实时规格/延迟/削波/CPU 遥测
+- 音量平方感知曲线（50 ≈ −12dB），低音量段调节更细腻；支持 4 种播放模式、云端预取、续播上次进度、混排队列持久化恢复、智能跳过不可播/VIP 曲目、睡眠定时器与单实例唤回
 
 ### 云音乐平台（酷狗 / 网易云，纯 Rust 原生直连）
 
@@ -75,7 +74,7 @@
 - **自定义背景**：内置精选渐变，支持上传本地图片（由 Rust 后端预渲染模糊图，全程零实时 `backdrop-filter` GPU 显存负担）与自定义纯色/双色渐变；提供自适应明暗遮罩、卡片通透度、填充模式及是否同步应用到沉浸歌词页开关
 - **沉浸封面与同步歌词**：
   - 支持「沉浸封面」与双栏「同步歌词」切换，当前行平滑居中、点击跳转、歌词时间轴微调（−0.5s / +0.5s / 归零，按歌曲持久化）
-  - 实时 FFT 音频频谱（柱状 / 环形 / 流体 / 多频段），配色实时跟随当前主题与皮肤
+  - 实时 FFT 音频频谱与滚动波形（柱状 / 连续曲线 / 填充 / 环形 / 滚动采样波形 / 立体声 L-R 6 大模式），配色与设置页音频中心实时联动
   - 黑胶唱片旋转与 3D 鼠标倾斜分图层解耦，悬停与暂停均保持顺滑不回弹
   - 视觉性能 3 档可调（高清 / 均衡 / 省电），长歌词采用 `content-visibility: auto` 与合成器缩放，显著压低 WebView2 内存占用
 
@@ -101,9 +100,9 @@
 | --- | --- |
 | 前端 | Svelte 5（runes）+ TypeScript + Vite 8（三窗口入口：`main` / `mini` / `desktopLyrics`）+ Tailwind CSS v4 + `@lucide/svelte` |
 | 桌面壳 | Tauri 2（NSIS 打包，`currentUser` 安装，`tauri-plugin-updater` / `global-shortcut` / `single-instance`） |
-| 音频 | CPAL 输出 + Symphonia 解码 + 自研无锁环形缓冲 + 自研多相 FIR 重采样器 + RBJ 10 段 EQ + RustFFT 频谱 |
+| 音频 | CPAL 共享 + Windows 原生 WASAPI 独占输出 + Symphonia 解码 + 统一无锁实时 DSP 链（1–32 段 RBJ 参数/图形 EQ、9 大模块化 DSP 音效、EBU R128/True Peak、双流 Crossfade/Gapless、BS.775-3 多声道混音、4 档 Kaiser 多相 FIR 重采样）+ RustFFT 2048/4096/8192 多尺度频谱与滚动采样波形 |
 | 歌词与标签 | 自研插件化多格式歌词解析（LRC / ELRC / TTML / YRC / KRC）+ `flate2`（KRC 解密）+ `lofty`（只读元数据）+ `notify`（目录监听） |
-| 数据与缓存 | SQLite（`rusqlite` bundled，Schema v10）+ 本地音频 / 封面 / 歌词 / 预模糊背景缓存 |
+| 数据与缓存 | SQLite（`rusqlite` bundled，Schema v11，含 `audio_loudness_cache` 响度扫描缓存）+ 本地音频 / 封面 / 歌词 / 预模糊背景缓存 |
 | 网络与协议 | `reqwest` + `aes` / `rsa` / `md-5` / `sha1` / `qrcode`（酷狗与网易云社区协议原生直连） |
 | Windows 集成 | `windows 0.62`（`ITaskbarList3`、WinRT SMTC、`SetWindowSubclass`、`SHOpenFolderAndSelectItems`）+ `windows-sys`（窗口圆角、透明无边框与 `WS_EX_TOOLWINDOW`）+ DPAPI 凭据加密 |
 
@@ -137,7 +136,7 @@ pnpm install          # 安装前端依赖
 pnpm tauri dev        # 开发模式
 pnpm run check        # 前端 svelte-check + tsc 类型检查
 pnpm build            # 构建前端产物
-cargo test --lib      # 在 src-tauri 下运行 Rust 单元测试（338 passed）
+cargo test --lib      # 在 src-tauri 下运行 Rust 单元测试（367 passed）
 pnpm tauri build      # 本地构建 NSIS 安装程序
 ```
 
@@ -199,6 +198,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Offli
 
 ## 版本记录
 
+- **0.9.0**：重大音频架构里程碑——构建完整的**专业音频处理与音质增强系统**（7 大实时音频子系统 + 统一无锁 DSP 处理链 + 7 页签音频处理中心）：① **多段参数/图形均衡器**（`audio/eq.rs`）：支持 5/10/15/31 及自定义 1–32 段、6 种 RBJ 双二阶滤波器、L/R 独立均衡、128 帧系数平滑无爆音、对数坐标真实传递函数频响曲线拖拽交互、曲线对比与 JSON 导入导出；② **12 套专业音效预设与 9 大模块化 DSP 效果器**（`audio/presets.rs`、`audio/effects.rs`）：等响度标定 12 套内置预设 + 自定义预设 CRUD + 按单曲/输出设备自动切换，9 大可开关可重排 DSP 效果器（Bass Boost、ISO 226 等响度补偿、Stereo Widener、Bauer bs2b 耳机交叉馈送、Virtual Surround、Compressor、FIR 脉冲卷积含外部 WAV IR、Jezar Freeverb 立体声混响、前瞻砖墙 Limiter）；③ **ReplayGain 与 ITU-R BS.1770-4 / EBU R128 响度标准化**（`audio/loudness.rs`、`audio/replaygain.rs`）：新增 SQLite Schema v11 `audio_loudness_cache` 表，支持标签优先 + 只读单曲/专辑/全库 EBU R128 与 4× True Peak 扫描缓存（绝不改动原音频文件）及防削波预放大保护；④ **淡入淡出、双流 Crossfade 与 Gapless 无缝播放**（`audio/fade.rs`、`audio/decoder.rs`、`audio/engine.rs`）：真实 PCM 样本级 4 种曲线淡化、双解码器同步交叉淡化混音及独立 Gapless 编解码延迟/填充裁剪；⑤ **声道平衡与多声道混音**（`audio/channel.rs`）：平衡/单声道/左右独立/静音/交换/自定义 2×2 矩阵与 ITU-R BS.775-3 5.1/7.1 下混 + 实时 L/R 电平表；⑥ **多尺度 FFT 频谱与 60fps 滚动采样波形**（`visualizer/`、`AudioVisualizer.svelte`）：支持 FFT 2048/4096/8192、4 种窗函数、自定义频率/动态范围/颜色/帧率及 6 大差异化显示模式（柱状 / 空心 RTA 连续曲线 / 高饱和双层填充 / 圆形 / 60fps 滚动时域采样波形 / L-R 立体声镜像），主音量前分流保证低音量清晰可读；⑦ **4 档多相 FIR 重采样、Windows 原生 WASAPI 独占模式与输出遥测**（`audio/resampler.rs`、`audio/wasapi_exclusive.rs`、`audio/output.rs`）：44.1k–192kHz 4 档质量重采样、WASAPI 硬件独占/共享切换与失败自动回退、设备热插拔重连自愈、按设备自动切换配置档案及全链路规格/延迟/削波/CPU 实时监控；⑧ **前端 7 页签音频中心与总配置持久化**（`commands/audio_center.rs` 40 个 IPC 命令 + `src/components/settings/audio/` 8 个组件，支持整套音频配置 JSON 导入导出与向后兼容）。
 - **0.8.2**：修复**全局快捷键失效**并新增**冲突诊断与可视化录制自定义面板**——① 修复底层 `global-hotkey` 回调中 `Shortcut::to_string()` 输出小写 `control+alt+...` / `shift+control+alt+...` 导致 5 项播放/音量热键匹配失效及鼠标穿透热键误判的缺陷，重构为强类型 `HotkeyAction` 闭包按整型 `HotKey::id()` 直接分发；② 将批量 `on_shortcuts` 改为逐项独立容错注册，单个组合键被外部软件（如 Intel 核显旋转热键、微信/QQ、词典等）占用时不再连坐中断其余快捷键生效；③ 升级「设置 → 全局快捷键」交互面板（`GlobalShortcutsCard.svelte`），实时显示每项热键状态徽标（`已生效` / `被占用` / `未绑定`），支持全局总开关、点击直接按键录制改键（录制期自动挂起热键捕获防误触，内置普通打字键防呆保护）、单项解绑与一键恢复默认；④ 优化热键调音量原子步进 + 后台异步落库（零 UI 线程锁等待）及空队列按下播放热键自动载入本地曲库开播。
 - **0.8.1**：工程健壮性、多窗口同步、安全与性能全面加固——① **数据目录迁移与孤儿数据闭环修复**：存储迁移补齐 `backgrounds/`、`imported_lyrics/` 与 DPAPI 会话文件 `kugou_session.bin` / `netease_session.json`，缓存清理严格保护用户导入资产，导入歌词绑定支持迁移后路径自动自愈，超 500 首大批量删歌支持分块事务并同步清理 `lyric_bindings` / `lyric_translations` 孤儿数据；② **播放异步调度与三窗口状态精准同步**：`play_all` / `play_song` / `play_playlist` / `play_local_ids` 与本地歌词搜索全链路异步化（消除 UI 阻塞、解除 10,000 首截断并隔离云物化曲目），`player-state` 升级为按各可见窗口（`main` / `mini` / `desktop-lyrics`）独立定向投递（修复主窗隐藏托盘时桌面悬浮歌词失步），桌面歌词拖拽落盘 360ms 去抖，灵动岛展开/收起引入 160ms 单调时间窗消除 Win32 `WM_MOVE` 锚点竞态；③ **缓存配额、数据库索引与扫描提速**：酷狗/网易云音频缓存命中刷新 `mtime` 实现真 LRU 淘汰，云封面缓存补齐原子 `.part` 落盘与 512 MiB 容量上限；SQLite 新增 3 个复合/关联索引，增量扫描升级为 200 首分批事务与 Windows 路径大小写归一，目录监听自动忽略 `.lrc` / `.krc` / `.jpg` 等非音频伴随文件写入；④ **前端三窗交互一致性与架构解耦**：统一底栏、沉浸歌词页与灵动岛迷你窗的本地收藏状态回显/切换、播放模式顺序与平台差异化提示（区分酷狗/网易云 VIP 及收藏指引），下沉导出与资源管理器定位服务至 `services/export.rs`；⑤ **安全防线与工程零警告门禁**：提取 `public/theme-init.js` 启用严格 `script-src 'self'` CSP，便携路径只读目录（如 `Program Files`）启动自动探测并回退至 `%LOCALAPPDATA%` WebView2 数据目录，清理全仓 Clippy 警告（`--all-targets -D warnings` 零警告）并恢复 GitHub Actions CI 自动检查。
 - **0.8.0**：重大架构与体验里程碑——① 构建完整的**逐字双语歌词与标签生态**（LRC / Enhanced LRC / 纯 Rust 零依赖 TTML / 网易云 YRC / 酷狗 KRC 二进制解密与内嵌多语言翻译、平台优先拉取并缓存到本地、5 种双语展示模式、3 种差异化逐字动效、逐行手动译文编辑、4 页签歌词/标签管理弹窗与 SQLite Schema v10）；② 推出**独立透明桌面悬浮歌词窗口**（后台异步创建免卡顿、0% 纯透高对比度静态底层描边、整面拖动与右下角缩放、样式切换不漂移位置、竖排左侧 32px 窄竖条工具栏、窗口锁定与鼠标穿透、多屏位置夹紧与全局快捷键 `Ctrl+Alt+L` / `Ctrl+Alt+Shift+L`）；③ 新增**灵动岛迷你播放器（默认不启用）**（顶部标题栏与托盘菜单一键隐藏主界面仅留悬浮灵动岛胶囊 `296×58`，支持胶囊内直接播放/暂停不误触展开、整面拖动与锚点记忆、点击展开按钮对称展开为 `396×224` 完整卡片、双击返回主界面，默认关闭托盘悬停弹出且隐藏 60 秒自动销毁释放内存）；④ **8 方向自由缩放与响应式布局**（最小 `460×500`、主题同色背景填充彻底消除缩放黑白框，窄窗自动折叠侧边栏与队列面板）；⑤ **云平台凭据长效保活**（酷狗与网易云每 3 天后台静默续期 + 网易云 `Set-Cookie` 安全轮换回写）；⑥ **WebView2 前后台内存与 GPU 深度优化**（默认关闭 GPU 硬件加速且支持设置页切回、单渲染进程共享、网易云封面按尺寸裁切、高刷屏 30fps 节拍防空唤醒、歌词页静态行轻量化、主窗最小化/隐藏真停帧零闪烁还原与低内存降级、桌面歌词与迷你窗关闭 60 秒自动销毁释放）。

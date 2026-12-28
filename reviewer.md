@@ -1,7 +1,7 @@
 # RustMusic Engineering Reviewer & Optimization Baseline
 
 > 本文档面向后续接手 **RustMusic** 代码审查、架构重构与性能优化的 AI Agent 与工程师。
-> 所有数据均来自仓库实测（基线版本 **`v0.8.2`**，最新校准日期 `2026-12-26`），严禁凭猜测修改未验证的业务逻辑或突破下述工程红线。
+> 所有数据均来自仓库实测（基线版本 **`v0.9.0`**，最新校准日期 `2026-12-28`），严禁凭猜测修改未验证的业务逻辑或突破下述工程红线。
 
 ---
 
@@ -16,35 +16,35 @@
 
 ---
 
-## 2. 项目基线快照（v0.8.2 实测）
+## 2. 项目基线快照（v0.9.0 实测）
 
 ### 2.1 运行环境与核心技术栈
 
 | 维度 | 实测版本 / 配置 |
 | --- | --- |
-| 应用版本 | `0.8.2`（`package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 三处保持同步） |
+| 应用版本 | `0.9.0`（`package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 三处保持同步） |
 | 目标平台 | Windows 10 / 11（x64），NSIS `currentUser` LZMA 安装包，Windows 专有代码以 `#[cfg(windows)]` 隔离 |
 | 前端栈 | Svelte `5.59.1`（Runes）+ TypeScript `5.x` + Vite `8.3.8` + Tailwind CSS `4.3.5` + `@lucide/svelte 1.77.0` |
 | 桌面壳 | Tauri `2`（CLI `2.12.6`，插件：`global-shortcut 2.4.1`、`single-instance 2`、`updater 2`） |
-| 音频与解析 | `symphonia 0.6`（`all`）+ `cpal 0.18` + `rustfft 6.4` + `lofty 0.25` + `flate2 1`（KRC zlib 解压） |
+| 音频与解析 | `symphonia 0.6`（`all`）+ `cpal 0.18` + `windows 0.62` 原生 WASAPI 独占 COM + 纯 Rust 零依赖 DSP 链（EQ/9大音效/EBU R128/Crossfade/BS.775-3/4档Kaiser重采样）+ `rustfft 6.4` + `lofty 0.25` + `flate2 1` |
 | 存储与网络 | `rusqlite 0.43`（bundled SQLite，WAL + 5s `busy_timeout`）+ `reqwest 0.12` + `tokio 1` + `notify 8` |
-| Windows 原生 | `windows 0.62` + `windows-sys 0.61` + `webview2-com 0.39`（必须与 Tauri 传递版本一致） |
+| Windows 原生 | `windows 0.62`（含 WASAPI Audio/MMDevice/SMTC/Taskbar/Shell）+ `windows-sys 0.61` + `webview2-com 0.39`（必须与 Tauri 传递版本一致） |
 
 ### 2.2 代码规模与质量基线
 
 | 指标 | 实测数值 |
 | --- | --- |
-| Rust 源码（`src-tauri/src/`） | **115** 个 `.rs` 文件 / **35,360** 行 |
-| 前端源码（`src/`：`.ts`/`.svelte`/`.css`） | **65** 个文件 / **26,148** 行（另含 `public/theme-init.js` 零内联脚本主题初始化） |
-| 源码合计 | **180** 个文件 / **61,508** 行 |
-| 已注册 `#[tauri::command]` | **182** 个（与 `lib.rs` `generate_handler![]` 一致） |
-| SQLite Schema | **v10**，共 **20** 张表、**14** 个显式索引（含专辑聚合与远程关联复合索引） |
+| Rust 源码（`src-tauri/src/`） | **125** 个 `.rs` 文件 / **44,562** 行 |
+| 前端源码（`src/`：`.ts`/`.svelte`/`.css`） | **74** 个文件 / **30,950** 行（另含 `public/theme-init.js` 零内联脚本主题初始化） |
+| 源码合计 | **199** 个文件 / **75,512** 行 |
+| 已注册 `#[tauri::command]` | **222** 个（含 `commands/audio_center.rs` 新增 40 个，与 `lib.rs` `generate_handler![]` 一致） |
+| SQLite Schema | **v11**，共 **21** 张业务表（含 `audio_loudness_cache`）、**15** 个显式索引 |
 | WebView / Vite HTML 入口 | **3** 个（`index.html`、`mini.html`、`desktop-lyrics.html`，已启用严格 `script-src 'self'` CSP） |
 | 前端静态检查（`pnpm run check`） | `svelte-check` + `tsc --noEmit`：**0 errors, 0 warnings** |
-| Rust 单元测试（`cargo test --lib --offline`） | **338 passed, 0 failed, 3 ignored**，**0 编译器与 Clippy 警告**（`cargo clippy --all-targets -- -D warnings`） |
+| Rust 单元测试（`cargo test --lib --offline`） | **367 passed, 0 failed, 3 ignored**，**0 编译器与 Clippy 警告**（`cargo clippy --all-targets -- -D warnings`） |
 | 前端单元测试 | **暂无**（当前无 Vitest/Playwright，见第 7 节 P1 待办） |
-| 生产构建耗时（`pnpm build`） | 约 **4.4s** |
-| 签名 NSIS 安装包体积 | `RustMusic_0.8.2_x64-setup.exe`（**7.21 MiB**）；`.sig` = 440 B；`latest.json` ≈ 6 KB |
+| 生产构建耗时（`pnpm build`） | 约 **5.4s** |
+| 签名 NSIS 安装包体积 | `RustMusic_0.9.0_x64-setup.exe`（约 **7.49 MiB**）；`.sig` = 440 B；`latest.json` ≈ 6 KB |
 
 ### 2.3 Vite 生产包体基线（`dist/assets/`）
 
@@ -75,9 +75,9 @@
 
 | 目录 | 文件数 | 核心职责 |
 | --- | ---: | --- |
-| `audio/` | — | Symphonia 流式解码、CPAL 输出、无锁有界 PCM 环形缓冲、64×128 多相 FIR 重采样、RBJ 10 段 EQ（seqlock 无锁发布）、ReplayGain、RustFFT 频谱、代际抢占取消 `PlaybackCancel`、`AudioEngine` 控制循环 |
-| `commands/` | 13 | Tauri IPC 薄边界层（共 174 个命令；外加 `lib.rs` 1 个、`system/mini.rs` 7 个，总计 182）：`player.rs`(30)、`system.rs`(29)、`manage.rs`(19)、`auth.rs`(18)、`lyrics.rs`(17)、`library.rs`(15)、`media.rs`(14)、`sync.rs`(9)、`visual.rs`(7)、`updater.rs`(6)、`provider.rs`(5)、`storage.rs`(5) |
-| `database/` | 12 | SQLite 连接池管理（`connection.rs`）、顺序迁移脚本（`migrations.rs`, v10）与 9 个仓储（`song_repo`, `sync_repo`, `playlist_repo`, `lyric_binding_repo`, `directory_repo`, `hidden_path_repo`, `lyric_offset_repo`, `track_position_repo`, `settings_repo`） |
+| `audio/` | 16 | Symphonia 流式解码（含 Gapless 元数据裁剪）、CPAL 共享 + Windows WASAPI 独占输出（`wasapi_exclusive.rs`）、无锁环形缓冲、统一 DSP 架构与遥测（`dsp.rs`）、1–32 段 RBJ 参数/图形 EQ（`eq.rs`）、9 大可重排 DSP 音效链（`effects.rs`）、12 套等响度内置预设（`presets.rs`）、ITU-R BS.1770-4 / EBU R128 + 4× True Peak（`loudness.rs`、`replaygain.rs`）、PCM 淡化与双流 Crossfade（`fade.rs`）、BS.775-3 多声道混音（`channel.rs`）、4 档 Kaiser 多相 FIR 重采样（`resampler.rs`）、输出设备管理（`output.rs`）及 `AudioEngine` |
+| `commands/` | 14 | Tauri IPC 薄边界层（共 214 个命令；外加 `lib.rs` 1 个、`system/mini.rs` 7 个，总计 222）：`audio_center.rs`(40)、`player.rs`(30)、`system.rs`(29)、`manage.rs`(19)、`auth.rs`(18)、`lyrics.rs`(17)、`library.rs`(15)、`media.rs`(14)、`sync.rs`(9)、`visual.rs`(7)、`updater.rs`(6)、`provider.rs`(5)、`storage.rs`(5) |
+| `database/` | 14 | SQLite 连接池管理（`connection.rs`）、顺序迁移脚本（`migrations.rs`, v11）与 10 个仓储（新增 `loudness_repo.rs` 供 EBU R128 扫描缓存） |
 | `lyrics/` | 12 | 统一模型 `model.rs`(360)、插件化注册表 `parser.rs`(192)、LRC/ELRC `lrc.rs`(514)、纯 Rust XML/TTML `ttml.rs`(989)、网易云 YRC `yrc.rs`(361)、酷狗 KRC 解密 `krc.rs`(361)、双语自适应对齐 `bilingual.rs`(263)、O(log n) 同步引擎 `sync.rs`(189)、Lofty 只读标签 `tags.rs`(106)、多格式本地查找 `finder.rs`(233)、平台优先缓存编排 `manager.rs`(992) |
 | `providers/` | — | 抽象 `MusicProvider` trait + `kugou/`（原生协议、二维码登录、云歌单、KRC/音频解析与缓存）+ `netease/`（AES-128-ECB `eapi`、二维码登录、`/api/song/lyric/v1`、30s 试听拦截） |
 | `services/` | — | `player_controller`、`queue_health`（跨平台队列自愈）、队列持久化、`sync_service`、`cloud_shuffle`（跨平台云随机抽选）、`export`（MP3+LRC 导出、魔数检测与 Win32 Explorer 原生高亮定位） |
@@ -116,8 +116,8 @@
 
 - **Stores（Svelte 5 runes，`src/stores/`，7 个文件）**：
   `lyrics.svelte.ts`(259)、`updater.svelte.ts`(212)、`background.svelte.ts`(210)、`visual.svelte.ts`(108)、`theme.svelte.ts`(95)、`player.svelte.ts`(84)、`notice.svelte.ts`(35)。
-- **Services（IPC 封装与纯逻辑，`src/services/`，14 个文件）**：
-  `lyricSync.ts`(283，纯前端高精度逐字/逐行同步计算与插值)、`player.ts`(213)、`background.ts`(208)、`export.ts`(140)、`lyrics.ts`(128)、`system.ts`(123)、`manage.ts`(115)、`auth.ts`(108)、`updater.ts`(106)、`media.ts`(103)、`provider.ts`(102)、`library.ts`(88)、`storage.ts`(59)、`visual.ts`(28)。
+- **Services（IPC 封装与纯逻辑，`src/services/`，15 个文件）**：
+  `audioCenter.ts`(445，统一音频处理中心 40 个命令契约)、`lyricSync.ts`(283，纯前端高精度逐字/逐行同步计算与插值)、`player.ts`(213)、`background.ts`(208)、`export.ts`(140)、`lyrics.ts`(128)、`system.ts`(123)、`manage.ts`(115)、`auth.ts`(108)、`updater.ts`(106)、`media.ts`(103)、`provider.ts`(102)、`library.ts`(88)、`storage.ts`(59)、`visual.ts`(28)。
 
 ---
 
@@ -232,6 +232,9 @@
     - 严禁读取、打印、日志输出或提交 Minisign 私钥（`%USERPROFILE%\.tauri\rustmusic.key`）以及任何 DPAPI 会话文件、Cookie、Token。
 13. **全局快捷键严禁依赖 `Shortcut::to_string()` 做原始配置串匹配，且必须逐条独立容错注册**
     - 原因：`global-hotkey` 的 `Display` 固定输出小写 `shift+control+alt+<Code>`，与 `"Ctrl+Alt+..."` 比对会 100% 失配；同时 Windows `RegisterHotKey` 全局排他，整组 `on_shortcuts([...])?` 遇到任一被核显驱动/微信等占用的热键会连坐中断其余所有热键。必须保持 `system/hotkey.rs` 按强类型 `HotkeyAction` 逐条 `on_shortcut` 独立注册并保留冲突诊断状态。
+14. **音频实时回调零分配 / 零阻塞与 Svelte 5 `$state` 克隆约束**
+    - `audio_callback_f32` 内（EQ / EffectsChain / Channel / FadeEnvelope / 遥测 / 频谱分流）必须 100% 零堆分配、零 `Mutex::lock()`、零文件或网络 I/O；频谱与滚动采样波形必须在主音量滑块之前分流（静音或 0 音量才清零）。
+    - 前端凡需深拷贝 Svelte 5 `$state` 响应式对象（如切换 DSP 开关、保存 EQ 曲线对比快照），必须先经 `$state.snapshot(...)` 脱壳再传 `structuredClone`，禁止直接对 `$state` Proxy 调用 `structuredClone`（会抛出 `DataCloneError`）。
 
 ---
 
@@ -284,7 +287,7 @@ pnpm run check
 # 2. 前端三入口生产构建（目标：index.html / mini.html / desktop-lyrics.html 全部生成）
 pnpm build
 
-# 3. Rust 离线单元测试与零警告 Clippy 检查（目标：338 passed, 0 failed, 0 warnings）
+# 3. Rust 离线单元测试与零警告 Clippy 检查（目标：367 passed, 0 failed, 0 warnings）
 Push-Location src-tauri; cargo clippy --all-targets --offline -- -D warnings; cargo test --lib --offline; Pop-Location
 ```
 

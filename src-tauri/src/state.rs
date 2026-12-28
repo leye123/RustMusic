@@ -16,6 +16,8 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub scanner: Arc<Scanner>,
     pub scan_cancel: Arc<AtomicBool>,
+    /// 后台 EBU R128 响度库扫描取消标志
+    pub loudness_scan_cancel: Arc<AtomicBool>,
     /// 音频引擎（音频设备不可用时为 None，不影响本地音乐库等其他功能）
     pub audio: Option<AudioEngine>,
     /// 封面缓存
@@ -183,6 +185,24 @@ impl AppState {
                         engine.set_initial_volume(v);
                     }
                 }
+                // 注入 SQLite EBU R128 响度缓存解析器：无内嵌 ReplayGain 标签的曲目自动回退本地扫描缓存
+                let loud_db = db.clone();
+                engine.set_loudness_resolver(Arc::new(move |song_id, path| {
+                    let conn = loud_db.conn.lock().ok()?;
+                    let row = crate::database::repositories::loudness_repo::get_by_path(&conn, path)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            song_id.and_then(|sid| {
+                                crate::database::repositories::loudness_repo::get_by_song_id(
+                                    &conn, sid,
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                        })?;
+                    Some(row.to_loudness_meta())
+                }));
                 eprintln!("[state] 音频引擎初始化成功");
                 Some(engine)
             }
@@ -195,6 +215,7 @@ impl AppState {
             db,
             scanner,
             scan_cancel,
+            loudness_scan_cancel: Arc::new(AtomicBool::new(false)),
             audio,
             cover_cache,
             providers,

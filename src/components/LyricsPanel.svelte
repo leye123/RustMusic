@@ -30,6 +30,7 @@
 
   import AudioVisualizer from './visualizer/AudioVisualizer.svelte';
   import type { SpectrumMode } from '../types/visualizer';
+  import { audioCenterApi } from '../services/audioCenter';
   import { playerApi } from '../services/player';
   import { manageApi } from '../services/manage';
   import { noticeStore } from '../stores/notice.svelte';
@@ -50,22 +51,46 @@
 
   const VIZ_MODES: { id: SpectrumMode; label: string }[] = [
     { id: 'bars', label: '柱状' },
+    { id: 'line', label: '曲线' },
+    { id: 'filled', label: '填充' },
     { id: 'circular', label: '环形' },
-    { id: 'fluid', label: '流体' },
-    { id: 'bands', label: '多频段' },
+    { id: 'waveform', label: '波形' },
+    { id: 'stereo', label: '立体声' },
   ];
   let vizMode = $state<SpectrumMode>('bars');
+  let vizPrimaryColor = $state('');
+  let vizSecondaryColor = $state('');
+  let vizBgOpacity = $state(0);
 
   onMount(() => {
     const saved = localStorage.getItem('rustmusic-spectrum-mode');
     if (saved && VIZ_MODES.some((m) => m.id === saved)) {
       vizMode = saved as SpectrumMode;
     }
+    audioCenterApi
+      .getSpectrumConfig()
+      .then((c) => {
+        if (VIZ_MODES.some((m) => m.id === c.displayMode)) {
+          vizMode = c.displayMode as SpectrumMode;
+        }
+        vizPrimaryColor = c.primaryColor;
+        vizSecondaryColor = c.secondaryColor;
+        vizBgOpacity = c.bgOpacity;
+      })
+      .catch(() => {});
   });
 
   function setVizMode(m: SpectrumMode) {
     vizMode = m;
-    localStorage.setItem('rustmusic-spectrum-mode', m);
+    try {
+      localStorage.setItem('rustmusic-spectrum-mode', m);
+    } catch {
+      /* 忽略存储受限 */
+    }
+    audioCenterApi
+      .getSpectrumConfig()
+      .then((c) => audioCenterApi.setSpectrumConfig({ ...c, displayMode: m }))
+      .catch(() => {});
   }
 
   let lyrics = $state<Lyrics | null>(null);
@@ -739,7 +764,13 @@
                 onclick={() => visualStore.cycleQuality()}
               >{QUALITY_LABEL[visualStore.quality]}</button>
             </div>
-            <AudioVisualizer mode={vizMode} height={64} />
+            <AudioVisualizer
+              mode={vizMode}
+              height={68}
+              primaryColor={vizPrimaryColor}
+              secondaryColor={vizSecondaryColor}
+              bgOpacity={vizBgOpacity}
+            />
           </div>
         </div>
       {:else}

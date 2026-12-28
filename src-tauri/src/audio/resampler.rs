@@ -18,6 +18,8 @@
 //! - `dst_ch >= src_ch`：目标声道复用（最后一个）源声道，单声道源在立体声设备上左右都有声；
 //! - `dst_ch < src_ch`：对全部源声道取平均，不直接丢弃声道。
 
+use serde::{Deserialize, Serialize};
+
 /// 求最大公约数，用于把 `dst_rate / src_rate` 化成互质整数比
 fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
@@ -28,7 +30,42 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// 多相 FIR 参数。
+/// 重采样算法质量档位（权衡阻带衰减与 CPU 开销）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResampleQuality {
+    /// 极速线性插值（1 帧延迟，极低 CPU，适合省电模式）
+    FastLinear,
+    /// 均衡多相 FIR（32 抽头 × 128 相位，Kaiser β=6.5，阻带约 -68 dB）
+    Balanced32,
+    /// 高精度多相 FIR（默认，64 抽头 × 128 相位，Kaiser β=8.0，阻带约 -81 dB）
+    #[default]
+    High64,
+    /// 母带级超高精度多相 FIR（128 抽头 × 256 相位，Kaiser β=10.5，阻带 > -104 dB）
+    Ultra128,
+}
+
+impl ResampleQuality {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FastLinear => "快速线性插值 (Fast Linear)",
+            Self::Balanced32 => "均衡 32-Tap Sinc (Balanced)",
+            Self::High64 => "高精度 64-Tap Sinc (High)",
+            Self::Ultra128 => "母带级 128-Tap Sinc (Ultra >104dB)",
+        }
+    }
+
+    pub const fn params(self) -> (usize, usize, f64) {
+        match self {
+            Self::FastLinear => (2, 1, 0.0),
+            Self::Balanced32 => (32, 128, 6.5),
+            Self::High64 => (FIR_TAPS, FIR_PHASES, KAISER_BETA),
+            Self::Ultra128 => (128, 256, 10.5),
+        }
+    }
+}
+
+/// 默认高精度多相 FIR 参数（保持与既有单测一致）。
 ///
 /// 抽头数 64、相位 128 是按实测指标定的：Kaiser(beta=8) 的阻带约 -81 dB，
 /// 96kHz->48kHz 时 30kHz 的混叠分量实测 -79 dB（验收线 -40 dB）。
@@ -69,37 +106,39 @@ fn bessel_i0(x: f64) -> f64 {
 /// `fc` 是相对源采样率的截止频率（周期/样本）：降采样时按目标奈奎斯特收窄，
 /// 上采样时取源奈奎斯特（0.5）。线性插值没有这个截止频率，
 /// 所以降采样时高于目标奈奎斯特的分量几乎原样折叠回来。
+#[cfg(test)]
 fn build_fir_table(fc: f64) -> Vec<f32> {
-    let half = FIR_TAPS as f64 / 2.0;
-    let i0_beta = bessel_i0(KAISER_BETA);
-    let mut table = vec![0.0f32; FIR_PHASES * FIR_TAPS];
-    let mut row = [0.0f64; FIR_TAPS];
-    for p in 0..FIR_PHASES {
-        let frac = p as f64 / FIR_PHASES as f64;
+    build_fir_table_custom(fc, FIR_TAPS, FIR_PHASES, KAISER_BETA)
+}
+
+fn build_fir_table_custom(fc: f64, taps: usize, phases: usize, beta: f64) -> Vec<f32> {
+    let half = taps as f64 / 2.0;
+    let i0_beta = bessel_i0(beta);
+    let mut table = vec![0.0f32; phases * taps];
+    let mut row = vec![0.0f64; taps];
+    for p in 0..phases {
+        let frac = p as f64 / phases as f64;
         let mut sum = 0.0f64;
         for (t, slot) in row.iter_mut().enumerate() {
-            // 第 t 个抽头相对目标位置 p 的偏移
             let d = t as f64 - half + 1.0 - frac;
             let r = d / half;
             let w = if r.abs() >= 1.0 {
                 0.0
             } else {
-                bessel_i0(KAISER_BETA * (1.0 - r * r).sqrt()) / i0_beta
+                bessel_i0(beta * (1.0 - r * r).sqrt()) / i0_beta
             };
             let v = 2.0 * fc * sinc(2.0 * fc * d) * w;
             *slot = v;
             sum += v;
         }
         if sum.abs() < 1e-9 {
-            // 理论上不会发生（fc > 0 时窗口化 sinc 的积分约等于 1）；
-            // 退化时退化成离目标位置最近的单位冲激，保证不会除零
             row.fill(0.0);
-            let center = ((half - 1.0 + frac).round() as usize).min(FIR_TAPS - 1);
+            let center = ((half - 1.0 + frac).round() as usize).min(taps - 1);
             row[center] = 1.0;
             sum = 1.0;
         }
         for (t, slot) in row.iter().enumerate() {
-            table[p * FIR_TAPS + t] = (*slot / sum) as f32;
+            table[p * taps + t] = (*slot / sum) as f32;
         }
     }
     table
@@ -108,11 +147,15 @@ fn build_fir_table(fc: f64) -> Vec<f32> {
 /// 插值核
 enum Kernel {
     /// 采样率相同：逐帧取值，不做任何滤波。
-    /// 采样率相同时不做滤波是有意的——滤波器会带来通带纹波，
-    /// 没有重采样需求时不应该改变音质。
     Passthrough,
+    /// 快速线性插值
+    Linear,
     /// 多相 windowed-sinc FIR
-    Polyphase(Vec<f32>),
+    Polyphase {
+        table: Vec<f32>,
+        taps: usize,
+        phases: usize,
+    },
 }
 
 /// 有状态重采样器
@@ -121,6 +164,7 @@ pub struct Resampler {
     dst_rate: u32,
     src_ch: usize,
     dst_ch: usize,
+    quality: ResampleQuality,
     /// 化简后的比率 `dst_rate / src_rate = num / den`
     num: u64,
     den: u64,
@@ -140,11 +184,22 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(src_rate: u32, dst_rate: u32, src_ch: usize, dst_ch: usize) -> Self {
+        Self::with_quality(src_rate, dst_rate, src_ch, dst_ch, ResampleQuality::High64)
+    }
+
+    pub fn with_quality(
+        src_rate: u32,
+        dst_rate: u32,
+        src_ch: usize,
+        dst_ch: usize,
+        quality: ResampleQuality,
+    ) -> Self {
         let mut r = Self {
             src_rate: 1,
             dst_rate: 1,
             src_ch: 1,
             dst_ch: 1,
+            quality,
             num: 1,
             den: 1,
             kernel: Kernel::Passthrough,
@@ -171,12 +226,47 @@ impl Resampler {
         self.den = src_rate as u64 / g;
         self.kernel = if src_rate == dst_rate {
             Kernel::Passthrough
+        } else if self.quality == ResampleQuality::FastLinear {
+            Kernel::Linear
         } else {
-            // 降采样必须抗混叠：截止频率按目标奈奎斯特收窄
+            let (taps, phases, beta) = self.quality.params();
             let ratio = dst_rate as f64 / src_rate as f64;
-            Kernel::Polyphase(build_fir_table(0.5 * ratio.min(1.0)))
+            Kernel::Polyphase {
+                table: build_fir_table_custom(0.5 * ratio.min(1.0), taps, phases, beta),
+                taps,
+                phases,
+            }
         };
         self.reset();
+    }
+
+    pub fn set_quality(&mut self, quality: ResampleQuality) {
+        if self.quality == quality {
+            return;
+        }
+        self.quality = quality;
+        self.configure(self.src_rate, self.dst_rate, self.src_ch, self.dst_ch);
+    }
+
+    pub fn quality(&self) -> ResampleQuality {
+        self.quality
+    }
+
+    pub fn is_resampling(&self) -> bool {
+        self.src_rate != self.dst_rate
+    }
+
+    /// 重采样线性相位核引入的群延迟（以目标输出帧为单位）
+    pub fn latency_dst_frames(&self) -> u32 {
+        match &self.kernel {
+            Kernel::Passthrough => 0,
+            Kernel::Linear => 1,
+            Kernel::Polyphase { taps, .. } => {
+                let half_src = (*taps / 2) as f64;
+                let ratio = self.dst_rate as f64 / self.src_rate.max(1) as f64;
+                (half_src * ratio).round() as u32
+            }
+        }
     }
 
     /// 目标格式变化时调用；无变化时是 no-op（不重置状态）。
@@ -279,7 +369,8 @@ impl Resampler {
         // taps 个抽头覆盖源帧 [i0 - half + 1, i0 + half]
         let half: u64 = match &self.kernel {
             Kernel::Passthrough => 0,
-            Kernel::Polyphase(_) => (FIR_TAPS / 2) as u64,
+            Kernel::Linear => 1,
+            Kernel::Polyphase { taps, .. } => (*taps / 2) as u64,
         };
 
         let mut vals = std::mem::take(&mut self.scratch);
@@ -312,38 +403,46 @@ impl Resampler {
                         *v = self.frame_sample(a, c, n_frames);
                     }
                 }
-                Kernel::Polyphase(table) => {
-                    // 相位在相邻两张表之间线性插值：表只有 FIR_PHASES 个相位，
-                    // 直接取整会引入相位量化误差
-                    let phf = frac * FIR_PHASES as f64;
+                Kernel::Linear => {
+                    let a0 = i0 - self.buf_base;
+                    let a1 = a0 + 1;
+                    for (c, v) in vals.iter_mut().enumerate() {
+                        let s0 = self.frame_sample(a0, c, n_frames);
+                        let s1 = self.frame_sample(a1, c, n_frames);
+                        *v = s0 + (s1 - s0) * frac;
+                    }
+                }
+                Kernel::Polyphase {
+                    table,
+                    taps,
+                    phases,
+                } => {
+                    let taps = *taps;
+                    let phases = *phases;
+                    let phf = frac * phases as f64;
                     let fl = phf.floor();
-                    let ph0 = (fl as usize) % FIR_PHASES;
-                    let ph1 = (ph0 + 1) % FIR_PHASES;
+                    let ph0 = (fl as usize) % phases;
+                    let ph1 = (ph0 + 1) % phases;
                     let w = phf - fl;
-                    let row0 = &table[ph0 * FIR_TAPS..ph0 * FIR_TAPS + FIR_TAPS];
-                    let row1 = &table[ph1 * FIR_TAPS..ph1 * FIR_TAPS + FIR_TAPS];
-                    // 抽头覆盖源帧 [start, start + FIR_TAPS)
+                    let row0 = &table[ph0 * taps..ph0 * taps + taps];
+                    let row1 = &table[ph1 * taps..ph1 * taps + taps];
                     let start = i0 as i64 - half as i64 + 1;
-                    let end = start + FIR_TAPS as i64;
+                    let end = start + taps as i64;
 
                     if start >= 0 && end <= self.src_frames_seen as i64 {
-                        // 快速路径：全部抽头都落在已到达的源帧里，内存连续，
-                        // 可以做紧凑点积。这是绝大多数帧的路径。
                         let off = (start as u64 - self.buf_base) as usize * src_ch;
                         for (c, v) in vals.iter_mut().enumerate() {
                             let mut acc = 0.0f64;
-                            for t in 0..FIR_TAPS {
+                            for t in 0..taps {
                                 let coef = (1.0 - w) * row0[t] as f64 + w * row1[t] as f64;
                                 acc += self.buf[off + t * src_ch + c] as f64 * coef;
                             }
                             *v = acc;
                         }
                     } else {
-                        // 慢速路径：流开头（抽头落在 0 之前按 0 处理，表现为开头约
-                        // 半个滤波器长度的淡入）或流末尾（抽头超出末尾，夹到最后一帧）
                         for (c, v) in vals.iter_mut().enumerate() {
                             let mut acc = 0.0f64;
-                            for t in 0..FIR_TAPS {
+                            for t in 0..taps {
                                 let fi = start + t as i64;
                                 if fi < 0 {
                                     continue;
@@ -954,5 +1053,35 @@ mod tests {
         let data = sine(48000, 0.1, 2);
         let out = resample_once(&data, 48000, 48000, 2, 2);
         assert_eq!(out, data, "采样率相同时不得引入任何滤波纹波");
+    }
+
+    #[test]
+    fn ultra_128_achieves_deeper_stopband_than_balanced_32() {
+        let src = 96_000u32;
+        let dst = 48_000u32;
+        let input = sine_at(src, 9600, 28_000.0); // 折叠到 20kHz 阻带边缘
+
+        let mut r32 = Resampler::with_quality(src, dst, 1, 1, ResampleQuality::Balanced32);
+        let mut out32 = Vec::new();
+        r32.process(&input, src, 1, &mut out32);
+        r32.flush(&mut out32);
+
+        let mut r128 = Resampler::with_quality(src, dst, 1, 1, ResampleQuality::Ultra128);
+        let mut out128 = Vec::new();
+        r128.process(&input, src, 1, &mut out128);
+        r128.flush(&mut out128);
+
+        let db32 = 20.0
+            * tone_amplitude(&out32[256..out32.len() - 256], 20_000.0, dst as f64)
+                .max(1e-12)
+                .log10();
+        let db128 = 20.0
+            * tone_amplitude(&out128[256..out128.len() - 256], 20_000.0, dst as f64)
+                .max(1e-12)
+                .log10();
+        assert!(
+            db128 < db32 - 30.0 && db128 < -95.0,
+            "Ultra 128-tap 稳态阻带抑制（{db128:.1} dB）应显著优于 Balanced 32-tap（{db32:.1} dB）且优于 -95 dB"
+        );
     }
 }

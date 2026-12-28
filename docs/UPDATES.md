@@ -3,7 +3,7 @@
 本文档记录 RustMusic 从初版到当前版本的功能演进、关键实现决策与已知限制。
 接口细节、UI 规范、依赖清单等零散文档已合并到此，项目只维护这一份更新记录。
 
-- 当前版本：**0.8.2**
+- 当前版本：**0.9.0**
 - 技术栈：Rust（Tauri 2）+ Svelte 5（runes）+ TypeScript + Vite 8 + Tailwind CSS v4 + CPAL/Symphonia
 - 支持平台：Windows 10 / 11（x64）
 
@@ -36,10 +36,39 @@
 | 0.8.0 | 歌词生态、桌面悬浮歌词、灵动岛迷你播放器与深度内存优化 | 统一多格式逐字歌词（LRC/ELRC/TTML/YRC/KRC）与平台优先缓存、5 种双语与 3 种逐字动效、独立透明置顶桌面悬浮歌词、顶部灵动岛迷你播放器（默认关闭零常驻内存）、8 方向自由缩放与响应式布局、云平台 3 天静默续期与 Cookie 轮换、默认低内存模式（关 GPU）与零闪屏恢复 |
 | 0.8.1 | 存储迁移完整性、多窗口同步、安全与架构加固 | 存储迁移补齐背景/导入歌词/DPAPI 会话与路径自愈、分块删歌与歌词孤儿清理、播放全异步与三窗独立定向广播、桌面歌词拖拽去抖与灵动岛锚点防抖、真 LRU 音频缓存与 512 MiB 封面配额、SQLite 复合索引与分批扫描/音频后缀监听过滤、三窗收藏与平台提示统一、`services/export.rs` 解耦、严格 `script-src 'self'` CSP 与只读目录回退、全仓零 Clippy 警告与 CI 恢复 |
 | 0.8.2 | 全局快捷键修复、冲突诊断与录制改键 | 强类型 `HotkeyAction` 闭包逐项独立注册（根治 `Shortcut::to_string()` 大小写失配与单项冲突连坐中断）、设置页实时生效/占用诊断面板、一键按键录制自定义与持久化、录制期临时挂起防误触、热键调音量异步落库与空队列播放兜底 |
+| 0.9.0 | 专业音频处理与音质增强系统 | 统一无锁实时 DSP 处理链、1–32 段参数/图形 EQ 与真实传递函数曲线、12 套等响度内置音效预设与 9 大可重排模块化 DSP 效果器、ITU-R BS.1770-4 / EBU R128 + 4× True Peak 只读响度扫描缓存（Schema v11）、真实 PCM 淡入淡出/双流 Crossfade/Gapless、声道平衡与 BS.775-3 5.1/7.1 下混、FFT 2048/4096/8192 多尺度频谱与 60fps 滚动采样波形（6 大模式）、4 档多相 FIR 重采样与 Windows 原生 WASAPI 硬件独占输出及热插拔自愈 |
 
 ---
 
-## 近期版本记录（0.6.9 – 0.8.2）
+## 近期版本记录（0.6.9 – 0.9.0）
+
+### 0.9.0：专业音频处理与音质增强系统（7 大子系统 + 统一实时 DSP 链路）
+
+1. **统一实时 DSP 架构与无锁回调链路（`src-tauri/src/audio/dsp.rs`、`engine.rs`）**
+   - 建立统一 `DspProcessor` trait（`id` / `prepare` / `process` / `reset` / `latency_frames`）、参数平滑器 `ParamSmoother`、实时遥测 `RealtimeAudioTelemetry`（块耗时 μs、估算 CPU%、L/R 峰值/RMS dBFS、削波事件计数与链路延迟）及 `AudioPipelineStatus` 全链路规格对比模型（严格区分源文件解码格式与最终设备输出格式）。
+   - `audio_callback_f32` 执行统一实时信号链：`RingBuffer → ReplayGain 实时差值 → 多段 EQ → 9 模块可重排 DSP 音效链 → 声道平衡与路由 → PCM 淡化包络 → 预音量频谱/波形分流 → 音量曲线 → 削波保护与遥测`，全程零堆分配、零阻塞锁、零 I/O。
+2. **多段参数与图形均衡器（`src-tauri/src/audio/eq.rs`、`EqTab.svelte`）**
+   - 支持 5 / 10 / 15 / 31 段与自定义 1–32 段参数 EQ；完整实现 6 种 RBJ 双二阶滤波器（`Peaking`、`LowShelf`、`HighShelf`、`LowPass`、`HighPass`、`Notch`）、左右声道独立均衡（`Stereo`/`Left`/`Right`）、128 帧系数平滑过渡防爆音，以及 `compute_frequency_response` 基于真实数字传递函数计算的对数频率响应曲线。
+   - 前端提供 HiDPI 交互式对数 EQ 画布：支持鼠标拖拽频点、滚轮微调增益/Q 值、输入精确数值、单段/全段重置、曲线对比（修复 Svelte 5 `$state.snapshot` 克隆）与 JSON 导入导出。
+3. **12 套内置专业音效预设与 9 大模块化 DSP 效果器（`src-tauri/src/audio/presets.rs`、`effects.rs`、`EffectsPresetsTab.svelte`）**
+   - 实现 9 个可独立开关、可调整串联顺序并汇报真实延迟帧数的 DSP 效果器：低音谐振（Bass Boost）、ISO 226 等响度补偿、立体声扩展（带低频单声道锚定）、Bauer bs2b 耳机交叉馈送、虚拟环绕（Haas + Allpass）、软拐点动态压缩器、实时 FIR 脉冲卷积（监听棚 / 音乐厅 / 电子管低通 IR / 归一化木箱共鸣 IR / 外部 WAV IR）、Jezar Freeverb 立体声混响（按 `wet * 2.6` 标定保证清晰残响）及前瞻砖墙限制器。
+   - 重构 12 套内置预设（Flat / Bass Boost / Treble Boost / Vocal / Classical / Jazz / Rock / Pop / Electronic / Acoustic / Hip-Hop / Headphone）：关闭单峰暴力回退，改为等响度 `preamp_db` 标定 + 链末 `Limiter`，12 套预设相对 `Flat` 响度统一在 `-1.05..+2.42 dB` 内且频响与空间特征鲜明可辨；支持自定义预设 CRUD、导入导出与按歌曲/输出设备自动切换绑定。
+4. **ReplayGain 与 ITU-R BS.1770-4 / EBU R128 响度标准化（`src-tauri/src/audio/loudness.rs`、`replaygain.rs`、`loudness_repo.rs`、`LoudnessTab.svelte`）**
+   - 实现精确的 ITU-R BS.1770-4 双级 K-weighting 滤波器（44.1k/48k/88.2k/96k/192kHz 双线性变换系数）、400ms 75% 重叠块双门控（-70 LUFS 绝对门 + -10 LU 相对门）积分响度与 4× 过采样 Kaiser Sinc 真峰值（True Peak）测量。
+   - 数据库升级至 **Schema v11**（新增 `audio_loudness_cache` 表与 `loudness_repo.rs`），支持标签优先 + 异步单曲/专辑/全库只读扫描缓存（严格不改动原始音频文件），并提供 Track / Album / Off 模式、目标响度、预放大与防削波峰值保护。
+5. **淡入淡出、双流 Crossfade 与 Gapless 无缝播放（`src-tauri/src/audio/fade.rs`、`decoder.rs`、`engine.rs`、`TransitionTab.svelte`）**
+   - 支持歌曲起止、暂停、恢复与手动停止的真实 PCM 样本级淡入淡出，内置 Linear / Equal Power / Exponential / Logarithmic 四种曲线。
+   - 解码引擎新增独立双流交叉淡化（`CrossfadeMixer`，覆盖连续切歌与手动切歌）与独立 Gapless 无缝播放（`StreamDecoder` 解析 MP3 LAME/Xing/Info/iTunes 编码延迟与尾填充并在切歌时连续衔接 PCM），二者解耦可独立配置。
+6. **声道平衡、多声道混音与电平遥测（`src-tauri/src/audio/channel.rs`、`ChannelTab.svelte`）**
+   - 支持左右声道平衡、单声道、仅左/仅右声道、静音、左右交换、独立 L/R 增益微调及自定义 2×2 声道混音矩阵；内置符合 ITU-R BS.775-3 的 5.1 / 7.1 多声道下混系数并防削波；提供输入/输出声道布局显示与实时 L/R dBFS 电平表。
+7. **多尺度 FFT 频谱分析与 60fps 滚动采样波形（`src-tauri/src/visualizer/`、`AudioVisualizer.svelte`、`VisualizerTab.svelte`）**
+   - 独立分析线程支持 FFT 2048 / 4096 / 8192、4 种带相干增益归一化的窗函数（Hann / Hamming / Blackman / Blackman-Harris）、dBFS 动态范围、显示频率区间、灵敏度、平滑度、刷新率（15–60 FPS）及主辅渐变色/背景透明度持久化。
+   - 改为在主音量滑块之前分流 PCM（低音量下波形依然饱满，静音或音量 0 自动归零）；实现 6 种视觉差异鲜明的模式：柱状频谱、空心霓虹 RTA 连续曲线（带虚线峰值保持与频率网格）、高饱和双层渐变填充频谱、圆形频谱、60fps 亚像素平滑左滚的时域采样波形（`RollingWaveformSampler` 按每帧新增 PCM 切片计算正/负包络 + 慢速 AGC，消除抖动并完整保留动态）以及 L/R 立体声镜像频谱；同步打通歌词页与设置页模式持久化。
+8. **4 档多相 FIR 重采样、Windows 原生 WASAPI 独占模式与输出设备管理（`src-tauri/src/audio/resampler.rs`、`wasapi_exclusive.rs`、`output.rs`、`OutputPipelineTab.svelte`）**
+   - 将多相 FIR 重采样器升级为 4 档质量（FastLinear / Standard32 / High64 / Ultra128，128 抽头 Kaiser 窗阻带抑制实测 <-95 dB），支持 44.1k–192kHz 目标采样率配置与自动跟随源文件。
+   - 基于 `windows 0.62` 原生 COM 接口实现 Windows WASAPI 硬件独占模式（`AUDCLNT_SHAREMODE_EXCLUSIVE` 事件驱动音频线程，自动探测设备支持位深 `f32`/`i24`/`i32`/`i16`，独占失败温和回退共享模式），配合 250ms 热插拔守护线程实现设备断开自动回退默认设备并续播、重连恢复与按设备自动加载配置档案。
+   - `commands/audio_center.rs` 新增 40 个音频中心 IPC 命令，支持全部 7 大模块独立持久化与总配置包版本化 JSON 导入导出；Release 实测 512 帧 @48kHz 全模块单阶段耗时仅 4–57 μs（< 0.6% 实时回调预算）。
+   - 验证：`pnpm run check` 0 error / 0 warning；`pnpm build`（3 入口）通过；`cargo clippy --all-targets --offline -- -D warnings` 0 warnings；`cargo test --lib --offline` **367 passed, 0 failed, 3 ignored**；`local_library_integration` 2 passed；Windows 实机覆盖安装完成 12 套预设听感与 6 大频谱/采样波形模式验证。
 
 ### 0.8.2：全局快捷键全面修复、冲突诊断与可视化录制自定义
 

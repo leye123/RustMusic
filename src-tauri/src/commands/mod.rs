@@ -1,3 +1,4 @@
+pub mod audio_center;
 pub mod library;
 pub mod player;
 pub mod manage;

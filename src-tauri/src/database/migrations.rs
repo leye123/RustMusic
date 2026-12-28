@@ -1,7 +1,7 @@
 use rusqlite::{Connection, Result};
 
 /// 数据库 schema 版本。后续变更在此追加并提升版本号。
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 /// 创建全部表与索引。使用 IF NOT EXISTS 保证幂等与版本迁移安全。
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -236,6 +236,29 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_lyric_translations_song ON lyric_translations(song_key);
 
+        -- EBU R128 / ITU-R BS.1770-4 响度与 4x 过采样真峰值分析缓存（v11 新增，与原音频文件分离存储）
+        CREATE TABLE IF NOT EXISTS audio_loudness_cache (
+            file_path          TEXT PRIMARY KEY,
+            song_id            INTEGER,
+            album              TEXT NOT NULL DEFAULT '',
+            artist             TEXT NOT NULL DEFAULT '',
+            file_mtime         INTEGER NOT NULL DEFAULT 0,
+            file_size          INTEGER NOT NULL DEFAULT 0,
+            integrated_lufs    REAL NOT NULL,
+            loudness_range_lu  REAL NOT NULL DEFAULT 0,
+            sample_peak        REAL NOT NULL,
+            true_peak          REAL NOT NULL,
+            true_peak_dbtp     REAL NOT NULL,
+            track_gain_db      REAL NOT NULL,
+            album_lufs         REAL,
+            album_peak         REAL,
+            album_gain_db      REAL,
+            duration_ms        INTEGER NOT NULL DEFAULT 0,
+            analyzed_at        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_loudness_song_id ON audio_loudness_cache(song_id);
+        CREATE INDEX IF NOT EXISTS idx_loudness_album_artist ON audio_loudness_cache(album, artist);
+
         -- 版本信息
         CREATE TABLE IF NOT EXISTS schema_meta (
             version INTEGER NOT NULL
@@ -314,8 +337,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        // 19 张业务表 + schema_meta = 20
-        assert_eq!(count, 20, "expected 20 tables, got {}", count);
+        // 20 张业务表 + schema_meta = 21
+        assert_eq!(count, 21, "expected 21 tables, got {}", count);
     }
 
     #[test]

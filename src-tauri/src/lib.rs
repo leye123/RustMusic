@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
+use crate::commands::audio_center as audio_center_commands;
 use crate::commands::library as library_commands;
 use crate::commands::player as player_commands;
 use crate::commands::manage as manage_commands;
@@ -251,6 +252,14 @@ pub fn run() {
                             })
                             .unwrap_or(false);
                         if changed {
+                            // 若新切换的曲目或当前输出设备绑定了专属音效预设，自动热切换
+                            if let Some(st) = handle.try_state::<AppState>() {
+                                if let Some(eng) = &st.audio {
+                                    crate::commands::audio_center::apply_auto_preset_for_song(
+                                        &st.db, eng, id,
+                                    );
+                                }
+                            }
                             let next = state_queue.lock().ok().and_then(|q| {
                                 let idx = q.iter().position(|s| s.id == id)?;
                                 q.get(idx + 1)
@@ -357,29 +366,9 @@ pub fn run() {
             app.manage(state);
             app.manage(crate::system::updater::UpdaterState::default());
 
-            // 恢复上次的均衡器设置（增益 + 开关）：晚一步会在启动瞬间用默认值播一小段
+            // 恢复所有 7 大音频处理模块设置（EQ / 音效链 / ReplayGain / 淡入淡出 / 声道 / 频谱 / 输出与重采样）
             if let Some(s) = app.try_state::<AppState>() {
-                if let Some(engine) = &s.audio {
-                    let stored = s
-                        .db
-                        .conn
-                        .lock()
-                        .ok()
-                        .and_then(|conn| settings_repo::get_or(&conn, "eq_settings", "").ok())
-                        .filter(|v| !v.is_empty())
-                        .and_then(|v| serde_json::from_str::<crate::audio::eq::EqSettings>(&v).ok())
-                        .unwrap_or_default();
-                    engine.set_eq(stored);
-                    // ReplayGain 模式同样要在第一首之前生效
-                    let rg_mode = s
-                        .db
-                        .conn
-                        .lock()
-                        .ok()
-                        .and_then(|conn| settings_repo::get_or(&conn, "replaygain_mode", "off").ok())
-                        .unwrap_or_else(|| "off".to_string());
-                    engine.set_replaygain_mode(crate::audio::replaygain::RgMode::from_key(&rg_mode));
-                }
+                crate::commands::audio_center::restore_all_audio_settings(&s);
             }
 
             // 先注册生命周期全局句柄，确保窗口子类回调从首帧即可安全触发恢复刷新
@@ -619,6 +608,46 @@ pub fn run() {
             system_commands::get_eq_meta,
             system_commands::get_eq_settings,
             system_commands::set_eq_settings,
+            audio_center_commands::get_eq_frequency_response,
+            audio_center_commands::set_eq_mode,
+            audio_center_commands::export_eq_config,
+            audio_center_commands::import_eq_config,
+            audio_center_commands::get_effects_settings,
+            audio_center_commands::set_effects_settings,
+            audio_center_commands::get_effect_descriptors,
+            audio_center_commands::get_preset_catalog,
+            audio_center_commands::apply_audio_preset,
+            audio_center_commands::save_custom_preset,
+            audio_center_commands::delete_custom_preset,
+            audio_center_commands::duplicate_audio_preset,
+            audio_center_commands::rename_custom_preset,
+            audio_center_commands::bind_preset_to_device,
+            audio_center_commands::bind_preset_to_song,
+            audio_center_commands::reset_audio_presets,
+            audio_center_commands::export_audio_presets,
+            audio_center_commands::import_audio_presets,
+            audio_center_commands::get_replaygain_settings,
+            audio_center_commands::set_replaygain_settings,
+            audio_center_commands::get_song_loudness_info,
+            audio_center_commands::analyze_song_loudness,
+            audio_center_commands::analyze_album_loudness,
+            audio_center_commands::scan_library_loudness,
+            audio_center_commands::cancel_loudness_scan,
+            audio_center_commands::list_analyzed_loudness,
+            audio_center_commands::get_transition_settings,
+            audio_center_commands::set_transition_settings,
+            audio_center_commands::get_channel_settings,
+            audio_center_commands::set_channel_settings,
+            audio_center_commands::get_spectrum_config,
+            audio_center_commands::set_spectrum_config,
+            audio_center_commands::get_output_settings,
+            audio_center_commands::set_output_settings,
+            audio_center_commands::get_platform_output_capabilities,
+            audio_center_commands::get_audio_pipeline_status,
+            audio_center_commands::reset_audio_clip_counter,
+            audio_center_commands::save_device_audio_profile,
+            audio_center_commands::export_master_audio_config,
+            audio_center_commands::import_master_audio_config,
             system_commands::get_global_shortcuts,
             system_commands::set_global_shortcuts_enabled,
             system_commands::update_global_shortcut,
